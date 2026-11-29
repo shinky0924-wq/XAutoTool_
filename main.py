@@ -1454,18 +1454,27 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 db_mgr.set_meta(meta_key, chosen)
                 return chosen
 
-            def generate_ai_or_template_text(kind: str, target_screen_name: str, resolved_disp: str, tweet_url: str, use_ai: bool, cached_tweet_text: str = "", cached_parent_text: str = "", is_reply_target: bool = False) -> str:
+            def generate_ai_or_template_text(kind: str, target_screen_name: str, resolved_disp: str, tweet_url: str, use_ai: bool, cached_tweet_text: str = "", cached_parent_text: str = "", is_reply_target: bool = False, cached_media_info: str = "", cached_profile_info: str = "") -> str:
                 if use_ai and ai_engine and str(ai_engine).strip().lower() not in ["none", "off", "無効"]:
                     try:
                         from ai_generator import AIGenerator, AIDedicatedWindowManager
                         post_txt = (cached_tweet_text or "").strip()
                         parent_txt = (cached_parent_text or "").strip()
+                        media_txt = (cached_media_info or "").strip()
+                        profile_txt = (cached_profile_info or "").strip()
+
+                        pf_raw_cfg = str(acc_ai_prompt_cfg.get("post_format", "__AUTO__") or "__AUTO__").strip()
+                        wants_media = ("{添付情報}" in pf_raw_cfg) or ("{画像情報}" in pf_raw_cfg) or ("添付" in pf_raw_cfg) or ("画像" in pf_raw_cfg)
+                        wants_profile = ("{プロフィール情報}" in pf_raw_cfg) or ("プロフィール" in pf_raw_cfg) or ("自己紹介" in pf_raw_cfg) or ("bio" in pf_raw_cfg.lower())
+                        wants_parent = ("{元ポスト}" in pf_raw_cfg) or ("元ポスト" in pf_raw_cfg) or ("元ツイート" in pf_raw_cfg) or ("親ポスト" in pf_raw_cfg)
 
                         need_ctx_fetch = False
                         if tweet_url and "/status/" in tweet_url:
                             if not post_txt:
                                 need_ctx_fetch = True
-                            elif (is_reply_target or post_txt.lstrip().startswith("@")) and not parent_txt:
+                            elif (is_reply_target or post_txt.lstrip().startswith("@") or wants_parent) and not parent_txt:
+                                need_ctx_fetch = True
+                            elif wants_media and not media_txt:
                                 need_ctx_fetch = True
 
                         if need_ctx_fetch:
@@ -1476,6 +1485,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                         post_txt = ctx["tweet_text"].strip()
                                     if not parent_txt and ctx.get("parent_tweet_text"):
                                         parent_txt = ctx["parent_tweet_text"].strip()
+                                    if not media_txt and ctx.get("media_info"):
+                                        media_txt = str(ctx["media_info"]).strip()
                             except Exception:
                                 if not post_txt:
                                     try:
@@ -1490,8 +1501,16 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                     post_txt = fetched_txt
                                 if fetched_url and not tweet_url:
                                     tweet_url = fetched_url
+                                if not media_txt:
+                                    media_txt = str(getattr(browser_ctrl, "last_fetched_media_info", "") or "").strip()
                             except Exception:
                                 pass
+
+                        if not profile_txt and target_screen_name:
+                            try:
+                                profile_txt = str(browser_ctrl.get_profile_info(target_screen_name, allow_navigate=bool(wants_profile)) or "").strip()
+                            except Exception:
+                                profile_txt = ""
 
                         if parent_txt:
                             log(f"   🧵 [会話コンテキスト取得] 元ポスト: 「{parent_txt[:35]}...」 / 対象返信: 「{post_txt[:35]}...」")
@@ -1517,7 +1536,11 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 prompt_config=acc_ai_prompt_cfg,
                                 model_name=ai_model,
                                 fallback_spec=ai_fallback_models,
-                                logger=log
+                                logger=log,
+                                media_info=media_txt,
+                                profile_info=profile_txt,
+                                author_id=target_screen_name,
+                                my_account_id=clean_account_id
                             )
 
                         ok_ai, ai_res, used_ai_label = _run_ai_once()
@@ -1644,6 +1667,9 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             target_tweet_url = normalize_tweet_url(fetched_u) or fetched_u
                             if fetched_txt and not target_item.get("ツイート本文"):
                                 target_item["ツイート本文"] = fetched_txt
+                            fetched_media = str(getattr(browser_ctrl, "last_fetched_media_info", "") or "").strip()
+                            if fetched_media and not target_item.get("添付情報"):
+                                target_item["添付情報"] = fetched_media
                             if db_mgr.is_registered_in_db(target_screen_name, action_type=db_action_type, target_url=target_tweet_url):
                                 log(f"   ⏩ [{db_action_type}] @{target_screen_name} の最新ポスト ({target_tweet_url}) はDB登録済みのためスキップ")
                                 return False, "ALREADY_REGISTERED"
@@ -1731,8 +1757,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         resolved_disp = get_target_name()
                         target_tweet_text = str(target_item.get("ツイート本文") or target_item.get("tweet_text") or "").strip()
                         target_parent_text = str(target_item.get("親ツイート本文") or target_item.get("parent_tweet_text") or "").strip()
+                        target_media_info = str(target_item.get("添付情報") or target_item.get("画像情報") or target_item.get("media_info") or "").strip()
+                        target_profile_info = str(target_item.get("プロフィール") or target_item.get("プロフィール情報") or target_item.get("profile_info") or "").strip()
                         is_rep_tgt = bool(target_item.get("is_reply", False)) or target_tweet_text.lstrip().startswith("@")
-                        rep_msg = generate_ai_or_template_text("reply", target_screen_name, resolved_disp, target_tweet_url, use_ai=use_ai, cached_tweet_text=target_tweet_text, cached_parent_text=target_parent_text, is_reply_target=is_rep_tgt)
+                        rep_msg = generate_ai_or_template_text("reply", target_screen_name, resolved_disp, target_tweet_url, use_ai=use_ai, cached_tweet_text=target_tweet_text, cached_parent_text=target_parent_text, is_reply_target=is_rep_tgt, cached_media_info=target_media_info, cached_profile_info=target_profile_info)
                         if not rep_msg or not rep_msg.strip() or rep_msg.startswith("__AI_SKIP_RULE__:"):
                             skip_reason = rep_msg.split(":", 1)[1].strip() if ":" in (rep_msg or "") else "空欄/出力ルール対象外"
                             log(f"   ⏭️ [リプライスキップ] @{target_screen_name}: AIが「{skip_reason}」と判定したため投稿を中止します（連動処理もスキップ）")
@@ -1803,8 +1831,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         resolved_disp = get_target_name()
                         target_tweet_text = str(target_item.get("ツイート本文") or target_item.get("tweet_text") or "").strip()
                         target_parent_text = str(target_item.get("親ツイート本文") or target_item.get("parent_tweet_text") or "").strip()
+                        target_media_info = str(target_item.get("添付情報") or target_item.get("画像情報") or target_item.get("media_info") or "").strip()
+                        target_profile_info = str(target_item.get("プロフィール") or target_item.get("プロフィール情報") or target_item.get("profile_info") or "").strip()
                         is_rep_tgt = bool(target_item.get("is_reply", False)) or target_tweet_text.lstrip().startswith("@")
-                        q_msg = generate_ai_or_template_text("quote", target_screen_name, resolved_disp, target_tweet_url, use_ai=use_ai, cached_tweet_text=target_tweet_text, cached_parent_text=target_parent_text, is_reply_target=is_rep_tgt)
+                        q_msg = generate_ai_or_template_text("quote", target_screen_name, resolved_disp, target_tweet_url, use_ai=use_ai, cached_tweet_text=target_tweet_text, cached_parent_text=target_parent_text, is_reply_target=is_rep_tgt, cached_media_info=target_media_info, cached_profile_info=target_profile_info)
                         if not q_msg or not q_msg.strip() or q_msg.startswith("__AI_SKIP_RULE__:"):
                             skip_reason = q_msg.split(":", 1)[1].strip() if ":" in (q_msg or "") else "空欄/出力ルール対象外"
                             log(f"   ⏭️ [引用RTスキップ] @{target_screen_name}: AIが「{skip_reason}」と判定したため投稿を中止します（連動処理もスキップ）")

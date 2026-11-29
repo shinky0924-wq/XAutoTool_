@@ -1072,12 +1072,13 @@ class ConfigManager:
     def load_ai_prompt_config(self, target_path_override: str = None, legacy_extra_prompt: str = "") -> dict:
         """
         アカウント名.xlsx (例: wqwq1320.xlsx) の「AIプロンプト」シートから
-        あなたの役割 / リプライの目的 / キャラ設定 / アカウント知識DB / (対象の投稿情報:固定) /
-        口調・文体ルール / 指示 / NGルール / (作成方針（自動選定）:固定) / 出力ルール を読込。
-        旧構成（お手本サンプル・プロンプト設定 等）も自動フォールバック対応。
+        00導入文 / 01あなたの役割 / 02キャラ設定 / 03リプライの目的 / 04アカウント知識DB / 05口調・文体ルール /
+        06対象の投稿情報（複数パターン・複数行対応） / 07指示 / 08作成方針（自動選定） / 09NGルール / 10出力ルール を読込。
+        空欄または「OFF」「なし」「無効」で各項目を無効化可能。旧構成・固定表記も自動互換対応。
         """
         default_cfg = {
-            "role": "X(Twitter)の投稿内容を理解したうえで、相手に寄り添った自然な{アクション}を1つ作成してください。",
+            "intro": "以下の投稿に対して、魅力的な{アクション}のメッセージを作成してください。",
+            "role": "あなたはX(Twitter)上の投稿内容を理解したうえで、相手に寄り添った自然なコミュニケーションを行う担当者です。",
             "purpose": (
                 "・投稿者の気持ちや現場感に共感し、「誠実で話しかけやすい採用担当者」という安心感を持ってもらうこと\n"
                 "・強い営業や勧誘をせず、仕事探しや相談が必要なときにプロフィールやDMで気軽に声をかけてもらえる関係を作ること"
@@ -1103,7 +1104,14 @@ class ConfigManager:
                 "・相手の投稿内容を理解してから返信する\n"
                 "・絵文字は必要な場合のみ0〜2個"
             ),
-            "post_format": "",
+            "post_format": (
+                "・投稿者: @{投稿者}\n"
+                "・投稿URL: {投稿URL}\n"
+                "・投稿本文:\n"
+                "\"\"\"\n"
+                "{投稿本文}\n"
+                "\"\"\""
+            ),
             "instruction": (
                 "投稿内容の文脈に合う視点で自然な返信を1つ作成してください。\n"
                 "・当店の求人に関連する話題であれば、店舗で直接募集していることや、時期・仕事内容・待遇について質問できることを自然に伝えてください。\n"
@@ -1112,6 +1120,11 @@ class ConfigManager:
                 "・仲介・紹介業者のような表現は使用せず、実際の店舗採用担当者として対応してください。"
             ),
             "examples": "",
+            "selection_rule": (
+                "設定された役割・目的・キャラ・知識DB（投稿と関係ある要素のみ）・指示に沿った切り口を内部で3パターン（共感・補足・視点の共有など）検討し、"
+                "対象の投稿に最も自然で噛み合っている1つだけを選んでください。\n"
+                "※検討過程や他案・比較・番号（1. 2. 3. 等）は一切書かず、選んだ1つの{アクション}本文のみを出力してください。"
+            ),
             "ng_rules": (
                 "・仲介業者・紹介業者・斡旋業者のような第三者表現（「ご紹介します」「案内できますよ」等）は禁止\n"
                 "・強い営業感・露骨なスカウト・勧誘文の押し付けは禁止\n"
@@ -1129,6 +1142,12 @@ class ConfigManager:
         paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
         seen_paths = set()
 
+        def _norm_prompt_cell(v: str) -> str:
+            s = (v or "").strip()
+            if s.lower() in ("off", "none", "false", "0", "なし", "無効", "不要", "使わない"):
+                return ""
+            return s
+
         for path in paths:
             if path in seen_paths or not os.path.exists(path):
                 continue
@@ -1143,18 +1162,22 @@ class ConfigManager:
                         break
                 if ai_sheet is not None:
                     res = {
+                        "intro": "__AUTO__",
                         "role": "",
                         "purpose": "",
                         "character": "",
                         "knowledge_db": "",
                         "tone_style": "",
-                        "post_format": "",
+                        "post_format": "__AUTO__",
                         "instruction": "",
                         "examples": "",
+                        "selection_rule": "__AUTO__",
                         "ng_rules": "",
                         "output_rule": "",
                         "has_sheet": True,
                     }
+                    saw_post_row = False
+                    post_format_parts = []
                     rows = list(ai_sheet.iter_rows(values_only=True))
                     for row in rows:
                         if not row:
@@ -1166,30 +1189,45 @@ class ConfigManager:
                         if k_clean in ["項目", "設定項目", "キー", "key", "item"]:
                             continue
                         val = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ""
-                        if "固定" in k_clean or "作成方針" in k_clean or "自動選定" in k_clean:
-                            continue
-                        if val.startswith(("（実行時に自動挿入", "(実行時に自動挿入")):
-                            continue
-                        if any(m in k_clean for m in ["あなたの役割", "役割", "タスク宣言", "role"]):
-                            res["role"] = val
+                        is_legacy_auto = val.startswith(("（実行時に自動挿入", "(実行時に自動挿入"))
+                        if any(m in k_clean for m in ["導入文", "冒頭文", "基本依頼文", "依頼文", "導入", "intro"]):
+                            res["intro"] = _norm_prompt_cell(val)
+                        elif any(m in k_clean for m in ["あなたの役割", "役割", "タスク宣言", "role"]):
+                            res["role"] = _norm_prompt_cell(val)
                         elif any(m in k_clean for m in ["リプライの目的", "返信の目的", "投稿の目的", "目的", "ゴール", "purpose", "goal"]):
-                            res["purpose"] = val
+                            res["purpose"] = _norm_prompt_cell(val)
                         elif any(m in k_clean for m in ["アカウント知識", "知識db", "知識ベース", "知識データ", "店舗の前提知識", "前提知識", "参照情報", "背景知識", "ナレッジ", "店舗情報", "knowledgedb", "knowledge"]):
-                            res["knowledge_db"] = val
+                            res["knowledge_db"] = _norm_prompt_cell(val)
                         elif any(m in k_clean for m in ["キャラ", "立場", "前提", "冒頭", "persona", "character"]):
-                            res["character"] = val
+                            res["character"] = _norm_prompt_cell(val)
                         elif any(m in k_clean for m in ["口調", "文体", "トーン", "語り口", "一人称", "絵文字", "tonestyle", "tone"]):
-                            res["tone_style"] = val
+                            res["tone_style"] = _norm_prompt_cell(val)
+                        elif any(m in k_clean for m in ["作成方針", "自動選定", "選定方針", "selectionrule"]):
+                            res["selection_rule"] = "__AUTO__" if is_legacy_auto else _norm_prompt_cell(val)
                         elif any(m in k_clean for m in ["お手本", "サンプル", "返信例", "例文", "fewshot", "example", "sample"]):
-                            res["examples"] = val
+                            res["examples"] = _norm_prompt_cell(val)
                         elif any(m in k_clean for m in ["ngルール", "ng表現", "禁止ワード", "禁止表現", "避ける", "ngrule", "ng"]):
-                            res["ng_rules"] = val
-                        elif any(m in k_clean for m in ["取得url", "投稿情報", "ポスト情報", "投稿フォーマット", "urlフォーマット", "postformat"]):
-                            res["post_format"] = val
+                            res["ng_rules"] = _norm_prompt_cell(val)
+                        elif any(m in k_clean for m in ["取得url", "対象の投稿情報", "投稿情報", "ポスト情報", "ツイート情報", "投稿フォーマット", "urlフォーマット", "postformat"]):
+                            saw_post_row = True
+                            if is_legacy_auto:
+                                post_format_parts.append("__AUTO__")
+                            else:
+                                norm_pf = _norm_prompt_cell(val)
+                                if norm_pf:
+                                    post_format_parts.append(norm_pf)
                         elif any(m in k_clean for m in ["出力ルール", "出力形式", "禁止", "末尾", "outputrule", "output"]):
-                            res["output_rule"] = val
+                            res["output_rule"] = _norm_prompt_cell(val)
                         elif any(m in k_clean for m in ["プロンプト", "指示", "instruction", "prompt"]):
-                            res["instruction"] = val
+                            res["instruction"] = _norm_prompt_cell(val)
+                    if saw_post_row:
+                        non_auto_parts = [p for p in post_format_parts if p != "__AUTO__"]
+                        if non_auto_parts:
+                            res["post_format"] = "\n---\n".join(non_auto_parts)
+                        elif "__AUTO__" in post_format_parts:
+                            res["post_format"] = "__AUTO__"
+                        else:
+                            res["post_format"] = ""
                     wb.close()
                     return res
 

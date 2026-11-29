@@ -1144,18 +1144,33 @@ class AppLauncherGUI:
         self.txt_messages.delete("1.0", tk.END)
         self.txt_messages.insert(tk.END, f"=== 🤖 AIプロンプト ({self.current_target_file_name}) ===\n")
         self.txt_messages.insert(tk.END, f"AIエンジン: {p_eng} | 固定モデル: {p_mod or '(空欄: 既定自動)'} | 自動切替: {p_fb or '自動'}\n\n")
-        self.txt_messages.insert(tk.END, f"【あなたの役割】\n{self.ai_prompt_config.get('role', '') or '(未設定)'}\n\n")
-        self.txt_messages.insert(tk.END, f"【リプライの目的】\n{self.ai_prompt_config.get('purpose', '') or '(未設定)'}\n\n")
-        self.txt_messages.insert(tk.END, f"【キャラ設定】\n{self.ai_prompt_config.get('character', '') or '(未設定)'}\n\n")
-        self.txt_messages.insert(tk.END, f"【アカウント知識DB】\n{self.ai_prompt_config.get('knowledge_db', '') or '(未設定)'}\n\n")
-        self.txt_messages.insert(tk.END, "【対象の投稿情報】(固定)\n（実行時に自動挿入：投稿者・投稿URL・投稿本文）\n\n")
-        self.txt_messages.insert(tk.END, f"【口調・文体ルール】\n{self.ai_prompt_config.get('tone_style', '') or '(未設定)'}\n\n")
-        self.txt_messages.insert(tk.END, f"【指示】\n{self.ai_prompt_config.get('instruction', '') or '(未設定)'}\n\n")
+        intro_val = str(self.ai_prompt_config.get('intro', '') or '').strip()
+        if intro_val and intro_val != '__AUTO__':
+            self.txt_messages.insert(tk.END, f"【導入文】\n{intro_val}\n\n")
+        elif intro_val == '':
+            self.txt_messages.insert(tk.END, "【導入文】\n(OFF / 未使用)\n\n")
+        self.txt_messages.insert(tk.END, f"【あなたの役割】\n{self.ai_prompt_config.get('role', '') or '(未設定 / OFF)'}\n\n")
+        self.txt_messages.insert(tk.END, f"【キャラ設定】\n{self.ai_prompt_config.get('character', '') or '(未設定 / OFF)'}\n\n")
+        self.txt_messages.insert(tk.END, f"【リプライの目的】\n{self.ai_prompt_config.get('purpose', '') or '(未設定 / OFF)'}\n\n")
+        self.txt_messages.insert(tk.END, f"【アカウント知識DB】\n{self.ai_prompt_config.get('knowledge_db', '') or '(未設定 / OFF)'}\n\n")
+        self.txt_messages.insert(tk.END, f"【口調・文体ルール】\n{self.ai_prompt_config.get('tone_style', '') or '(未設定 / OFF)'}\n\n")
+        pf_val = str(self.ai_prompt_config.get('post_format', '') or '').strip()
+        pf_disp = '（既定の投稿情報ブロックを自動挿入）' if pf_val == '__AUTO__' else (pf_val or '(OFF / 未使用)')
+        if pf_disp.startswith("【対象の投稿情報"):
+            self.txt_messages.insert(tk.END, f"{pf_disp}\n\n")
+        else:
+            self.txt_messages.insert(tk.END, f"【対象の投稿情報】\n{pf_disp}\n\n")
+        self.txt_messages.insert(tk.END, f"【指示】\n{self.ai_prompt_config.get('instruction', '') or '(未設定 / OFF)'}\n\n")
         if str(self.ai_prompt_config.get('examples', '') or '').strip():
             self.txt_messages.insert(tk.END, f"【お手本サンプル】\n{self.ai_prompt_config.get('examples', '')}\n\n")
-        self.txt_messages.insert(tk.END, f"【NGルール】\n{self.ai_prompt_config.get('ng_rules', '') or '(未設定)'}\n\n")
-        self.txt_messages.insert(tk.END, "【作成方針（自動選定）】(固定)\n（実行時に自動挿入：内部で3パターン検討→最適1案のみ出力）\n\n")
-        self.txt_messages.insert(tk.END, f"【出力ルール】\n{self.ai_prompt_config.get('output_rule', '') or '(未設定)'}\n")
+        sr_val = str(self.ai_prompt_config.get('selection_rule', '') or '').strip()
+        sr_disp = '（既定の自動選定ルールを自動挿入）' if sr_val == '__AUTO__' else (sr_val or '(OFF / 未使用)')
+        if sr_disp.startswith("【作成方針"):
+            self.txt_messages.insert(tk.END, f"{sr_disp}\n\n")
+        else:
+            self.txt_messages.insert(tk.END, f"【作成方針（自動選定）】\n{sr_disp}\n\n")
+        self.txt_messages.insert(tk.END, f"【NGルール】\n{self.ai_prompt_config.get('ng_rules', '') or '(未設定 / OFF)'}\n\n")
+        self.txt_messages.insert(tk.END, f"【出力ルール】\n{self.ai_prompt_config.get('output_rule', '') or '(未設定 / OFF)'}\n")
         self.txt_messages.insert(tk.END, "\n=== ✉️ DM内容テンプレート ===\n")
         for i, dm in enumerate(self.dm_templates, 1):
             self.txt_messages.insert(tk.END, f"[{i}] {dm}\n")

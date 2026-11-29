@@ -284,6 +284,8 @@ class XBrowserController:
         self.page: Page = None
         self.last_acted_tweet_url = ""
         self.last_created_post_url = ""
+        self.last_fetched_media_info = ""
+        self._profile_info_cache = {}
         self.last_unavailable_reason = ""
         self.last_error_screenshot = ""
         self.last_login_failure_reason = ""
@@ -1872,6 +1874,61 @@ class XBrowserController:
 
         return ""
 
+    def extract_profile_info_from_current_page(self, expected_screen_name: str = "") -> str:
+        """現在開いているX画面が対象ユーザーのプロフィールページなら、自己紹介・属性などを抽出してキャッシュする"""
+        clean_target = normalize_screen_name(expected_screen_name).lower()
+        try:
+            page = self.ensure_page()
+            cur_url = (page.url or "").split("?")[0].split("#")[0].rstrip("/")
+            if "/status/" in cur_url:
+                return ""
+            if clean_target:
+                tail = cur_url.rsplit("/", 1)[-1].lstrip("@").lower()
+                if tail != clean_target and page.locator('div[data-testid="UserDescription"]').count() == 0:
+                    return ""
+            res = page.evaluate("""() => {
+                const parts = [];
+                const bioEl = document.querySelector('div[data-testid="UserDescription"]');
+                if (bioEl) {
+                    const bio = (bioEl.innerText || '').trim().replace(/\\n+/g, ' / ');
+                    if (bio) parts.push('自己紹介: ' + bio.slice(0, 240));
+                }
+                const headerItems = document.querySelector('div[data-testid="UserProfileHeader_Items"]');
+                if (headerItems) {
+                    const hTxt = (headerItems.innerText || '').trim().replace(/\\s+/g, ' ');
+                    if (hTxt) parts.push('プロフィール欄: ' + hTxt.slice(0, 120));
+                }
+                return parts.join(' | ');
+            }""")
+            info_txt = str(res or "").strip()
+            if info_txt and clean_target:
+                self._profile_info_cache[clean_target] = info_txt
+            return info_txt
+        except Exception:
+            return ""
+
+    def get_profile_info(self, target_screen_name: str = "", allow_navigate: bool = False) -> str:
+        """対象ユーザーのプロフィール情報（自己紹介・属性）をキャッシュまたはプロフィール画面から取得"""
+        clean_target = normalize_screen_name(target_screen_name)
+        key = clean_target.lower()
+        if not key:
+            return ""
+        cached = self._profile_info_cache.get(key)
+        if cached:
+            return cached
+        cur_info = self.extract_profile_info_from_current_page(clean_target)
+        if cur_info:
+            return cur_info
+        if not allow_navigate:
+            return ""
+        try:
+            self.wait_for_profile_ready(clean_target, timeout=12.0)
+            if self.last_unavailable_reason:
+                return ""
+            return self.extract_profile_info_from_current_page(clean_target)
+        except Exception:
+            return ""
+
     def send_direct_message(self, target_screen_name: str, message_text: str, passcode: str = "") -> tuple[str, str]:
         """
         指定ユーザーへのDM送信 (暗号化DMパスコード自動解除・全文章完全入力対応)
@@ -2426,7 +2483,7 @@ class XBrowserController:
         - reason: スキップ理由（"AD" / "REPOST" / "REPLY" / ""）
         - tweet_text: 取得した本文
         """
-        info = {"is_ad": False, "is_repost": False, "is_reply": False, "reason": "", "tweet_text": ""}
+        info = {"is_ad": False, "is_repost": False, "is_reply": False, "reason": "", "tweet_text": "", "media_summary": ""}
         try:
             res = tweet_el.evaluate("""(el, expAuthor) => {
                 const socialEl = el.querySelector('[data-testid="socialContext"]');
@@ -2493,7 +2550,26 @@ class XBrowserController:
                     }
                 }
 
-                return { isAd, isRepost, isReply, tweetText };
+                // 5. 添付情報（画像・動画・リンクカード）簡易取得
+                let mediaParts = [];
+                const photos = Array.from(el.querySelectorAll('[data-testid="tweetPhoto"] img'));
+                if (photos.length > 0) {
+                    const alts = photos
+                        .map(im => (im.getAttribute('alt') || '').trim())
+                        .filter(a => a && a !== '画像' && a !== 'Image');
+                    mediaParts.push(alts.length > 0 ? `画像${photos.length}枚(${alts.slice(0, 2).join(' / ').slice(0, 60)})` : `画像${photos.length}枚`);
+                }
+                if (el.querySelector('[data-testid="videoPlayer"], video')) {
+                    mediaParts.push('動画あり');
+                }
+                const cardEl = el.querySelector('[data-testid="card.wrapper"]');
+                if (cardEl) {
+                    const cardTxt = (cardEl.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 60);
+                    mediaParts.push(cardTxt ? `リンクカード(${cardTxt})` : 'リンクカード');
+                }
+                const mediaSummary = mediaParts.join(' / ');
+
+                return { isAd, isRepost, isReply, tweetText, mediaSummary };
             }""", expected_author or "")
 
             if isinstance(res, dict):
@@ -2501,6 +2577,7 @@ class XBrowserController:
                 info["is_repost"] = bool(res.get("isRepost"))
                 info["is_reply"] = bool(res.get("isReply"))
                 info["tweet_text"] = str(res.get("tweetText") or "").strip()
+                info["media_summary"] = str(res.get("mediaSummary") or "").strip()
                 if info["is_ad"]:
                     info["reason"] = "AD"
                 elif info["is_repost"]:
@@ -2543,7 +2620,7 @@ class XBrowserController:
         - parent_tweet_text: 会話元（親ポスト）の本文（リプライの場合）
         - is_reply: リプライかどうか
         """
-        ctx = {"tweet_text": "", "parent_tweet_text": "", "is_reply": False}
+        ctx = {"tweet_text": "", "parent_tweet_text": "", "is_reply": False, "media_info": ""}
         if not tweet_url or "/status/" not in tweet_url:
             return ctx
         try:
@@ -2582,6 +2659,8 @@ class XBrowserController:
                 focal_info = self._inspect_tweet_article(focal)
                 ctx["tweet_text"] = focal_info.get("tweet_text", "")
                 ctx["is_reply"] = bool(focal_info.get("is_reply"))
+                ctx["media_info"] = focal_info.get("media_summary", "")
+                self.last_fetched_media_info = ctx["media_info"]
 
                 # 対象が画面最上部に位置していて親ポストが上に隠れている場合、少し上へスクロールして再確認
                 if target_idx == 0 and ctx["is_reply"]:
@@ -2635,6 +2714,7 @@ class XBrowserController:
     def get_latest_tweet_info(self, target_screen_name: str) -> tuple[str, str]:
         """対象ユーザーのプロフィールから通常ポスト（リプライ・リポスト除外）の最新 (tweet_url, tweet_text) を取得"""
         clean_target = normalize_screen_name(target_screen_name)
+        self.last_fetched_media_info = ""
         if not clean_target:
             return "", ""
         try:
@@ -2642,6 +2722,7 @@ class XBrowserController:
             self.wait_for_profile_ready(clean_target, timeout=18.0)
             if self.last_unavailable_reason:
                 return "", ""
+            self.extract_profile_info_from_current_page(clean_target)
             tweet_articles = page.locator('div[data-testid="primaryColumn"] article[data-testid="tweet"]')
             if tweet_articles.count() == 0:
                 tweet_articles = page.locator('article[data-testid="tweet"]')
@@ -2654,6 +2735,7 @@ class XBrowserController:
                     print(f"   ⏩ @{clean_target} のプロフィール上部に通常ポストが見つかりませんでした（リプライ・リポスト除外）")
                     return "", ""
                 t_text = (info or {}).get("tweet_text", "")
+                self.last_fetched_media_info = str((info or {}).get("media_summary") or "").strip()
                 if not t_text:
                     try:
                         tel = orig_tweet.locator('div[data-testid="tweetText"]')

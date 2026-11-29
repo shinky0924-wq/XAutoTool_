@@ -28,6 +28,7 @@ import re
 import sys
 import json
 import time
+import random
 import threading
 import urllib.request
 import urllib.error
@@ -653,6 +654,151 @@ class AIGenerator:
         return False
 
     @staticmethod
+    def _is_off_prompt_val(v: str) -> bool:
+        s = (v or "").strip().lower()
+        return not s or s in ("off", "none", "false", "0", "なし", "無効", "不要", "使わない")
+
+    @classmethod
+    def _resolve_post_format_pattern(cls, post_raw: str) -> str:
+        raw = str(post_raw or "").strip()
+        if not raw or raw == "__AUTO__":
+            return raw
+        if cls._is_off_prompt_val(raw):
+            return ""
+        chunks = [c.strip() for c in re.split(r'(?m)^\s*(?:---+|===+)\s*$', raw)]
+        cands = [c for c in chunks if c and not cls._is_off_prompt_val(c)]
+        if not cands:
+            return ""
+        return random.choice(cands) if len(cands) > 1 else cands[0]
+
+    @staticmethod
+    def _render_post_format_with_auto_fill(
+        pattern: str,
+        apply_tags_fn,
+        default_context_block: str,
+        safe_name: str,
+        safe_author_id: str,
+        safe_url: str,
+        safe_post_body: str,
+        safe_parent: str,
+        raw_media: str,
+        raw_profile: str,
+        safe_my_acc: str,
+    ) -> str:
+        raw_pattern = str(pattern or "").strip()
+        had_tag = any(
+            t in raw_pattern
+            for t in (
+                "{投稿情報}", "{投稿者}", "{投稿者ID}", "{投稿URL}",
+                "{投稿本文}", "{元ポスト}", "{添付情報}", "{画像情報}",
+                "{プロフィール情報}", "{自分のアカウント}"
+            )
+        )
+        rendered = apply_tags_fn(raw_pattern)
+        filled_untagged = False
+        has_body_data = ("{投稿情報}" in raw_pattern) or ("{投稿本文}" in raw_pattern)
+        has_parent_data = ("{投稿情報}" in raw_pattern) or ("{元ポスト}" in raw_pattern)
+
+        display_author = (
+            f"@{safe_author_id}"
+            if (not safe_name or safe_name.lstrip("@").lower() == safe_author_id.lower())
+            else f"{safe_name} (@{safe_author_id})"
+        )
+        eff_media_val = raw_media.strip() if raw_media and raw_media.strip() else "なし（または取得不可）"
+        eff_profile_val = raw_profile.strip() if raw_profile and raw_profile.strip() else "不明（取得不可）"
+
+        out_lines = []
+        for line in rendered.splitlines():
+            s = line.strip()
+            if (
+                not s
+                or len(s) > 45
+                or s.startswith(("【", "#", "※", "//"))
+                or re.match(r'^\d+[\.．\s、]', s)
+                or any(w in s for w in ("。", "分析", "感情", "心理", "意図", "目的", "悩み", "関心", "重視", "判断", "推測", "確認"))
+            ):
+                out_lines.append(line)
+                continue
+
+            m_pref = re.match(r'^(\s*[・\-*＊■◆●▶▷▪▫]\s*|\s*)', line)
+            prefix = m_pref.group(1) if m_pref else ""
+            body_part = line[len(prefix):].strip()
+
+            m_colon = re.match(r'^(.*?)[:：]\s*(.*)$', body_part)
+            if m_colon and m_colon.group(2).strip():
+                out_lines.append(line)
+                continue
+
+            label_raw = m_colon.group(1).strip() if m_colon else body_part
+            label_base = re.sub(r'[（(][^）)]*(?:取得|任意|可能|場合)[^）)]*[）)]\s*$', '', label_raw).strip()
+            label_key = re.sub(r'[\s　_・/]+', '', label_base).lower()
+            label_key_nono = label_key.replace("の", "")
+
+            matched_val = None
+            is_block_val = False
+            if label_key_nono in ("投稿者", "投稿者名", "投稿者名前", "投稿アカウント", "アカウント名", "ユーザー名", "投稿主", "対象者", "対象アカウント", "返信者"):
+                matched_val = display_author
+            elif label_key_nono in ("投稿者id", "ユーザーid", "アカウントid", "スクリーンネーム", "対象者id"):
+                matched_val = f"@{safe_author_id}"
+            elif label_key_nono in ("投稿url", "ツイートurl", "ポストurl", "対象url", "対象投稿url", "元ポストurl", "url"):
+                matched_val = safe_url
+            elif label_key_nono in (
+                "投稿本文", "ツイート本文", "ポスト本文", "投稿内容", "ツイート内容", "ポスト内容", "本文",
+                "対象投稿本文", "対象ポスト本文", "対象ツイート本文", "対象投稿内容",
+                "対象者返信本文", "対象者返信内容", "対象者投稿本文", "対象者投稿内容",
+                "対象返信本文", "対象返信内容", "返信本文", "返信内容", "リプライ本文", "リプライ内容"
+            ):
+                matched_val = f'\n"""\n{safe_post_body}\n"""'
+                is_block_val = True
+                has_body_data = True
+            elif label_key_nono in (
+                "元ポスト", "元ツイート", "親ポスト", "親ツイート", "会話元ポスト", "会話元ツイート",
+                "元ポスト本文", "元ツイート本文", "元ポスト内容", "元ツイート内容",
+                "親ポスト本文", "親ツイート本文", "親ポスト内容", "親ツイート内容"
+            ):
+                has_parent_data = True
+                if safe_parent:
+                    matched_val = f'\n"""\n{safe_parent}\n"""'
+                    is_block_val = True
+                else:
+                    matched_val = "なし（通常の単独投稿／対象投稿が元ポスト）"
+            elif label_key_nono in (
+                "投稿画像添付情報", "画像添付情報", "添付情報", "画像情報", "投稿画像", "添付",
+                "メディア情報", "投稿画像動画添付情報", "画像動画", "添付画像", "添付メディア"
+            ):
+                matched_val = eff_media_val
+            elif label_key_nono in (
+                "プロフィール情報", "プロフィール", "自己紹介", "プロフィール文", "プロフィール内容",
+                "対象者プロフィール", "対象者プロフィール情報", "投稿者プロフィール", "投稿者プロフィール情報",
+                "相手プロフィール", "アカウントプロフィール", "bio"
+            ):
+                matched_val = eff_profile_val
+            elif label_key_nono in ("自分アカウント", "送信元アカウント", "使用アカウント", "自アカウント"):
+                matched_val = f"@{safe_my_acc}"
+
+            if matched_val is not None:
+                filled_untagged = True
+                clean_lbl = label_raw.rstrip(":：").strip()
+                if is_block_val:
+                    out_lines.append(f"{prefix}{clean_lbl}:{matched_val}")
+                else:
+                    out_lines.append(f"{prefix}{clean_lbl}: {matched_val}")
+            else:
+                out_lines.append(line)
+
+        result = "\n".join(out_lines)
+        if safe_parent and not has_parent_data:
+            result += f'\n\n【元ポスト（会話の前提）】\n"""\n{safe_parent}\n"""'
+
+        if not had_tag:
+            if not filled_untagged:
+                result = f"{result}\n\n{default_context_block}".strip()
+            elif not has_body_data:
+                result = f'{result}\n\n【対象の投稿本文】\n"""\n{safe_post_body}\n"""'.strip()
+
+        return result
+
+    @staticmethod
     def build_prompt(
         post_url: str = "",
         post_text: str = "",
@@ -660,7 +806,11 @@ class AIGenerator:
         target_name: str = "",
         custom_instruction: str = "",
         parent_post_text: str = "",
-        prompt_config: Optional[dict] = None
+        prompt_config: Optional[dict] = None,
+        media_info: str = "",
+        author_id: str = "",
+        my_account_id: str = "",
+        profile_info: str = ""
     ) -> str:
         action_label = "リプライ（返信）" if "reply" in action_type.lower() else "引用リツイート（感想・紹介）"
         safe_name = target_name if target_name else "ユーザー"
@@ -668,11 +818,34 @@ class AIGenerator:
         has_parent = bool(parent_post_text and parent_post_text.strip())
         safe_parent = parent_post_text.strip() if has_parent else ""
 
+        if isinstance(prompt_config, dict):
+            if not media_info:
+                media_info = str(prompt_config.get("_runtime_media_info", "") or "").strip()
+            if not profile_info:
+                profile_info = str(prompt_config.get("_runtime_profile_info", "") or "").strip()
+            if not author_id:
+                author_id = str(prompt_config.get("_runtime_author_id", "") or "").strip()
+            if not my_account_id:
+                my_account_id = str(prompt_config.get("_runtime_my_account_id", "") or "").strip()
+
+        raw_media_str = media_info.strip() if media_info else ""
+        raw_profile_str = profile_info.strip() if profile_info else ""
+        safe_media = raw_media_str if raw_media_str else "なし"
+        safe_profile = raw_profile_str if raw_profile_str else "なし"
+        safe_author_id = (author_id or safe_name).lstrip("@").strip() or "ユーザー"
+        safe_my_acc = my_account_id.lstrip("@").strip() or "未設定"
+
+        extra_ctx_lines = ""
+        if raw_media_str:
+            extra_ctx_lines += f"\n・投稿画像・添付情報: {raw_media_str}"
+        if raw_profile_str:
+            extra_ctx_lines += f"\n・プロフィール情報: {raw_profile_str}"
+
         if has_parent:
             safe_post_body = post_text.strip() if post_text and post_text.strip() else "（返信本文取得不可・元ポストや対象者に合わせて自然な共感メッセージを作成）"
             default_context_block = f"""【対象の投稿情報（やり取り・返信への反応）】
 ・投稿者: @{safe_name}
-・投稿URL: {safe_url}
+・投稿URL: {safe_url}{extra_ctx_lines}
 
 【元ポスト（会話の前提）】
 \"\"\"
@@ -688,7 +861,7 @@ class AIGenerator:
             safe_post_body = post_text.strip() if post_text and post_text.strip() else "（投稿本文取得不可・投稿者名や文脈に合わせて自然な応援/共感メッセージを作成）"
             default_context_block = f"""【対象の投稿情報】
 ・投稿者: @{safe_name}
-・投稿URL: {safe_url}
+・投稿URL: {safe_url}{extra_ctx_lines}
 ・投稿本文:
 \"\"\"
 {safe_post_body}
@@ -698,9 +871,14 @@ class AIGenerator:
         def _apply_tags(tmpl: str) -> str:
             out = (tmpl or "").replace("{アクション}", action_label)
             out = out.replace("{投稿情報}", default_context_block)
+            out = out.replace("{投稿者ID}", safe_author_id)
             out = out.replace("{投稿者}", safe_name)
             out = out.replace("{投稿URL}", safe_url)
             out = out.replace("{投稿本文}", safe_post_body)
+            out = out.replace("{添付情報}", safe_media)
+            out = out.replace("{画像情報}", safe_media)
+            out = out.replace("{プロフィール情報}", safe_profile)
+            out = out.replace("{自分のアカウント}", safe_my_acc)
             out = out.replace("{元ポスト}", safe_parent if safe_parent else "なし")
             return out
 
@@ -711,19 +889,29 @@ class AIGenerator:
             f"※検討過程や他案・比較・番号（1. 2. 3. 等）は一切書かず、選んだ1つの{action_label}本文のみを出力してください。"
         )
 
+        _is_off_val = AIGenerator._is_off_prompt_val
+
         if isinstance(prompt_config, dict) and any(
             k in prompt_config
-            for k in ("role", "purpose", "character", "knowledge_db", "tone_style", "post_format", "instruction", "examples", "ng_rules", "output_rule")
+            for k in ("intro", "role", "purpose", "character", "knowledge_db", "tone_style", "post_format", "instruction", "examples", "selection_rule", "ng_rules", "output_rule")
         ):
             parts = []
             action_intro = f"以下の投稿に対して、魅力的な{action_label}のメッセージを作成してください。"
+            intro_raw = str(prompt_config.get("intro", "__AUTO__") if "intro" in prompt_config else "__AUTO__").strip()
             role_raw = str(prompt_config.get("role", "") or "").strip()
+            if _is_off_val(role_raw):
+                role_raw = ""
             char_raw = str(prompt_config.get("character", "") or "").strip()
-            has_task_in_role = bool(role_raw and ("{アクション}" in role_raw or "作成してください" in role_raw or "リプライ" in role_raw or "引用" in role_raw))
-            has_task_in_char = bool(not role_raw and char_raw and ("{アクション}" in char_raw or "作成してください" in char_raw))
+            if _is_off_val(char_raw):
+                char_raw = ""
 
-            if not has_task_in_role and not has_task_in_char:
-                parts.append(action_intro)
+            if intro_raw == "__AUTO__":
+                has_task_in_role = bool(role_raw and ("{アクション}" in role_raw or "作成してください" in role_raw or "リプライ" in role_raw or "引用" in role_raw))
+                has_task_in_char = bool(not role_raw and char_raw and ("{アクション}" in char_raw or "作成してください" in char_raw))
+                if not has_task_in_role and not has_task_in_char:
+                    parts.append(action_intro)
+            elif not _is_off_val(intro_raw):
+                parts.append(_apply_tags(intro_raw))
 
             if role_raw:
                 rendered_role = _apply_tags(role_raw)
@@ -732,14 +920,6 @@ class AIGenerator:
                 else:
                     parts.append(f"【あなたの役割】\n{rendered_role}")
 
-            purpose_raw = str(prompt_config.get("purpose", "") or "").strip()
-            if purpose_raw:
-                rendered_purpose = _apply_tags(purpose_raw)
-                if rendered_purpose.lstrip().startswith(("【リプライの目的", "【目的")):
-                    parts.append(rendered_purpose)
-                else:
-                    parts.append(f"【リプライの目的】\n{rendered_purpose}")
-
             if char_raw:
                 rendered_char = _apply_tags(char_raw)
                 if rendered_char.lstrip().startswith(("【キャラ", "【役割")):
@@ -747,33 +927,61 @@ class AIGenerator:
                 else:
                     parts.append(f"【キャラ設定】\n{rendered_char}")
 
+            purpose_raw = str(prompt_config.get("purpose", "") or "").strip()
+            if not _is_off_val(purpose_raw):
+                rendered_purpose = _apply_tags(purpose_raw)
+                if rendered_purpose.lstrip().startswith(("【リプライの目的", "【目的")):
+                    parts.append(rendered_purpose)
+                else:
+                    parts.append(f"【リプライの目的】\n{rendered_purpose}")
+
             knowledge_raw = str(prompt_config.get("knowledge_db", "") or "").strip()
-            if knowledge_raw:
+            if not _is_off_val(knowledge_raw):
                 rendered_knowledge = _apply_tags(knowledge_raw)
                 if rendered_knowledge.lstrip().startswith(("【アカウント知識", "【知識", "【店舗の前提知識", "【参照情報", "【前提知識", "【背景知識", "【店舗プロフィール")):
                     parts.append(rendered_knowledge)
                 else:
                     parts.append(f"【アカウント知識DB】\n{rendered_knowledge}")
 
-            post_raw = str(prompt_config.get("post_format", "") or "").strip()
-            if post_raw:
-                rendered_post = _apply_tags(post_raw)
-                if has_parent and "{元ポスト}" not in post_raw and "{投稿情報}" not in post_raw:
-                    rendered_post += f'\n\n【元ポスト（会話の前提）】\n"""\n{safe_parent}\n"""'
-                parts.append(rendered_post)
-            else:
-                parts.append(default_context_block)
-
             tone_raw = str(prompt_config.get("tone_style", "") or "").strip()
-            if tone_raw:
+            if not _is_off_val(tone_raw):
                 rendered_tone = _apply_tags(tone_raw)
                 if rendered_tone.lstrip().startswith(("【口調", "【文体")):
                     parts.append(rendered_tone)
                 else:
                     parts.append(f"【口調・文体ルール】\n{rendered_tone}")
 
+            if "_resolved_post_format" in prompt_config:
+                chosen_post = str(prompt_config.get("_resolved_post_format") or "").strip()
+            else:
+                post_raw = str(prompt_config.get("post_format", "__AUTO__") if "post_format" in prompt_config else "__AUTO__").strip()
+                chosen_post = AIGenerator._resolve_post_format_pattern(post_raw)
+
+            if chosen_post == "__AUTO__":
+                parts.append(default_context_block)
+            elif chosen_post and not _is_off_val(chosen_post):
+                rendered_post = AIGenerator._render_post_format_with_auto_fill(
+                    pattern=chosen_post,
+                    apply_tags_fn=_apply_tags,
+                    default_context_block=default_context_block,
+                    safe_name=safe_name,
+                    safe_author_id=safe_author_id,
+                    safe_url=safe_url,
+                    safe_post_body=safe_post_body,
+                    safe_parent=safe_parent,
+                    raw_media=raw_media_str,
+                    raw_profile=raw_profile_str,
+                    safe_my_acc=safe_my_acc,
+                )
+                if rendered_post.lstrip().startswith(("【対象の投稿情報", "【投稿情報", "【対象投稿", "【取得情報", "【相手の投稿")) or "\n【対象の投稿情報" in rendered_post:
+                    parts.append(rendered_post)
+                else:
+                    parts.append(f"【対象の投稿情報】\n{rendered_post}")
+
             has_ai_sheet = bool(prompt_config.get("has_sheet"))
             instr_raw = str(prompt_config.get("instruction", "") or "").strip()
+            if _is_off_val(instr_raw):
+                instr_raw = ""
             if not has_ai_sheet and not instr_raw and custom_instruction:
                 instr_raw = str(custom_instruction).strip()
             if instr_raw:
@@ -782,29 +990,37 @@ class AIGenerator:
                     parts.append(rendered_instr)
                 else:
                     parts.append(f"【指示】\n{rendered_instr}")
-            elif context_note.strip():
+            elif context_note.strip() and bool(chosen_post):
                 parts.append(context_note.strip())
 
             examples_raw = str(prompt_config.get("examples", "") or "").strip()
-            if examples_raw:
+            if not _is_off_val(examples_raw):
                 rendered_examples = _apply_tags(examples_raw)
                 if rendered_examples.lstrip().startswith(("【お手本", "【サンプル", "【参考例")):
                     parts.append(rendered_examples)
                 else:
                     parts.append(f"【お手本サンプル（参考例）】\n{rendered_examples}")
 
+            sel_raw = str(prompt_config.get("selection_rule", "__AUTO__") if "selection_rule" in prompt_config else "__AUTO__").strip()
+            if sel_raw == "__AUTO__":
+                parts.append(internal_selection_rule)
+            elif not _is_off_val(sel_raw):
+                rendered_sel = _apply_tags(sel_raw)
+                if rendered_sel.lstrip().startswith(("【作成方針", "【自動選定", "【選定方針")):
+                    parts.append(rendered_sel)
+                else:
+                    parts.append(f"【作成方針（自動選定）】\n{rendered_sel}")
+
             ng_raw = str(prompt_config.get("ng_rules", "") or "").strip()
-            if ng_raw:
+            if not _is_off_val(ng_raw):
                 rendered_ng = _apply_tags(ng_raw)
                 if rendered_ng.lstrip().upper().startswith("【NG"):
                     parts.append(rendered_ng)
                 else:
                     parts.append(f"【NGルール】\n{rendered_ng}")
 
-            parts.append(internal_selection_rule)
-
             rule_raw = str(prompt_config.get("output_rule", "") or "").strip()
-            if rule_raw:
+            if not _is_off_val(rule_raw):
                 rendered_rule = _apply_tags(rule_raw)
                 if rendered_rule.lstrip().startswith("【出力"):
                     parts.append(rendered_rule)
@@ -1188,7 +1404,11 @@ class AIGenerator:
         prompt_config: Optional[dict] = None,
         model_name: str = "",
         fallback_spec: str = "",
-        logger = None
+        logger = None,
+        media_info: str = "",
+        author_id: str = "",
+        my_account_id: str = "",
+        profile_info: str = ""
     ) -> Tuple[bool, str, str]:
         """
         プライマリAI生成を実行し、失敗/タイムアウト/上限時には別モデル・別AIへ自動切替する統合エントリーポイント。
@@ -1204,6 +1424,16 @@ class AIGenerator:
                     pass
             print(msg)
 
+        eff_prompt_cfg = dict(prompt_config) if isinstance(prompt_config, dict) else prompt_config
+        if isinstance(eff_prompt_cfg, dict):
+            eff_prompt_cfg["_runtime_media_info"] = media_info or eff_prompt_cfg.get("_runtime_media_info", "")
+            eff_prompt_cfg["_runtime_profile_info"] = profile_info or eff_prompt_cfg.get("_runtime_profile_info", "")
+            eff_prompt_cfg["_runtime_author_id"] = author_id or eff_prompt_cfg.get("_runtime_author_id", "")
+            eff_prompt_cfg["_runtime_my_account_id"] = my_account_id or eff_prompt_cfg.get("_runtime_my_account_id", "")
+            if "_resolved_post_format" not in eff_prompt_cfg:
+                raw_pf = str(eff_prompt_cfg.get("post_format", "__AUTO__") if "post_format" in eff_prompt_cfg else "__AUTO__").strip()
+                eff_prompt_cfg["_resolved_post_format"] = cls._resolve_post_format_pattern(raw_pf)
+
         eng_entries = cls.parse_engine_list(engine, primary_model=model_name)
         prim_spec_eng, prim_mod, prim_ov = eng_entries[0]
         prim_key = prim_ov or api_key
@@ -1217,7 +1447,11 @@ class AIGenerator:
             target_name,
             custom_prompt,
             parent_post_text=parent_post_text,
-            prompt_config=prompt_config,
+            prompt_config=eff_prompt_cfg,
+            media_info=media_info,
+            author_id=author_id,
+            my_account_id=my_account_id,
+            profile_info=profile_info,
         )
         est_prompt_tok = cls.estimate_tokens(preview_prompt)
         _log(f"   📤 [AI送信プロンプト全文 / {prim_label}] (入力 {len(preview_prompt)}文字 / 目安約{est_prompt_tok} tok)")
@@ -1258,7 +1492,7 @@ class AIGenerator:
                     base_dir=base_dir,
                     slot_id=slot_id,
                     parent_post_text=parent_post_text,
-                    prompt_config=prompt_config,
+                    prompt_config=eff_prompt_cfg,
                     model_name=cand_mod,
                     is_fallback=is_fb
                 )
@@ -1273,7 +1507,7 @@ class AIGenerator:
                 page=page,
                 use_dedicated_window=use_dedicated_window,
                 parent_post_text=parent_post_text,
-                prompt_config=prompt_config,
+                prompt_config=eff_prompt_cfg,
                 model_name=cand_mod
             )
 
