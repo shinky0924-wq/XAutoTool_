@@ -563,11 +563,11 @@ class AppLauncherGUI:
                 prefs = {}
 
         self.var_concurrency = tk.IntVar(value=1)
-        lbl_mode = tk.Label(self.opt_box, text="🪟 窓数 (1~5窓):", font=("Meiryo", 8, "bold"), fg="#1E293B")
+        lbl_mode = tk.Label(self.opt_box, text="🪟 窓数 (1~20窓):", font=("Meiryo", 8, "bold"), fg="#1E293B")
         lbl_mode.pack(side=tk.LEFT, padx=3)
-        self.cb_conc = ttk.Combobox(self.opt_box, textvariable=self.var_concurrency, values=[1, 2, 3, 4, 5], width=4, state="readonly")
+        self.cb_conc = ttk.Combobox(self.opt_box, textvariable=self.var_concurrency, values=list(range(1, 21)), width=4, state="readonly")
         self.cb_conc.pack(side=tk.LEFT, padx=2)
-        lbl_conc_sub = tk.Label(self.opt_box, text="窓 (1=超安全ローテ, 2〜5=同時並列)", font=("Meiryo", 8), fg="#475569")
+        lbl_conc_sub = tk.Label(self.opt_box, text="窓 (1=安全ローテ, 2〜20=同時並列・待機時枠譲渡)", font=("Meiryo", 8), fg="#475569")
         lbl_conc_sub.pack(side=tk.LEFT, padx=3)
 
         self.var_headless = tk.BooleanVar(value=False)
@@ -741,30 +741,84 @@ class AppLauncherGUI:
         sub_nb = ttk.Notebook(self.tab_targets)
         sub_nb.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
 
-        # サブタブ1: 検索キーワード (最新/おすすめ)
+        # サブタブ1: 検索キーワード (命令別: DM / リプライ / 引用RT)
         frame_kw = ttk.Frame(sub_nb)
         sub_nb.add(frame_kw, text=" 🔍 検索キーワード ")
-        cols_kw = ("検索キーワード", "検索種別")
+        cols_kw = ("命令", "検索キーワード", "検索種別")
         self.tree_kw = ttk.Treeview(frame_kw, columns=cols_kw, show="headings")
         for c in cols_kw:
             self.tree_kw.heading(c, text=c)
-            self.tree_kw.column(c, width=200)
+            self.tree_kw.column(c, width=180)
+        self.tree_kw.column("命令", width=100)
         self.tree_kw.pack(fill=tk.BOTH, expand=True)
 
-        # サブタブ2: リプライURL & フォローURL
+        # サブタブ2: リプライURL & フォローURL (命令別: DM / リプライ / 引用RT)
         frame_url = ttk.Frame(sub_nb)
         sub_nb.add(frame_url, text=" 🌐 URLリスト (リプライ/フォロー) ")
-        cols_u = ("種別", "URL", "備考")
+        cols_u = ("命令", "種別", "URL", "備考")
         self.tree_urls = ttk.Treeview(frame_url, columns=cols_u, show="headings")
         for c in cols_u:
             self.tree_urls.heading(c, text=c)
-            self.tree_urls.column(c, width=120)
-        self.tree_urls.column("URL", width=400)
+            self.tree_urls.column(c, width=110)
+        self.tree_urls.column("命令", width=95)
+        self.tree_urls.column("URL", width=360)
         self.tree_urls.pack(fill=tk.BOTH, expand=True)
 
         # サブタブ3: DM内容 & リプライ内容 & AIプロンプト
         frame_msg = ttk.Frame(sub_nb)
         sub_nb.add(frame_msg, text=" ✉️ 送信文面＆AIプロンプト ")
+
+        ft_panel = tk.LabelFrame(
+            frame_msg,
+            text=" 📌 AI出力後の固定文章挿入（ボタンで選択 → 即Excel保存） ",
+            font=("Meiryo", 8, "bold"),
+            padx=8,
+            pady=6,
+            bg="#FFFBEB",
+            fg="#92400E",
+        )
+        ft_panel.pack(fill=tk.X, padx=6, pady=(6, 4))
+
+        ft_header = tk.Frame(ft_panel, bg="#FFFBEB")
+        ft_header.pack(fill=tk.X, pady=(0, 4))
+        self._lbl_ft_target_file = tk.Label(
+            ft_header,
+            text="対象Excel: 読込中...",
+            font=("Meiryo", 8, "bold"),
+            bg="#FFFBEB",
+            fg="#1E293B",
+        )
+        self._lbl_ft_target_file.pack(side=tk.LEFT)
+        ttk.Button(
+            ft_header,
+            text="📘 Excelを開く",
+            command=lambda: self._open_file(getattr(self, "current_target_file_name", "アカウント名.xlsx")),
+        ).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(ft_header, text="🔄 再読込", command=self.reload_all_configs).pack(side=tk.RIGHT, padx=2)
+
+        ft_btn_row = tk.Frame(ft_panel, bg="#FFFBEB")
+        ft_btn_row.pack(fill=tk.X)
+
+        self._ft_mode_buttons = {}
+        for kind_key, kind_label in [("dm", "✉️ DM"), ("reply", "💬 リプライ"), ("quote", "🔁 引用RT")]:
+            grp = tk.Frame(ft_btn_row, bg="#FFFFFF", bd=1, relief=tk.SOLID, padx=6, pady=3)
+            grp.pack(side=tk.LEFT, padx=(0, 8))
+            tk.Label(grp, text=f"{kind_label}:", font=("Meiryo", 8, "bold"), bg="#FFFFFF", fg="#334155").pack(side=tk.LEFT, padx=(0, 4))
+            self._ft_mode_buttons[kind_key] = {}
+            for m_key, m_label in [("off", "OFF"), ("sequential", "順番"), ("random", "ランダム")]:
+                btn = tk.Button(
+                    grp,
+                    text=m_label,
+                    font=("Meiryo", 8, "bold"),
+                    padx=8,
+                    pady=2,
+                    relief=tk.FLAT,
+                    cursor="hand2",
+                    command=lambda ak=kind_key, mv=m_key: self._set_fixed_text_mode_from_gui(ak, mv),
+                )
+                btn.pack(side=tk.LEFT, padx=1)
+                self._ft_mode_buttons[kind_key][m_key] = btn
+
         self.txt_messages = scrolledtext.ScrolledText(frame_msg, wrap=tk.WORD, font=("Meiryo", 9))
         self.txt_messages.pack(fill=tk.BOTH, expand=True)
 
@@ -1068,30 +1122,82 @@ class AppLauncherGUI:
         self.dm_templates = []
         self.reply_templates = []
         self.quote_templates = []
+        self.dm_ai_prompt_config = {}
         self.ai_prompt_config = {}
+        self.quote_ai_prompt_config = {}
 
         if os.path.exists(name_path):
             try:
                 wb = openpyxl.load_workbook(name_path, data_only=True)
 
-                # 検索キーワード
-                if "検索キーワード" in wb.sheetnames:
-                    kw_sheet = wb["検索キーワード"]
-                    for r in kw_sheet.iter_rows(min_row=2, values_only=True):
+                # 検索キーワード (命令別シート優先、無ければ旧共通シート)
+                has_split_kw = any(
+                    f"{prefix}{sfx}" in wb.sheetnames
+                    for prefix in ("検索_", "検索キーワード_")
+                    for sfx in ("DM", "リプライ", "リプ", "引用RT", "引用リツイート")
+                )
+                if has_split_kw:
+                    for cmd_lbl, sname_cands in [
+                        ("DM", ["検索_DM", "検索キーワード_DM"]),
+                        ("リプライ", ["検索_リプライ", "検索_リプ", "検索キーワード_リプライ"]),
+                        ("引用RT", ["検索_引用RT", "検索_引用リツイート", "検索キーワード_引用RT", "検索キーワード_引用リツイート"]),
+                    ]:
+                        for sname in sname_cands:
+                            if sname in wb.sheetnames:
+                                for r in wb[sname].iter_rows(min_row=2, values_only=True):
+                                    if r and r[0]:
+                                        self.keywords_data.append({"cmd": cmd_lbl, "keyword": str(r[0]), "type": str(r[1]) if len(r) > 1 and r[1] else "最新"})
+                                break
+                elif "検索キーワード" in wb.sheetnames:
+                    for r in wb["検索キーワード"].iter_rows(min_row=2, values_only=True):
                         if r and r[0]:
-                            self.keywords_data.append({"keyword": str(r[0]), "type": str(r[1]) if len(r) > 1 and r[1] else "最新"})
+                            self.keywords_data.append({"cmd": "共通", "keyword": str(r[0]), "type": str(r[1]) if len(r) > 1 and r[1] else "最新"})
 
-                # URLリスト_リプライ
-                if "URLリスト_リプライ" in wb.sheetnames:
+                # URLリスト_リプライ (命令別シート優先、無ければ旧共通シート)
+                has_split_rep = any(
+                    f"{prefix}{sfx}" in wb.sheetnames
+                    for prefix in ("リプURL_", "リプライURL_", "URLリスト_リプライ_")
+                    for sfx in ("DM", "リプライ", "リプ", "引用RT", "引用リツイート")
+                )
+                if has_split_rep:
+                    for cmd_lbl, sname_cands in [
+                        ("DM", ["リプURL_DM", "リプライURL_DM", "URLリスト_リプライ_DM"]),
+                        ("リプライ", ["リプURL_リプライ", "リプURL_リプ", "リプライURL_リプライ", "URLリスト_リプライ_リプライ"]),
+                        ("引用RT", ["リプURL_引用RT", "リプURL_引用リツイート", "リプライURL_引用RT", "URLリスト_リプライ_引用RT", "URLリスト_リプライ_引用リツイート"]),
+                    ]:
+                        for sname in sname_cands:
+                            if sname in wb.sheetnames:
+                                for r in wb[sname].iter_rows(min_row=2, values_only=True):
+                                    if r and r[0]:
+                                        self.reply_urls_data.append({"cmd": cmd_lbl, "url": str(r[0]), "note": str(r[1]) if len(r) > 1 and r[1] else ""})
+                                break
+                elif "URLリスト_リプライ" in wb.sheetnames:
                     for r in wb["URLリスト_リプライ"].iter_rows(min_row=2, values_only=True):
                         if r and r[0]:
-                            self.reply_urls_data.append(str(r[0]))
+                            self.reply_urls_data.append({"cmd": "共通", "url": str(r[0]), "note": str(r[1]) if len(r) > 1 and r[1] else ""})
 
-                # URLリスト_フォロー
-                if "URLリスト_フォロー" in wb.sheetnames:
+                # URLリスト_フォロー (命令別シート優先、無ければ旧共通シート)
+                has_split_fol = any(
+                    f"{prefix}{sfx}" in wb.sheetnames
+                    for prefix in ("フォローURL_", "URLリスト_フォロー_")
+                    for sfx in ("DM", "リプライ", "リプ", "引用RT", "引用リツイート")
+                )
+                if has_split_fol:
+                    for cmd_lbl, sname_cands in [
+                        ("DM", ["フォローURL_DM", "URLリスト_フォロー_DM"]),
+                        ("リプライ", ["フォローURL_リプライ", "フォローURL_リプ", "URLリスト_フォロー_リプライ"]),
+                        ("引用RT", ["フォローURL_引用RT", "フォローURL_引用リツイート", "URLリスト_フォロー_引用RT", "URLリスト_フォロー_引用リツイート"]),
+                    ]:
+                        for sname in sname_cands:
+                            if sname in wb.sheetnames:
+                                for r in wb[sname].iter_rows(min_row=2, values_only=True):
+                                    if r and r[0]:
+                                        self.follow_urls_data.append({"cmd": cmd_lbl, "url": str(r[0]), "note": str(r[1]) if len(r) > 1 and r[1] else ""})
+                                break
+                elif "URLリスト_フォロー" in wb.sheetnames:
                     for r in wb["URLリスト_フォロー"].iter_rows(min_row=2, values_only=True):
                         if r and r[0]:
-                            self.follow_urls_data.append(str(r[0]))
+                            self.follow_urls_data.append({"cmd": "共通", "url": str(r[0]), "note": str(r[1]) if len(r) > 1 and r[1] else ""})
 
                 # DM内容
                 if "DM内容" in wb.sheetnames:
@@ -1116,22 +1222,32 @@ class AppLauncherGUI:
                 self.log(f"⚠️ アカウント名.xlsx 読込エラー: {e}")
 
             try:
-                self.ai_prompt_config = self.config_mgr.load_ai_prompt_config(target_path_override=name_path)
+                self.dm_ai_prompt_config = self.config_mgr.load_ai_prompt_config(target_path_override=name_path, action_type="dm")
+                self.ai_prompt_config = self.config_mgr.load_ai_prompt_config(target_path_override=name_path, action_type="reply")
+                self.quote_ai_prompt_config = self.config_mgr.load_ai_prompt_config(target_path_override=name_path, action_type="quote")
             except Exception:
+                self.dm_ai_prompt_config = {}
                 self.ai_prompt_config = {}
+                self.quote_ai_prompt_config = {}
 
         # サブテーブル反映
         for item in self.tree_kw.get_children():
             self.tree_kw.delete(item)
         for kw in self.keywords_data:
-            self.tree_kw.insert("", tk.END, values=(kw["keyword"], kw["type"]))
+            self.tree_kw.insert("", tk.END, values=(kw.get("cmd", "共通"), kw["keyword"], kw["type"]))
 
         for item in self.tree_urls.get_children():
             self.tree_urls.delete(item)
         for u in self.reply_urls_data:
-            self.tree_urls.insert("", tk.END, values=("リプライURL", u, ""))
+            if isinstance(u, dict):
+                self.tree_urls.insert("", tk.END, values=(u.get("cmd", "共通"), "リプライURL", u["url"], u.get("note", "")))
+            else:
+                self.tree_urls.insert("", tk.END, values=("共通", "リプライURL", u, ""))
         for u in self.follow_urls_data:
-            self.tree_urls.insert("", tk.END, values=("フォローURL", u, ""))
+            if isinstance(u, dict):
+                self.tree_urls.insert("", tk.END, values=(u.get("cmd", "共通"), "フォローURL", u["url"], u.get("note", "")))
+            else:
+                self.tree_urls.insert("", tk.END, values=("共通", "フォローURL", u, ""))
 
         # 文面＆AIプロンプトテキスト表示
         try:
@@ -1144,33 +1260,51 @@ class AppLauncherGUI:
         self.txt_messages.delete("1.0", tk.END)
         self.txt_messages.insert(tk.END, f"=== 🤖 AIプロンプト ({self.current_target_file_name}) ===\n")
         self.txt_messages.insert(tk.END, f"AIエンジン: {p_eng} | 固定モデル: {p_mod or '(空欄: 既定自動)'} | 自動切替: {p_fb or '自動'}\n\n")
-        intro_val = str(self.ai_prompt_config.get('intro', '') or '').strip()
-        if intro_val and intro_val != '__AUTO__':
-            self.txt_messages.insert(tk.END, f"【導入文】\n{intro_val}\n\n")
-        elif intro_val == '':
-            self.txt_messages.insert(tk.END, "【導入文】\n(OFF / 未使用)\n\n")
-        self.txt_messages.insert(tk.END, f"【あなたの役割】\n{self.ai_prompt_config.get('role', '') or '(未設定 / OFF)'}\n\n")
-        self.txt_messages.insert(tk.END, f"【キャラ設定】\n{self.ai_prompt_config.get('character', '') or '(未設定 / OFF)'}\n\n")
-        self.txt_messages.insert(tk.END, f"【リプライの目的】\n{self.ai_prompt_config.get('purpose', '') or '(未設定 / OFF)'}\n\n")
-        self.txt_messages.insert(tk.END, f"【アカウント知識DB】\n{self.ai_prompt_config.get('knowledge_db', '') or '(未設定 / OFF)'}\n\n")
-        self.txt_messages.insert(tk.END, f"【口調・文体ルール】\n{self.ai_prompt_config.get('tone_style', '') or '(未設定 / OFF)'}\n\n")
-        pf_val = str(self.ai_prompt_config.get('post_format', '') or '').strip()
-        pf_disp = '（既定の投稿情報ブロックを自動挿入）' if pf_val == '__AUTO__' else (pf_val or '(OFF / 未使用)')
-        if pf_disp.startswith("【対象の投稿情報"):
-            self.txt_messages.insert(tk.END, f"{pf_disp}\n\n")
-        else:
-            self.txt_messages.insert(tk.END, f"【対象の投稿情報】\n{pf_disp}\n\n")
-        self.txt_messages.insert(tk.END, f"【指示】\n{self.ai_prompt_config.get('instruction', '') or '(未設定 / OFF)'}\n\n")
-        if str(self.ai_prompt_config.get('examples', '') or '').strip():
-            self.txt_messages.insert(tk.END, f"【お手本サンプル】\n{self.ai_prompt_config.get('examples', '')}\n\n")
-        sr_val = str(self.ai_prompt_config.get('selection_rule', '') or '').strip()
-        sr_disp = '（既定の自動選定ルールを自動挿入）' if sr_val == '__AUTO__' else (sr_val or '(OFF / 未使用)')
-        if sr_disp.startswith("【作成方針"):
-            self.txt_messages.insert(tk.END, f"{sr_disp}\n\n")
-        else:
-            self.txt_messages.insert(tk.END, f"【作成方針（自動選定）】\n{sr_disp}\n\n")
-        self.txt_messages.insert(tk.END, f"【NGルール】\n{self.ai_prompt_config.get('ng_rules', '') or '(未設定 / OFF)'}\n\n")
-        self.txt_messages.insert(tk.END, f"【出力ルール】\n{self.ai_prompt_config.get('output_rule', '') or '(未設定 / OFF)'}\n")
+
+        def _render_gui_prompt_block(title: str, cfg: dict, mode_kind: str):
+            self.txt_messages.insert(tk.END, f"--- {title} ---\n")
+            intro_val = str(cfg.get('intro', '') or '').strip()
+            if intro_val and intro_val != '__AUTO__':
+                self.txt_messages.insert(tk.END, f"【導入文】\n{intro_val}\n\n")
+            elif intro_val == '':
+                self.txt_messages.insert(tk.END, "【導入文】\n(OFF / 未使用)\n\n")
+            self.txt_messages.insert(tk.END, f"【あなたの役割】\n{cfg.get('role', '') or '(未設定 / OFF)'}\n\n")
+            self.txt_messages.insert(tk.END, f"【キャラ設定】\n{cfg.get('character', '') or '(未設定 / OFF)'}\n\n")
+            p_lbl = "【DMの目的】" if mode_kind == "dm" else ("【引用リツイートの目的】" if mode_kind == "quote" else "【リプライの目的】")
+            self.txt_messages.insert(tk.END, f"{p_lbl}\n{cfg.get('purpose', '') or '(未設定 / OFF)'}\n\n")
+            self.txt_messages.insert(tk.END, f"【具体的なCTA（行動喚起）】\n{cfg.get('cta', '') or '(未設定 / OFF)'}\n\n")
+            self.txt_messages.insert(tk.END, f"【アカウント知識DB】\n{cfg.get('knowledge_db', '') or '(未設定 / OFF)'}\n\n")
+            self.txt_messages.insert(tk.END, f"【口調・文体ルール】\n{cfg.get('tone_style', '') or '(未設定 / OFF)'}\n\n")
+            pf_val = str(cfg.get('post_format', '') or '').strip()
+            pf_disp = '（既定の投稿情報ブロックを自動挿入）' if pf_val == '__AUTO__' else (pf_val or '(OFF / 未使用)')
+            if pf_disp.startswith(("【対象の投稿情報", "【取得情報", "【相手の投稿")):
+                self.txt_messages.insert(tk.END, f"{pf_disp}\n\n")
+            else:
+                self.txt_messages.insert(tk.END, f"【対象の投稿情報】\n{pf_disp}\n\n")
+            i_lbl = "【DM元の分析・文章作成指示】" if mode_kind == "dm" else ("【引用元の分析・文章作成指示】" if mode_kind == "quote" else "【リプライ元の分析・文章作成指示】")
+            self.txt_messages.insert(tk.END, f"{i_lbl}\n{cfg.get('instruction', '') or '(未設定 / OFF)'}\n\n")
+            if str(cfg.get('examples', '') or '').strip():
+                self.txt_messages.insert(tk.END, f"【お手本サンプル】\n{cfg.get('examples', '')}\n\n")
+            sr_val = str(cfg.get('selection_rule', '') or '').strip()
+            sr_disp = '（既定の自動選定ルールを自動挿入）' if sr_val == '__AUTO__' else (sr_val or '(OFF / 未使用)')
+            if sr_disp.startswith("【作成方針"):
+                self.txt_messages.insert(tk.END, f"{sr_disp}\n\n")
+            else:
+                self.txt_messages.insert(tk.END, f"【作成方針（自動選定）】\n{sr_disp}\n\n")
+            self.txt_messages.insert(tk.END, f"【NGルール】\n{cfg.get('ng_rules', '') or '(未設定 / OFF)'}\n\n")
+            self.txt_messages.insert(tk.END, f"【出力ルール】\n{cfg.get('output_rule', '') or '(未設定 / OFF)'}\n\n")
+            ft_mode = str(cfg.get('fixed_text_mode', 'off') or 'off').strip().lower()
+            ft_mode_disp = 'ON（順番）' if ft_mode == 'sequential' else ('ON（ランダム）' if ft_mode == 'random' else 'OFF')
+            ft_items = [str(x).strip() for x in (cfg.get('fixed_texts') or []) if str(x or '').strip()]
+            self.txt_messages.insert(tk.END, f"【固定文章挿入】\n{ft_mode_disp} / 登録数: {len(ft_items)}件\n")
+            for f_idx, f_val in enumerate(ft_items, 1):
+                self.txt_messages.insert(tk.END, f"[固定文章{f_idx}]\n{f_val}\n")
+            self.txt_messages.insert(tk.END, "\n")
+
+        _render_gui_prompt_block("✉️ DM用プロンプト (AIプロンプト_DM)", self.dm_ai_prompt_config, "dm")
+        _render_gui_prompt_block("💬 リプライ用プロンプト (AIプロンプト_リプライ)", self.ai_prompt_config, "reply")
+        _render_gui_prompt_block("🔁 引用リツイート用プロンプト (AIプロンプト_引用リツイート)", self.quote_ai_prompt_config, "quote")
+        self._refresh_fixed_text_buttons()
         self.txt_messages.insert(tk.END, "\n=== ✉️ DM内容テンプレート ===\n")
         for i, dm in enumerate(self.dm_templates, 1):
             self.txt_messages.insert(tk.END, f"[{i}] {dm}\n")
@@ -1219,7 +1353,7 @@ class AppLauncherGUI:
         # アカウント情報.xlsx の「窓数」シートから窓数をGUIコンボボックスへ反映
         try:
             excel_conc = self.config_mgr.load_max_concurrent()
-            if hasattr(self, "var_concurrency") and 1 <= excel_conc <= 5:
+            if hasattr(self, "var_concurrency") and 1 <= excel_conc <= 20:
                 self.var_concurrency.set(excel_conc)
         except Exception:
             pass
@@ -1229,6 +1363,94 @@ class AppLauncherGUI:
             self._ready_logged_file = self.current_target_file_name
             self.log(f"【準備完了】「アカウント情報.xlsx」「{self.current_target_file_name}」を読み込みました。")
             self.log("「本番自動実行を開始」または「1件のみ安全テスト」をクリックしてください。\n")
+
+    def _refresh_fixed_text_buttons(self):
+        if hasattr(self, "_lbl_ft_target_file"):
+            fname = getattr(self, "current_target_file_name", "アカウント名.xlsx")
+            self._lbl_ft_target_file.config(text=f"対象Excel: {fname} （固定文章モード: OFF / 順番 / ランダム）")
+        if not hasattr(self, "_ft_mode_buttons"):
+            return
+        cfg_map = {
+            "dm": getattr(self, "dm_ai_prompt_config", {}) or {},
+            "reply": getattr(self, "ai_prompt_config", {}) or {},
+            "quote": getattr(self, "quote_ai_prompt_config", {}) or {},
+        }
+        for kind_key, btn_map in self._ft_mode_buttons.items():
+            cur_mode = str(cfg_map.get(kind_key, {}).get("fixed_text_mode", "off") or "off").strip().lower()
+            if cur_mode not in ("off", "sequential", "random"):
+                cur_mode = "off"
+            for m_key, btn in btn_map.items():
+                is_active = (m_key == cur_mode)
+                if is_active:
+                    bg = "#334155" if m_key == "off" else "#D97706"
+                    fg = "#FFFFFF"
+                else:
+                    bg = "#F1F5F9"
+                    fg = "#475569"
+                btn.config(bg=bg, fg=fg, activebackground=bg, activeforeground=fg)
+
+    def _set_fixed_text_mode_from_gui(self, action_kind: str, mode_val: str):
+        target_path = getattr(self, "current_target_file", "")
+        if not target_path or not os.path.exists(target_path):
+            messagebox.showwarning("ファイル未検出", "対象の設定Excelファイルが見つかりませんでした。", parent=self.root)
+            return
+        sheet_map = {
+            "dm": "AIプロンプト_DM",
+            "reply": "AIプロンプト_リプライ",
+            "quote": "AIプロンプト_引用リツイート",
+        }
+        kind_label_map = {
+            "dm": "DM用",
+            "reply": "リプライ用",
+            "quote": "引用リツイート用",
+        }
+        excel_val_map = {
+            "off": "OFF",
+            "sequential": "順番",
+            "random": "ランダム",
+        }
+        sheet_name = sheet_map.get(action_kind, "AIプロンプト_リプライ")
+        excel_val = excel_val_map.get(mode_val, "OFF")
+        try:
+            wb = openpyxl.load_workbook(target_path)
+            if sheet_name not in wb.sheetnames:
+                wb.close()
+                messagebox.showwarning(
+                    "シート未検出",
+                    f"{os.path.basename(target_path)} に「{sheet_name}」シートが見つかりません。\nWeb画面から最新のExcelを出力してください。",
+                    parent=self.root,
+                )
+                return
+            ws = wb[sheet_name]
+            target_row = None
+            output_rule_row = None
+            for r in range(1, ws.max_row + 1):
+                a_val = str(ws.cell(row=r, column=1).value or "").strip()
+                a_clean = a_val.replace(" ", "").replace("　", "")
+                if a_clean in ("固定文章挿入", "固定文章モード", "固定文挿入", "固定文モード", "固定文章の挿入"):
+                    target_row = r
+                    break
+                if a_clean == "出力ルール":
+                    output_rule_row = r
+            if target_row is None:
+                insert_r = (output_rule_row + 3) if output_rule_row else (ws.max_row + 3)
+                ws.cell(row=insert_r, column=1, value="固定文章挿入")
+                ws.cell(row=insert_r, column=2, value=excel_val)
+                ws.cell(row=insert_r, column=3, value="12: AIが出力した文章の末尾に「改行×2 + 固定文章」を挿入する設定（OFF / 順番 / ランダム）")
+            else:
+                ws.cell(row=target_row, column=2, value=excel_val)
+            wb.save(target_path)
+            wb.close()
+            self.log(f"📌 【固定文章挿入 切替】 {os.path.basename(target_path)} [{kind_label_map.get(action_kind, action_kind)}] → 「{excel_val}」に保存しました。", tag="SUCCESS")
+            self.reload_all_configs()
+        except PermissionError:
+            messagebox.showerror(
+                "Excel保存エラー",
+                f"「{os.path.basename(target_path)}」がExcel等で開かれているため保存できませんでした。\nExcelを閉じてからもう一度ボタンを押してください。",
+                parent=self.root,
+            )
+        except Exception as e:
+            messagebox.showerror("保存エラー", f"固定文章モードの保存に失敗しました:\n{e}", parent=self.root)
 
     def _reload_db(self):
         for item in self.tree_db.get_children():

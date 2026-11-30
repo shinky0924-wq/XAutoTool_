@@ -570,10 +570,17 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         quote_templates = config_mgr.load_quote_templates()
         log(f"   DMテンプレート: {len(dm_templates)}件 / リプライテンプレート: {len(reply_templates)}件 / 引用RT: {len(quote_templates)}件")
 
+        search_keywords_map = {k: config_mgr.load_search_keywords(action_type=k) for k in ("dm", "reply", "quote")}
+        reply_urls_map = {k: config_mgr.load_reply_urls(action_type=k) for k in ("dm", "reply", "quote")}
+        follow_urls_map = {k: config_mgr.load_follow_urls(action_type=k) for k in ("dm", "reply", "quote")}
         search_keywords = config_mgr.load_search_keywords()
         reply_urls = config_mgr.load_reply_urls()
         follow_urls = config_mgr.load_follow_urls()
-        log(f"   読込設定: 検索キーワード {len(search_keywords)}件 / リプライURL {len(reply_urls)}件 / フォローURL {len(follow_urls)}件")
+        log(
+            f"   読込設定: 検索キーワード(DM:{len(search_keywords_map['dm'])}/リプライ:{len(search_keywords_map['reply'])}/引用RT:{len(search_keywords_map['quote'])}) | "
+            f"リプライURL(DM:{len(reply_urls_map['dm'])}/リプライ:{len(reply_urls_map['reply'])}/引用RT:{len(reply_urls_map['quote'])}) | "
+            f"フォローURL(DM:{len(follow_urls_map['dm'])}/リプライ:{len(follow_urls_map['reply'])}/引用RT:{len(follow_urls_map['quote'])})"
+        )
 
     except Exception as e:
         log(f"❌ 設定ファイル読み込みエラー: {e}")
@@ -611,6 +618,29 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
     low_spec_mode = is_low_spec_mode_enabled()
     cycle_executed_count = 0
     cycle_executed_lock = threading.Lock()
+    slot_waiters_lock = threading.Lock()
+    slot_waiters_count = 0
+
+    def acquire_slot_with_abort(sem, acc_label: str, slot_num: int, reason_label: str = "起動") -> bool:
+        nonlocal slot_waiters_count
+        if sem is None:
+            return False
+        if sem.acquire(blocking=False):
+            return True
+        with slot_waiters_lock:
+            slot_waiters_count += 1
+            q_pos = slot_waiters_count
+        log(f"⏳ 【並列枠待機中】アカウント [{acc_label}] ({reason_label}) — 上限枠が稼働中のため空き枠を待機中（待機列: {q_pos}件）...")
+        try:
+            while True:
+                check_app_termination(base_dir)
+                check_pause_state(f"{acc_label} window枠待機中")
+                if sem.acquire(timeout=0.5):
+                    log(f"✨ 【window枠取得】空き枠ができたため アカウント [{acc_label}] を開始します（スロット{slot_num}取得完了）。")
+                    return True
+        finally:
+            with slot_waiters_lock:
+                slot_waiters_count = max(0, slot_waiters_count - 1)
 
     def _extract_clean_id_from_row(acc_dict: dict, idx: int) -> tuple[str, str]:
         raw_id = get_acc_val(acc_dict, ["アカウントid", "アカウント名", "ユーザー名", "id"], "").strip() or f"アカウント#{idx}"
@@ -777,11 +807,28 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         acc_dm_templates = config_mgr.load_dm_templates(target_path_override=acc_target_path) or dm_templates
         acc_reply_templates = config_mgr.load_reply_templates(target_path_override=acc_target_path) or reply_templates
         acc_quote_templates = config_mgr.load_quote_templates(target_path_override=acc_target_path) or quote_templates
-        acc_search_keywords = config_mgr.load_search_keywords(target_path_override=acc_target_path) or search_keywords
-        acc_reply_urls = config_mgr.load_reply_urls(target_path_override=acc_target_path) or reply_urls
-        acc_follow_urls = config_mgr.load_follow_urls(target_path_override=acc_target_path) or follow_urls
-        acc_ai_prompt_cfg = config_mgr.load_ai_prompt_config(target_path_override=acc_target_path, legacy_extra_prompt=ai_prompt_extra)
-        acc_prompt_setting = str(acc_ai_prompt_cfg.get("instruction") or "").strip()
+        acc_search_keywords_map = {
+            "dm": config_mgr.load_search_keywords(target_path_override=acc_target_path, action_type="dm"),
+            "reply": config_mgr.load_search_keywords(target_path_override=acc_target_path, action_type="reply"),
+            "quote": config_mgr.load_search_keywords(target_path_override=acc_target_path, action_type="quote"),
+            "default": config_mgr.load_search_keywords(target_path_override=acc_target_path) or search_keywords,
+        }
+        acc_reply_urls_map = {
+            "dm": config_mgr.load_reply_urls(target_path_override=acc_target_path, action_type="dm"),
+            "reply": config_mgr.load_reply_urls(target_path_override=acc_target_path, action_type="reply"),
+            "quote": config_mgr.load_reply_urls(target_path_override=acc_target_path, action_type="quote"),
+            "default": config_mgr.load_reply_urls(target_path_override=acc_target_path) or reply_urls,
+        }
+        acc_follow_urls_map = {
+            "dm": config_mgr.load_follow_urls(target_path_override=acc_target_path, action_type="dm"),
+            "reply": config_mgr.load_follow_urls(target_path_override=acc_target_path, action_type="reply"),
+            "quote": config_mgr.load_follow_urls(target_path_override=acc_target_path, action_type="quote"),
+            "default": config_mgr.load_follow_urls(target_path_override=acc_target_path) or follow_urls,
+        }
+        acc_dm_prompt_cfg = config_mgr.load_ai_prompt_config(target_path_override=acc_target_path, legacy_extra_prompt=ai_prompt_extra, action_type="dm")
+        acc_reply_prompt_cfg = config_mgr.load_ai_prompt_config(target_path_override=acc_target_path, legacy_extra_prompt=ai_prompt_extra, action_type="reply")
+        acc_quote_prompt_cfg = config_mgr.load_ai_prompt_config(target_path_override=acc_target_path, legacy_extra_prompt=ai_prompt_extra, action_type="quote")
+        acc_prompt_setting = str(acc_reply_prompt_cfg.get("instruction") or "").strip()
 
         log(f"\n{'='*58}")
         log(f"🚀 アカウント [{account_id}] ({acc_idx}/{total_acc_count}件目) のスロット{active_slot}セッションを開始します")
@@ -859,14 +906,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             else:
                 log(f"⚡ アカウント [{clean_account_id}] を待ち時間なしで直ちに起動します（初回即時実行）")
 
-        # 2窓並列モードの場合、セマフォで最大Nブラウザに制御
+        # 複数窓並列モードの場合、セマフォで最大Nブラウザに制御
         acquired_semaphore = False
         if slot_semaphore is not None:
-            if not slot_semaphore.acquire(blocking=False):
-                log(f"⏳ 【並列上限到達】アカウント [{clean_account_id}] の待機時間が到来しましたが、現在上限枠が稼働中です。空き枠が出るまで待機キューでスタンバイします...")
-                slot_semaphore.acquire(blocking=True)
-                log(f"✨ 実行枠が空きました！ アカウント [{clean_account_id}] のブラウザを直ちに起動します（スロット{active_slot}取得完了）。")
-            acquired_semaphore = True
+            acquired_semaphore = acquire_slot_with_abort(slot_semaphore, clean_account_id, active_slot, reason_label="初回起動")
 
         with cycle_executed_lock:
             cycle_executed_count += 1
@@ -1090,6 +1133,19 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
             def collect_targets_for_mode(m_type: str, m_label: str, act_key: str = "dm", force_refresh: bool = False) -> list[dict]:
                 db_action_type = db_action_map.get(act_key, act_key.upper())
+                if act_key in ("dm",):
+                    cmd_kind, cmd_suffix = "dm", "DM"
+                elif act_key in ("reply", "reply_ai"):
+                    cmd_kind, cmd_suffix = "reply", "リプライ"
+                elif act_key in ("quote", "quote_ai"):
+                    cmd_kind, cmd_suffix = "quote", "引用RT"
+                else:
+                    cmd_kind, cmd_suffix = "default", "共通"
+
+                cmd_search_keywords = acc_search_keywords_map.get(cmd_kind, [])
+                cmd_reply_urls = acc_reply_urls_map.get(cmd_kind, [])
+                cmd_follow_urls = acc_follow_urls_map.get(cmd_kind, [])
+
                 cache_key = (m_type, db_action_type)
                 if not force_refresh and cache_key in mode_targets_cache:
                     cached = mode_targets_cache[cache_key]
@@ -1133,10 +1189,11 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
                 if m_type in ["SEARCH_LATEST", "SEARCH_TOP"]:
                     stype_override = "話題" if m_type == "SEARCH_TOP" else "最新"
-                    if acc_search_keywords:
-                        kw_candidates = list(acc_search_keywords)
+                    if cmd_search_keywords:
+                        kw_candidates = list(cmd_search_keywords)
                         random.shuffle(kw_candidates)
-                        last_kw = db_mgr.get_meta("last_used_search_keyword", "")
+                        kw_meta_key = f"last_used_search_keyword_{cmd_kind}"
+                        last_kw = db_mgr.get_meta(kw_meta_key, "") or db_mgr.get_meta("last_used_search_keyword", "")
                         kw_candidates = _defer_last_used(
                             kw_candidates,
                             last_kw,
@@ -1144,7 +1201,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             m_label,
                             "キーワード",
                         )
-                        log(f"🔍 [{m_label}] 完全新規ターゲット収集開始 (登録キーワード: {len(kw_candidates)}件 / 目標人数: {target_read_limit if target_read_limit > 0 else '無制限'}件)...")
+                        log(f"🔍 [{m_label}/{cmd_suffix}] 完全新規ターゲット収集開始 (登録キーワード: {len(kw_candidates)}件 / 目標人数: {target_read_limit if target_read_limit > 0 else '無制限'}件)...")
                         last_yielded_kw = ""
                         first_accessed_kw = ""
                         for kw_idx, kw_item in enumerate(kw_candidates, start=1):
@@ -1173,9 +1230,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                     log(f"   ℹ️ [{m_label}] キーワード「{kw}」は新規0件だったため、別ワードへフォールバックします...")
                         save_kw = last_yielded_kw or first_accessed_kw
                         if save_kw:
-                            db_mgr.set_meta("last_used_search_keyword", save_kw)
+                            db_mgr.set_meta(kw_meta_key, save_kw)
                     else:
-                        log(f"   ℹ️ [{m_label}] 「検索キーワード」シートにキーワード未登録のため、「相互フォロー」で探索します。")
+                        kw_sheet_disp = f"検索_{cmd_suffix}" if cmd_kind != "default" else "検索キーワード"
+                        log(f"   ℹ️ [{m_label}] 「{kw_sheet_disp}」シートにキーワード未登録のため、「相互フォロー」で探索します。")
                         found = browser_ctrl.collect_targets_from_search("相互フォロー", search_type=stype_override, scroll_limit=scroll_limit, max_targets=target_read_limit, should_skip_fn=should_skip_target)
                         append_collected_items(found, f"{m_label}:相互フォロー", collected)
 
@@ -1206,10 +1264,11 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     append_collected_items(found, "HOMEフォロー中", collected)
 
                 elif m_type == "URL_REPLY":
-                    if acc_reply_urls:
-                        shuffled_reply_urls = list(acc_reply_urls)
+                    if cmd_reply_urls:
+                        shuffled_reply_urls = list(cmd_reply_urls)
                         random.shuffle(shuffled_reply_urls)
-                        last_reply_url = db_mgr.get_meta("last_used_reply_url", "")
+                        rep_meta_key = f"last_used_reply_url_{cmd_kind}"
+                        last_reply_url = db_mgr.get_meta(rep_meta_key, "") or db_mgr.get_meta("last_used_reply_url", "")
                         shuffled_reply_urls = _defer_last_used(
                             shuffled_reply_urls,
                             last_reply_url,
@@ -1219,7 +1278,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         )
                         single_url_mode = (reply_url_loop_limit == 0)
                         urls_to_visit = list(shuffled_reply_urls)
-                        log(f"💬 [URLリスト（リプライ）] DB未登録ターゲット収集開始 (登録URL: {len(acc_reply_urls)}件 / {'目標人数到達まで巡回' if single_url_mode else f'巡回上限: {reply_url_loop_limit}件'} / 目標人数: {target_read_limit if target_read_limit > 0 else '無制限'}件 / 親ホップ上限: {reply_parent_hop_limit}回)...")
+                        log(f"💬 [URLリスト（リプライ）/{cmd_suffix}] DB未登録ターゲット収集開始 (登録URL: {len(cmd_reply_urls)}件 / {'目標人数到達まで巡回' if single_url_mode else f'巡回上限: {reply_url_loop_limit}件'} / 目標人数: {target_read_limit if target_read_limit > 0 else '無制限'}件 / 親ホップ上限: {reply_parent_hop_limit}回)...")
                         visited_reply_accounts = {clean_account_id.lower()} if clean_account_id else set()
                         visited_parent_urls = set()
                         pending_parent_urls = []
@@ -1274,7 +1333,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
                         save_reply_url = last_yielded_reply_url or first_accessed_reply_url
                         if save_reply_url:
-                            db_mgr.set_meta("last_used_reply_url", save_reply_url)
+                            db_mgr.set_meta(rep_meta_key, save_reply_url)
 
                         need_more = (target_read_limit > 0 and len(collected) < target_read_limit) or (target_read_limit <= 0 and len(collected) == 0)
                         if need_more and reply_parent_hop_limit > 0 and pending_parent_urls:
@@ -1339,13 +1398,15 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 if target_read_limit <= 0 and len(collected) > 0:
                                     break
                     else:
-                        log(f"   ℹ️ [URLリスト（リプライ）] 「URLリスト_リプライ」シートに対象URLが未登録のためスキップします。")
+                        rep_sheet_disp = f"リプURL_{cmd_suffix}" if cmd_kind != "default" else "URLリスト_リプライ"
+                        log(f"   ℹ️ [URLリスト（リプライ）] 「{rep_sheet_disp}」シートに対象URLが未登録のためスキップします。")
 
                 elif m_type == "URL_FOLLOW":
-                    if acc_follow_urls:
-                        follow_candidates = list(acc_follow_urls)
+                    if cmd_follow_urls:
+                        follow_candidates = list(cmd_follow_urls)
                         random.shuffle(follow_candidates)
-                        last_follow_url = db_mgr.get_meta("last_used_follow_url", "")
+                        fol_meta_key = f"last_used_follow_url_{cmd_kind}"
+                        last_follow_url = db_mgr.get_meta(fol_meta_key, "") or db_mgr.get_meta("last_used_follow_url", "")
                         follow_candidates = _defer_last_used(
                             follow_candidates,
                             last_follow_url,
@@ -1353,7 +1414,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             "URLリスト（フォロー）",
                             "URL",
                         )
-                        log(f"👥 [URLリスト（フォロー）] DB未登録ターゲット収集開始 (登録URL: {len(follow_candidates)}件 / 目標人数: {target_read_limit if target_read_limit > 0 else '無制限'}件)...")
+                        log(f"👥 [URLリスト（フォロー）/{cmd_suffix}] DB未登録ターゲット収集開始 (登録URL: {len(follow_candidates)}件 / 目標人数: {target_read_limit if target_read_limit > 0 else '無制限'}件)...")
                         last_yielded_follow_url = ""
                         first_accessed_follow_url = ""
                         for f_idx, furl in enumerate(follow_candidates, start=1):
@@ -1380,9 +1441,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                     log(f"   ℹ️ [URLリスト（フォロー）] {furl} は新規0件だったため、別URLへフォールバックします...")
                         save_follow_url = last_yielded_follow_url or first_accessed_follow_url
                         if save_follow_url:
-                            db_mgr.set_meta("last_used_follow_url", save_follow_url)
+                            db_mgr.set_meta(fol_meta_key, save_follow_url)
                     else:
-                        log(f"   ℹ️ [URLリスト（フォロー）] 「URLリスト_フォロー」シートに対象URLが未登録のためスキップします。")
+                        fol_sheet_disp = f"フォローURL_{cmd_suffix}" if cmd_kind != "default" else "URLリスト_フォロー"
+                        log(f"   ℹ️ [URLリスト（フォロー）] 「{fol_sheet_disp}」シートに対象URLが未登録のためスキップします。")
 
                 elif m_type == "NEWS":
                     log(f"📰 [ニュース] 探索タブからランダムにワードを選び、DB未登録の話題のポスト(Top)を収集開始 (上限: {target_read_limit}件)...")
@@ -1463,7 +1525,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         media_txt = (cached_media_info or "").strip()
                         profile_txt = (cached_profile_info or "").strip()
 
-                        pf_raw_cfg = str(acc_ai_prompt_cfg.get("post_format", "__AUTO__") or "__AUTO__").strip()
+                        eff_prompt_cfg = acc_dm_prompt_cfg if kind == "dm" else (acc_reply_prompt_cfg if kind == "reply" else acc_quote_prompt_cfg)
+                        pf_raw_cfg = str(eff_prompt_cfg.get("post_format", "__AUTO__") or "__AUTO__").strip()
                         wants_media = ("{添付情報}" in pf_raw_cfg) or ("{画像情報}" in pf_raw_cfg) or ("添付" in pf_raw_cfg) or ("画像" in pf_raw_cfg)
                         wants_profile = ("{プロフィール情報}" in pf_raw_cfg) or ("プロフィール" in pf_raw_cfg) or ("自己紹介" in pf_raw_cfg) or ("bio" in pf_raw_cfg.lower())
                         wants_parent = ("{元ポスト}" in pf_raw_cfg) or ("元ポスト" in pf_raw_cfg) or ("元ツイート" in pf_raw_cfg) or ("親ポスト" in pf_raw_cfg)
@@ -1515,14 +1578,15 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         if parent_txt:
                             log(f"   🧵 [会話コンテキスト取得] 元ポスト: 「{parent_txt[:35]}...」 / 対象返信: 「{post_txt[:35]}...」")
 
-                        custom_p = acc_prompt_setting if acc_ai_prompt_cfg.get("has_sheet") else (acc_prompt_setting or ai_prompt_extra)
+                        eff_instr = str(eff_prompt_cfg.get("instruction") or "").strip()
+                        custom_p = eff_instr if eff_prompt_cfg.get("has_sheet") else (eff_instr or ai_prompt_extra)
 
                         def _run_ai_once():
                             return AIGenerator.generate_comment_with_fallback(
                                 engine=ai_engine,
                                 post_url=tweet_url,
                                 post_text=post_txt,
-                                action_type="reply" if kind == "reply" else "quote",
+                                action_type=kind,
                                 target_name=resolved_disp or target_screen_name,
                                 api_key=ai_api_key,
                                 custom_prompt=custom_p,
@@ -1533,7 +1597,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 slot_id=active_slot,
                                 headless=False,
                                 parent_post_text=parent_txt,
-                                prompt_config=acc_ai_prompt_cfg,
+                                prompt_config=eff_prompt_cfg,
                                 model_name=ai_model,
                                 fallback_spec=ai_fallback_models,
                                 logger=log,
@@ -1575,14 +1639,33 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 else:
                                     prefix_icon = "🪟 [AI専用ウィンドウ生成成功" if use_win_flow else "🤖 [AI生成成功"
                                 log(f"   {prefix_icon}/{used_ai_label}] 「{out_cand[:45]}...」")
-                                log(f"   ✅ [AI本文出力確認完了/{used_ai_label}] 本文({len(out_cand)}文字)の出力を確認しました → X投稿処理へ進みます")
+                                log(f"   ✅ [AI本文出力確認完了/{used_ai_label}] 本文({len(out_cand)}文字)の出力を確認しました → {'DM送信処理' if kind == 'dm' else 'X投稿処理'}へ進みます")
+                                ft_mode = str(eff_prompt_cfg.get("fixed_text_mode", "off") or "off").strip().lower()
+                                ft_list = [str(x).strip() for x in (eff_prompt_cfg.get("fixed_texts") or []) if str(x or "").strip()]
+                                if ft_mode in ("sequential", "random") and ft_list:
+                                    if ft_mode == "sequential":
+                                        chosen_ft = pick_next_template(f"ai_fixed_{kind}", ft_list, ft_list[0])
+                                        ft_mode_lbl = "順番"
+                                    else:
+                                        chosen_ft = random.choice(ft_list)
+                                        ft_mode_lbl = "ランダム"
+                                    chosen_ft = format_template_message(chosen_ft, resolved_disp, target_screen_name, preserve_unresolved=True).strip()
+                                    if chosen_ft:
+                                        out_cand = f"{out_cand.rstrip()}\n\n{chosen_ft}"
+                                        log(f"   📌 [AI固定文章挿入/{ft_mode_lbl}] AI出力末尾に改行2つ空けて固定文章({len(chosen_ft)}文字)を結合しました")
                                 return out_cand
                         else:
                             log(f"   ⚠️ AI生成フォールバック (全候補失敗 / 最終理由: {ai_res}) → 定型テンプレートを使用します")
                     except Exception as ai_e:
                         log(f"   ⚠️ AI生成通知 ({ai_e}) → 定型テンプレートを使用します")
 
-                if kind == "reply":
+                if kind == "dm":
+                    raw_msg = pick_next_template(
+                        "dm",
+                        acc_dm_templates or dm_templates,
+                        "{name}さん、はじめまして！ご連絡ありがとうございます。今後ともよろしくお願いいたします。",
+                    )
+                elif kind == "reply":
                     raw_msg = pick_next_template(
                         "reply",
                         acc_reply_templates or reply_templates,
@@ -1790,15 +1873,22 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         return False, st
 
                     elif act_key == "dm":
-                        dm_msg = target_item.get("個別メッセージ") or ""
-                        if not dm_msg:
-                            dm_msg = pick_next_template(
-                                "dm",
-                                acc_dm_templates or dm_templates,
-                                "{name}さん、はじめまして！ご連絡ありがとうございます。今後ともよろしくお願いいたします。",
-                            )
-
                         resolved_disp = get_target_name()
+                        dm_msg = str(target_item.get("個別メッセージ") or "").strip()
+                        if not dm_msg:
+                            target_tweet_text = str(target_item.get("ツイート本文") or target_item.get("tweet_text") or "").strip()
+                            target_parent_text = str(target_item.get("親ツイート本文") or target_item.get("parent_tweet_text") or "").strip()
+                            target_media_info = str(target_item.get("添付情報") or target_item.get("画像情報") or target_item.get("media_info") or "").strip()
+                            target_profile_info = str(target_item.get("プロフィール") or target_item.get("プロフィール情報") or target_item.get("profile_info") or "").strip()
+                            is_rep_tgt = bool(target_item.get("is_reply", False)) or target_tweet_text.lstrip().startswith("@")
+                            dm_msg = generate_ai_or_template_text("dm", target_screen_name, resolved_disp, target_tweet_url, use_ai=use_ai, cached_tweet_text=target_tweet_text, cached_parent_text=target_parent_text, is_reply_target=is_rep_tgt, cached_media_info=target_media_info, cached_profile_info=target_profile_info)
+                            if not dm_msg or not dm_msg.strip() or dm_msg.startswith("__AI_SKIP_RULE__:"):
+                                skip_reason = dm_msg.split(":", 1)[1].strip() if ":" in (dm_msg or "") else "空欄/出力ルール対象外"
+                                log(f"   ⏭️ [DMスキップ] @{target_screen_name}: AIが「{skip_reason}」と判定したためDM送信を中止します（連動処理もスキップ）")
+                                db_mgr.record_sent(target_screen_name, account_id, "DM", "SKIPPED_AI_RULE", f"AIスキップ({skip_reason[:30]})", target_url=target_tweet_url)
+                                config_mgr.update_target_status(target_screen_name, f"AIスキップ({skip_reason[:20]})", target_path_override=acc_target_path)
+                                return False, "SKIPPED_AI_RULE"
+
                         dm_msg = format_template_message(dm_msg, resolved_disp, target_screen_name, preserve_unresolved=True)
                         preview_name = resolved_disp or "相手のアカウント名"
                         preview_log = format_template_message(dm_msg, preview_name, target_screen_name, preserve_unresolved=False)
@@ -1883,12 +1973,24 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 return False, "NO_ACTION"
 
             def wait_between_targets(wait_time: float, label_prefix: str, cur_cnt: int, goal_cnt: int, act_min: float, act_max: float, wait_kind: str = "ランダムインターバル"):
+                nonlocal acquired_semaphore
                 log(f"☕ [{label_prefix}] 次のターゲットまで {wait_time:.1f} 秒待機します（{wait_kind} {act_min:.0f}秒〜{act_max:.0f}秒 / 進捗: {cur_cnt}/{goal_cnt}件）...")
                 start_wait = time.time()
                 close_threshold = 60.0 if low_spec_mode else 300.0
-                close_during_wait = wait_time >= close_threshold
+                yield_threshold = 15.0
+                has_other_accounts_waiting = (total_acc_count > global_max_concurrent) or (slot_waiters_count > 0)
+                yield_slot_during_wait = (
+                    (slot_semaphore is not None)
+                    and acquired_semaphore
+                    and (wait_time >= yield_threshold)
+                    and (has_other_accounts_waiting or wait_time >= close_threshold)
+                )
+                close_during_wait = (wait_time >= close_threshold) or yield_slot_during_wait
                 if close_during_wait:
-                    log(f"🚪 [{'省メモリ待機' if low_spec_mode else '超長時間待機'}] 待機時間（{wait_time:.1f}秒 >= {close_threshold:.0f}秒）のため、ブラウザウィンドウを一旦安全に閉じてメモリを解放します...")
+                    if yield_slot_during_wait:
+                        log(f"🤝 [待機中・window枠譲渡] 待機時間（{wait_time:.1f}秒）中に他アカウントへwindow枠を譲るため、ブラウザを一時終了して枠を解放します...")
+                    else:
+                        log(f"🚪 [{'省メモリ待機' if low_spec_mode else '超長時間待機'}] 待機時間（{wait_time:.1f}秒 >= {close_threshold:.0f}秒）のため、ブラウザウィンドウを一旦安全に閉じてメモリを解放します...")
                     try:
                         from ai_generator import AIDedicatedWindowManager
                         AIDedicatedWindowManager.close_ai_window()
@@ -1898,16 +2000,28 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         browser_ctrl.close()
                     except Exception as ce:
                         log(f"   (ブラウザ一時終了通知: {ce})")
+                    if yield_slot_during_wait and slot_semaphore is not None and acquired_semaphore:
+                        acquired_semaphore = False
+                        try:
+                            slot_semaphore.release()
+                            log(f"   🔓 スロット{active_slot}のwindow枠を解放しました（他アカウントが即座に利用可能）。")
+                        except Exception:
+                            pass
 
                 while time.time() - start_wait < wait_time:
-                    check_app_termination(base_dir, browser_ctrl)
-                    check_pause_state("ターゲット間待機中", browser_ctrl)
+                    ctrl_ref = None if close_during_wait else browser_ctrl
+                    check_app_termination(base_dir, ctrl_ref)
+                    check_pause_state("ターゲット間待機中", ctrl_ref)
                     time.sleep(min(0.5, max(0.1, wait_time - (time.time() - start_wait))))
+
+                if yield_slot_during_wait and slot_semaphore is not None:
+                    acquired_semaphore = acquire_slot_with_abort(slot_semaphore, clean_account_id, active_slot, reason_label="待機終了後の再開")
 
                 if close_during_wait:
                     log("🚀 待機時間が終了しました。ブラウザウィンドウを再開して次の処理を再開します...")
                     try:
                         browser_ctrl.start()
+                        browser_ctrl.ensure_page()
                     except Exception as se:
                         log(f"   ⚠️ ブラウザ再起動エラー: {se}")
 
@@ -2102,12 +2216,12 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 account_ready_times[clean_account_id] = time.time() + next_interval
                 log(f"⏰ 次回のアカウント [{account_id}] 実行可能時間: 約{next_interval:.1f}秒後 (実行間隔設定: {account_min_sec:.0f}秒 〜 {account_max_sec:.0f}秒)")
 
-    # === 実行モード判定 (1窓〜最大5窓同時並列実行 / 低スペPC超軽量モード時は1窓固定) ===
+    # === 実行モード判定 (1窓〜最大20窓同時並列実行 / 低スペPC超軽量モード時は1窓固定) ===
     env_concurrent = os.environ.get("TOOL_MAX_CONCURRENT", "").strip()
     global_max_concurrent = 1
     if low_spec_mode:
         global_max_concurrent = 1
-    elif env_concurrent.isdigit() and 1 <= int(env_concurrent) <= 5:
+    elif env_concurrent.isdigit() and 1 <= int(env_concurrent) <= 20:
         global_max_concurrent = int(env_concurrent)
     else:
         global_max_concurrent = config_mgr.load_max_concurrent()
@@ -2115,7 +2229,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
     log("")
     if low_spec_mode:
         log("🪶 【低スペPC超軽量モード ON】 1窓固定・メディア通信遮断・軽量Chromiumフラグ・キャッシュ自動掃除・60秒以上待機時ブラウザ自動終了を有効化")
-    log(f"🪟 【ブラウザ起動モード】: {f'⚡ {global_max_concurrent}窓同時並列実行モード (最大{global_max_concurrent}アカウント同時進行)' if global_max_concurrent > 1 else '🔒 1窓完全ローテーションモード (1画面ずつ順番・最短待ち優先スケジューラ)'}")
+    log(f"🪟 【ブラウザ起動モード】: {f'⚡ {global_max_concurrent}窓同時並列実行モード (最大{global_max_concurrent}アカウント同時進行 / 待機中枠譲渡ON)' if global_max_concurrent > 1 else '🔒 1窓完全ローテーションモード (1画面ずつ順番・最短待ち優先スケジューラ)'}")
 
     if global_max_concurrent == 1:
         log("📋 【非ブロッキング・最短待ち優先スケジューラ】稼働時間帯＆健全性を確認し、待機完了済みのアカウントから即座に順次実行します。")
@@ -2197,7 +2311,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             )
     else:
         log(f"⚡ 【{global_max_concurrent}窓同時並列実行】時間が被ったアカウントは最大{global_max_concurrent}画面まで同時に独立ブラウザ（独立Cookie/独立DB/独立ログ）で並行稼働します。")
-        log(f"   ※{global_max_concurrent}枠が埋まっている間に待機時間が到来した場合は、待機キューでスタンバイし、空き枠が出次第0秒即時起動します。")
+        log(f"   ※{global_max_concurrent}枠が埋まっている場合は待機キューでスタンバイし、稼働中アカウントの待機時間（15秒以上）で枠が譲渡された瞬間に即座に起動します。")
         slot_semaphore = threading.Semaphore(global_max_concurrent)
         # 待機時間到来順（準備完了済み優先）でスレッド投入
         ordered_accs = sorted(

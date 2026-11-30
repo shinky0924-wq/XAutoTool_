@@ -123,6 +123,7 @@ class AIGenerator:
             "返信しない", "返信しません", "返信不要", "返信不可",
             "リプライしない", "リプライしません", "リプライ不要",
             "引用しない", "引用しません", "引用不要", "引用リツイートしない", "引用rtしない",
+            "dmしない", "dmしません", "dm不要", "dm不可", "送信しない", "送信しません",
             "投稿しない", "投稿しません", "ポストしない", "ポストしません",
             "反応しない", "反応しません",
         }
@@ -143,13 +144,13 @@ class AIGenerator:
             if norm.lower() in exact_skip_tokens:
                 return True, norm
             if len(norm) <= 90:
-                if re.match(r"^(?:【?\s*(?:SKIP|スキップ|対象外|該当なし|NG|返信しない|リプライしない|引用しない|投稿しない)\s*】?(?:[\s:：\-（(]|$))", norm, re.IGNORECASE):
+                if re.match(r"^(?:【?\s*(?:SKIP|スキップ|対象外|該当なし|NG|返信しない|リプライしない|引用しない|DMしない|送信しない|投稿しない)\s*】?(?:[\s:：\-（(]|$))", norm, re.IGNORECASE):
                     return True, norm
                 if re.search(
-                    r"(?:(?:返信|リプライ|引用(?:リツイート|rt)?|投稿|ポスト|反応)(?:は|を|し)?(?:いた)?しません"
-                    r"|(?:返信|リプライ|引用(?:リツイート|rt)?|投稿|ポスト)しない(?:ことにします|判断|対象|方向)?"
+                    r"(?:(?:返信|リプライ|引用(?:リツイート|rt)?|dm|送信|投稿|ポスト|反応)(?:は|を|し)?(?:いた)?しません"
+                    r"|(?:返信|リプライ|引用(?:リツイート|rt)?|dm|送信|投稿|ポスト)しない(?:ことにします|判断|対象|方向)?"
                     r"|(?:スキップ|対象外|該当なし|見送り)(?:と?(?:いた)?します|です|と判定)"
-                    r"|のため(?:返信|リプライ|引用|投稿|スキップ)(?:いた)?(?:しません|しない|します))$",
+                    r"|のため(?:返信|リプライ|引用|dm|送信|投稿|スキップ)(?:いた)?(?:しません|しない|します))$",
                     norm,
                     re.IGNORECASE,
                 ):
@@ -214,9 +215,14 @@ class AIGenerator:
 
         prompt_markers = (
             "以下の投稿に対して、魅力的な",
+            "以下の対象者・投稿情報に対して、魅力的な",
+            "以下の投稿を引用し、フォロワーや閲覧者にとって価値のある",
             "以下の【設定・指示】と【対象の投稿情報】を踏まえ",
             "【あなたの役割】",
+            "【DMの目的】",
             "【リプライの目的】",
+            "【引用リツイートの目的】",
+            "【具体的なCTA（行動喚起）】",
             "【アカウント知識DB】",
             "【店舗の前提知識",
             "【参照情報",
@@ -229,11 +235,15 @@ class AIGenerator:
             "【出力ルール（厳守）】",
             "【口調・文体ルール】",
             "【指示】",
+            "【DM元の分析・文章作成指示】",
+            "【リプライ元の分析・文章作成指示】",
+            "【引用元の分析・文章作成指示】",
             "【キャラ設定】",
             "【お手本サンプル（参考例）】",
             "【NGルール】",
             "※検討過程や他案・比較・番号",
             "実際にXへ投稿する本文のみを1つ返してください",
+            "実際にXのDMへ送信する本文のみを1つ返してください",
         )
         for sample in (raw_s, sanitized_s):
             if not sample:
@@ -812,7 +822,10 @@ class AIGenerator:
         my_account_id: str = "",
         profile_info: str = ""
     ) -> str:
-        action_label = "リプライ（返信）" if "reply" in action_type.lower() else "引用リツイート（感想・紹介）"
+        act_low = (action_type or "").lower()
+        is_dm_action = "dm" in act_low
+        is_quote_action = (not is_dm_action) and ("quote" in act_low)
+        action_label = "DM（ダイレクトメッセージ）" if is_dm_action else ("引用リツイート（感想・紹介）" if is_quote_action else "リプライ（返信）")
         safe_name = target_name if target_name else "ユーザー"
         safe_url = post_url if post_url else "なし"
         has_parent = bool(parent_post_text and parent_post_text.strip())
@@ -893,10 +906,15 @@ class AIGenerator:
 
         if isinstance(prompt_config, dict) and any(
             k in prompt_config
-            for k in ("intro", "role", "purpose", "character", "knowledge_db", "tone_style", "post_format", "instruction", "examples", "selection_rule", "ng_rules", "output_rule")
+            for k in ("intro", "role", "purpose", "cta", "character", "knowledge_db", "tone_style", "post_format", "instruction", "examples", "selection_rule", "ng_rules", "output_rule")
         ):
             parts = []
-            action_intro = f"以下の投稿に対して、魅力的な{action_label}のメッセージを作成してください。"
+            if is_dm_action:
+                action_intro = f"以下の対象者・投稿情報に対して、魅力的な{action_label}のメッセージを作成してください。"
+            elif is_quote_action:
+                action_intro = f"以下の投稿を引用し、フォロワーや閲覧者にとって価値のある{action_label}のメッセージを作成してください。"
+            else:
+                action_intro = f"以下の投稿に対して、魅力的な{action_label}のメッセージを作成してください。"
             intro_raw = str(prompt_config.get("intro", "__AUTO__") if "intro" in prompt_config else "__AUTO__").strip()
             role_raw = str(prompt_config.get("role", "") or "").strip()
             if _is_off_val(role_raw):
@@ -906,7 +924,7 @@ class AIGenerator:
                 char_raw = ""
 
             if intro_raw == "__AUTO__":
-                has_task_in_role = bool(role_raw and ("{アクション}" in role_raw or "作成してください" in role_raw or "リプライ" in role_raw or "引用" in role_raw))
+                has_task_in_role = bool(role_raw and ("{アクション}" in role_raw or "作成してください" in role_raw or "リプライ" in role_raw or "引用" in role_raw or "dm" in role_raw.lower()))
                 has_task_in_char = bool(not role_raw and char_raw and ("{アクション}" in char_raw or "作成してください" in char_raw))
                 if not has_task_in_role and not has_task_in_char:
                     parts.append(action_intro)
@@ -930,10 +948,19 @@ class AIGenerator:
             purpose_raw = str(prompt_config.get("purpose", "") or "").strip()
             if not _is_off_val(purpose_raw):
                 rendered_purpose = _apply_tags(purpose_raw)
-                if rendered_purpose.lstrip().startswith(("【リプライの目的", "【目的")):
+                purpose_heading = "【DMの目的】" if is_dm_action else ("【引用リツイートの目的】" if is_quote_action else "【リプライの目的】")
+                if rendered_purpose.lstrip().startswith(("【DMの目的", "【ダイレクトメッセージの目的", "【引用リツイートの目的", "【引用の目的", "【リプライの目的", "【目的")):
                     parts.append(rendered_purpose)
                 else:
-                    parts.append(f"【リプライの目的】\n{rendered_purpose}")
+                    parts.append(f"{purpose_heading}\n{rendered_purpose}")
+
+            cta_raw = str(prompt_config.get("cta", "") or "").strip()
+            if not _is_off_val(cta_raw):
+                rendered_cta = _apply_tags(cta_raw)
+                if rendered_cta.lstrip().startswith(("【具体的なCTA", "【CTA", "【行動喚起")):
+                    parts.append(rendered_cta)
+                else:
+                    parts.append(f"【具体的なCTA（行動喚起）】\n{rendered_cta}")
 
             knowledge_raw = str(prompt_config.get("knowledge_db", "") or "").strip()
             if not _is_off_val(knowledge_raw):
@@ -986,10 +1013,11 @@ class AIGenerator:
                 instr_raw = str(custom_instruction).strip()
             if instr_raw:
                 rendered_instr = _apply_tags(instr_raw) + context_note
-                if rendered_instr.lstrip().startswith(("【指示】", "【プロンプト】")):
+                instr_heading = "【DM元の分析・文章作成指示】" if is_dm_action else ("【引用元の分析・文章作成指示】" if is_quote_action else "【リプライ元の分析・文章作成指示】")
+                if rendered_instr.lstrip().startswith(("【DM元の分析", "【リプライ元の分析", "【引用元の分析", "【分析・文章作成指示", "【指示", "【プロンプト")):
                     parts.append(rendered_instr)
                 else:
-                    parts.append(f"【指示】\n{rendered_instr}")
+                    parts.append(f"{instr_heading}\n{rendered_instr}")
             elif context_note.strip() and bool(chosen_post):
                 parts.append(context_note.strip())
 
@@ -1032,6 +1060,9 @@ class AIGenerator:
 
         has_custom = bool(custom_instruction and custom_instruction.strip())
         instruction = custom_instruction.strip() if has_custom else (
+            "相手の投稿・状況に寄り添い、丁寧で警戒心を与えない自然なDM（2〜4文程度）を作成してください。\n"
+            "ハッシュタグ（#）、強い営業感、テンプレートのような定型文は避けてください。"
+            if is_dm_action else
             "投稿者のポスト内容に深く共感し、親しみやすく丁寧な日本語の1〜2文で自然な会話口調を作成してください。\n"
             "ハッシュタグ（#）、絵文字の過剰使用、不自然な敬語、宣伝的な表現は避けてください。"
         )
@@ -1039,14 +1070,17 @@ class AIGenerator:
         if has_custom:
             intro_line = f"以下の【設定・指示】と【対象の投稿情報】を踏まえ、最も自然で魅力的なX(Twitter)の{action_label}を1つだけ作成してください。"
             instr_heading = "【設定・指示】"
-            length_rule = "・140文字以内（上記【設定・指示】に文字数条件がある場合はその範囲を優先しつつ最大140文字以内）"
+            length_rule = "・250文字以内目安（上記【設定・指示】に文字数条件がある場合はその範囲を優先）" if is_dm_action else "・140文字以内（上記【設定・指示】に文字数条件がある場合はその範囲を優先しつつ最大140文字以内）"
         else:
             intro_line = (
                 "あなたはX(Twitter)の親しみやすく礼儀正しいユーザーです。\n"
                 f"以下の投稿に対して、魅力的な{action_label}のメッセージを1つだけ作成してください。"
             )
             instr_heading = "【指示】"
-            length_rule = "・1〜2行（140文字以内）で自然な日本語にすること"
+            length_rule = "・2〜4文（250文字以内目安）で自然な日本語にすること" if is_dm_action else "・1〜2行（140文字以内）で自然な日本語にすること"
+
+        output_target_line = "・実際にXのDMへ送信する本文のみを1つ返してください。" if is_dm_action else "・実際にXへ投稿する本文のみを1つ返してください。"
+        forbidden_hdr_sample = "「【DM案】」「件名:」「了解しました」" if is_dm_action else "「【返信案】」「返信案:」「了解しました」"
 
         prompt = f"""{intro_line}
 
@@ -1058,8 +1092,8 @@ class AIGenerator:
 {internal_selection_rule}
 
 【出力ルール（厳守）】
-・実際にXへ投稿する本文のみを1つ返してください。
-・「【返信案】」「返信案:」「了解しました」等の見出し・挨拶・前置き・引用符（「」""）・文字数メモ・補足説明は一切出力しないでください。
+{output_target_line}
+・{forbidden_hdr_sample}等の見出し・挨拶・前置き・引用符（「」""）・文字数メモ・補足説明は一切出力しないでください。
 {length_rule}"""
         return prompt
 
@@ -2078,14 +2112,14 @@ class AIGenerator:
             r"|Duck\.?ai)"
         )
         _ai_meta_pat = (
-            r"(?:(?:はい[、,]\s*)?(?:[^\n。]{0,25}(?:の|に対する|への))?(?:返信文?|リプライ文?|引用文?|メッセージ|返信案|リプライ案|引用案|投稿文|文章|テキスト|回答|下書き)を?(?:作成|生成|用意|提案)(?:いた)?しました[^\n]{0,20}"
+            r"(?:(?:はい[、,]\s*)?(?:[^\n。]{0,25}(?:の|に対する|への))?(?:返信文?|リプライ文?|引用文?|DM文?|ダイレクトメッセージ|メッセージ|返信案|リプライ案|引用案|DM案|投稿文|文章|テキスト|回答|下書き)を?(?:作成|生成|用意|提案)(?:いた)?しました[^\n]{0,20}"
             r"|(?:はい[、,]\s*)?(?:作成|生成)(?:いた)?しました"
             r"|(?:いかが(?:でしょうか|ですか)|他にご要望[^\n]{0,25}|調整(?:が|も)?(?:必要|可能)[^\n]{0,20}|修正(?:が|も)?(?:必要|可能)[^\n]{0,20}|書き直し(?:ます|ましょう)か|別の案(?:も|を)(?:作成|提案)[^\n]{0,20}))[。．\.…！!？?：:\s]*"
         )
         header_line_re = re.compile(
-            r"^(?:【\s*(?:返信案|リプライ案|引用案|作成案|回答|出力|メッセージ|案\s*[1１①]?)\s*】"
-            r"|\[\s*(?:返信案|リプライ案|引用案|回答|出力)\s*\]"
-            r"|\*\*\s*(?:返信案|リプライ案|引用案|回答|出力)\s*\*\*"
+            r"^(?:【\s*(?:返信案|リプライ案|引用案|DM案|作成案|回答|出力|メッセージ|案\s*[1１①]?)\s*】"
+            r"|\[\s*(?:返信案|リプライ案|引用案|DM案|回答|出力)\s*\]"
+            r"|\*\*\s*(?:返信案|リプライ案|引用案|DM案|回答|出力)\s*\*\*"
             r"|" + _model_badge_pat +
             r"|(?:下書き|Draft)(?:\s+(?:コピー|Copy(?:\s*code)?))?"
             r"|(?:コピー(?:する)?|コードをコピー|Copy(?:\s*code)?|plaintext|markdown|text)"
@@ -2095,8 +2129,8 @@ class AIGenerator:
             re.IGNORECASE,
         )
         inline_prefix_re = re.compile(
-            r"^(?:(?:【\s*(?:返信案|リプライ案|引用案|回答|出力)\s*】"
-            r"|(?:返信案|リプライ案|引用案|作成案|回答|返信|出力|メッセージ|案\s*[1１①]?|候補\s*[1１①]?|AI|Gemini(?:\s*の回答)?|ChatGPT|Claude|Grok))\s*[:：]?\s*)+"
+            r"^(?:(?:【\s*(?:返信案|リプライ案|引用案|DM案|回答|出力)\s*】"
+            r"|(?:返信案|リプライ案|引用案|DM案|件名|作成案|回答|返信|出力|メッセージ|案\s*[1１①]?|候補\s*[1１①]?|AI|Gemini(?:\s*の回答)?|ChatGPT|Claude|Grok))\s*[:：]?\s*)+"
         )
 
         lines = [ln.rstrip() for ln in clean.splitlines()]

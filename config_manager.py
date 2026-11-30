@@ -375,7 +375,7 @@ class ConfigManager:
         return accounts
 
     def load_max_concurrent(self) -> int:
-        """アカウント情報.xlsx の「窓数」シート (または互換シート) から指定窓数 (1~5) を取得"""
+        """アカウント情報.xlsx の「窓数」シート (または互換シート) から指定窓数 (1~20) を取得"""
         try:
             wb = self._safe_load_workbook(self.account_config_path, read_only=True)
             for sname in ["窓数", "窓数設定", "モード", "モード設定", "実行モード"]:
@@ -394,18 +394,18 @@ class ConfigManager:
                                 if r and len(r) > win_col and r[win_col] is not None:
                                     try:
                                         val = int(float(str(r[win_col]).strip()))
-                                        if 1 <= val <= 5:
+                                        if 1 <= val <= 20:
                                             wb.close()
                                             return val
                                     except Exception:
                                         pass
-                        # 「窓数」シートでヘッダー名が自由入力の場合でも先頭列の1〜5数値をフォールバック取得
+                        # 「窓数」シートでヘッダー名が自由入力の場合でも先頭列の1〜20数値をフォールバック取得
                         if sname in ["窓数", "窓数設定"]:
                             for r in rows:
                                 if r and len(r) > 0 and r[0] is not None:
                                     try:
                                         val = int(float(str(r[0]).strip()))
-                                        if 1 <= val <= 5:
+                                        if 1 <= val <= 20:
                                             wb.close()
                                             return val
                                     except Exception:
@@ -421,7 +421,7 @@ class ConfigManager:
                                 if r and len(r) > i and r[i] is not None:
                                     try:
                                         val = int(float(str(r[i]).strip()))
-                                        if 1 <= val <= 5:
+                                        if 1 <= val <= 20:
                                             wb.close()
                                             return val
                                     except Exception:
@@ -999,9 +999,22 @@ class ConfigManager:
                     break
         return templates
 
-    def load_search_keywords(self, target_path_override: str = None) -> list[dict]:
-        """「アカウント名.xlsx」の「検索キーワード」シートからキーワード一覧を読込 (最新 / おすすめ)"""
+    def _resolve_action_sheet_suffixes(self, action_type: str = "") -> tuple[str, list[str]]:
+        act_low = str(action_type or "").strip().lower()
+        if not act_low:
+            return "", []
+        if "dm" in act_low:
+            return "DM", ["DM"]
+        if "quote" in act_low or "引用" in act_low:
+            return "引用RT", ["引用RT", "引用リツイート"]
+        if "reply" in act_low or "リプライ" in act_low:
+            return "リプライ", ["リプライ", "リプ"]
+        return "", []
+
+    def load_search_keywords(self, target_path_override: str = None, action_type: str = "") -> list[dict]:
+        """「アカウント名.xlsx」の「検索_{DM/リプライ/引用RT}」（または旧「検索キーワード_*」「検索キーワード」）シートからキーワード一覧を読込"""
         keywords = []
+        _, suffixes = self._resolve_action_sheet_suffixes(action_type)
         target_file = target_path_override or self.target_list_path
         paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
         seen_paths = set()
@@ -1011,21 +1024,52 @@ class ConfigManager:
             seen_paths.add(path)
             if os.path.exists(path):
                 wb = self._safe_load_workbook(path, read_only=True)
-                if "検索キーワード" in wb.sheetnames:
-                    sheet = wb["検索キーワード"]
-                    for row in sheet.iter_rows(min_row=2, values_only=True):
-                        if row and row[0]:
-                            kw = str(row[0]).strip()
-                            search_type = str(row[1]).strip() if len(row) > 1 and row[1] else "最新"
-                            keywords.append({"keyword": kw, "search_type": search_type})
-                wb.close()
+                try:
+                    if suffixes:
+                        split_cands = []
+                        for sfx in suffixes:
+                            split_cands.extend([f"検索_{sfx}", f"検索キーワード_{sfx}"])
+                        matched_split = next((s for s in split_cands if s in wb.sheetnames), None)
+                        if matched_split:
+                            sheet = wb[matched_split]
+                            for row in sheet.iter_rows(min_row=2, values_only=True):
+                                if row and row[0]:
+                                    kw = str(row[0]).strip()
+                                    search_type = str(row[1]).strip() if len(row) > 1 and row[1] else "最新"
+                                    keywords.append({"keyword": kw, "search_type": search_type})
+                            return keywords
+                    if "検索キーワード" in wb.sheetnames:
+                        sheet = wb["検索キーワード"]
+                        for row in sheet.iter_rows(min_row=2, values_only=True):
+                            if row and row[0]:
+                                kw = str(row[0]).strip()
+                                search_type = str(row[1]).strip() if len(row) > 1 and row[1] else "最新"
+                                keywords.append({"keyword": kw, "search_type": search_type})
+                    elif not suffixes:
+                        seen_kws = set()
+                        for sfx in ["DM", "リプライ", "リプ", "引用RT", "引用リツイート"]:
+                            for prefix in ["検索_", "検索キーワード_"]:
+                                sname = f"{prefix}{sfx}"
+                                if sname in wb.sheetnames:
+                                    sheet = wb[sname]
+                                    for row in sheet.iter_rows(min_row=2, values_only=True):
+                                        if row and row[0]:
+                                            kw = str(row[0]).strip()
+                                            search_type = str(row[1]).strip() if len(row) > 1 and row[1] else "最新"
+                                            key_pair = (kw.lower(), search_type)
+                                            if key_pair not in seen_kws:
+                                                seen_kws.add(key_pair)
+                                                keywords.append({"keyword": kw, "search_type": search_type})
+                finally:
+                    wb.close()
                 if keywords:
                     break
         return keywords
 
-    def load_reply_urls(self, target_path_override: str = None) -> list[str]:
-        """「アカウント名.xlsx」の「URLリスト_リプライ」シートからリプライURL一覧を読込"""
+    def load_reply_urls(self, target_path_override: str = None, action_type: str = "") -> list[str]:
+        """「アカウント名.xlsx」の「リプURL_{DM/リプライ/引用RT}」（または旧「URLリスト_リプライ_*」「URLリスト_リプライ」）シートからリプライURL一覧を読込"""
         urls = []
+        _, suffixes = self._resolve_action_sheet_suffixes(action_type)
         target_file = target_path_override or self.target_list_path
         paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
         seen_paths = set()
@@ -1035,109 +1079,314 @@ class ConfigManager:
             seen_paths.add(path)
             if os.path.exists(path):
                 wb = self._safe_load_workbook(path, read_only=True)
-                for sname in ["URLリスト_リプライ", "リスト_リプライ"]:
-                    if sname in wb.sheetnames:
-                        sheet = wb[sname]
+                try:
+                    if suffixes:
+                        split_cands = []
+                        for sfx in suffixes:
+                            split_cands.extend([f"リプURL_{sfx}", f"リプライURL_{sfx}", f"URLリスト_リプライ_{sfx}", f"リスト_リプライ_{sfx}"])
+                        matched_split = next((s for s in split_cands if s in wb.sheetnames), None)
+                        if matched_split:
+                            sheet = wb[matched_split]
+                            for row in sheet.iter_rows(min_row=2, values_only=True):
+                                if row and row[0]:
+                                    urls.append(str(row[0]).strip())
+                            return urls
+                    found_legacy = False
+                    for sname in ["URLリスト_リプライ", "リスト_リプライ"]:
+                        if sname in wb.sheetnames:
+                            found_legacy = True
+                            sheet = wb[sname]
+                            for row in sheet.iter_rows(min_row=2, values_only=True):
+                                if row and row[0]:
+                                    urls.append(str(row[0]).strip())
+                            break
+                    if not found_legacy and not suffixes:
+                        seen_urls = set()
+                        for sfx in ["DM", "リプライ", "リプ", "引用RT", "引用リツイート"]:
+                            for prefix in ["リプURL_", "リプライURL_", "URLリスト_リプライ_", "リスト_リプライ_"]:
+                                sname = f"{prefix}{sfx}"
+                                if sname in wb.sheetnames:
+                                    sheet = wb[sname]
+                                    for row in sheet.iter_rows(min_row=2, values_only=True):
+                                        if row and row[0]:
+                                            u = str(row[0]).strip()
+                                            if u.lower() not in seen_urls:
+                                                seen_urls.add(u.lower())
+                                                urls.append(u)
+                finally:
+                    wb.close()
+                if urls:
+                    break
+        return urls
+
+    def load_follow_urls(self, target_path_override: str = None, action_type: str = "") -> list[str]:
+        """「アカウント名.xlsx」の「フォローURL_{DM/リプライ/引用RT}」（または旧「URLリスト_フォロー_*」「URLリスト_フォロー」）シートからフォローURL一覧を読込"""
+        urls = []
+        _, suffixes = self._resolve_action_sheet_suffixes(action_type)
+        target_file = target_path_override or self.target_list_path
+        paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
+        seen_paths = set()
+        for path in paths:
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            if os.path.exists(path):
+                wb = self._safe_load_workbook(path, read_only=True)
+                try:
+                    if suffixes:
+                        split_cands = []
+                        for sfx in suffixes:
+                            split_cands.extend([f"フォローURL_{sfx}", f"URLリスト_フォロー_{sfx}"])
+                        matched_split = next((s for s in split_cands if s in wb.sheetnames), None)
+                        if matched_split:
+                            sheet = wb[matched_split]
+                            for row in sheet.iter_rows(min_row=2, values_only=True):
+                                if row and row[0]:
+                                    urls.append(str(row[0]).strip())
+                            return urls
+                    if "URLリスト_フォロー" in wb.sheetnames:
+                        sheet = wb["URLリスト_フォロー"]
                         for row in sheet.iter_rows(min_row=2, values_only=True):
                             if row and row[0]:
                                 urls.append(str(row[0]).strip())
-                        break
-                wb.close()
+                    elif not suffixes:
+                        seen_urls = set()
+                        for sfx in ["DM", "リプライ", "リプ", "引用RT", "引用リツイート"]:
+                            for prefix in ["フォローURL_", "URLリスト_フォロー_"]:
+                                sname = f"{prefix}{sfx}"
+                                if sname in wb.sheetnames:
+                                    sheet = wb[sname]
+                                    for row in sheet.iter_rows(min_row=2, values_only=True):
+                                        if row and row[0]:
+                                            u = str(row[0]).strip()
+                                            if u.lower() not in seen_urls:
+                                                seen_urls.add(u.lower())
+                                                urls.append(u)
+                finally:
+                    wb.close()
                 if urls:
                     break
         return urls
 
-    def load_follow_urls(self, target_path_override: str = None) -> list[str]:
-        """「アカウント名.xlsx」の「URLリスト_フォロー」シートからフォローURL一覧を読込"""
-        urls = []
-        target_file = target_path_override or self.target_list_path
-        paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
-        seen_paths = set()
-        for path in paths:
-            if path in seen_paths:
-                continue
-            seen_paths.add(path)
-            if os.path.exists(path):
-                wb = self._safe_load_workbook(path, read_only=True)
-                if "URLリスト_フォロー" in wb.sheetnames:
-                    sheet = wb["URLリスト_フォロー"]
-                    for row in sheet.iter_rows(min_row=2, values_only=True):
-                        if row and row[0]:
-                            urls.append(str(row[0]).strip())
-                wb.close()
-                if urls:
-                    break
-        return urls
-
-    def load_ai_prompt_config(self, target_path_override: str = None, legacy_extra_prompt: str = "") -> dict:
+    def load_ai_prompt_config(self, target_path_override: str = None, legacy_extra_prompt: str = "", action_type: str = "reply") -> dict:
         """
-        アカウント名.xlsx (例: wqwq1320.xlsx) の「AIプロンプト」シートから
-        00導入文 / 01あなたの役割 / 02キャラ設定 / 03リプライの目的 / 04アカウント知識DB / 05口調・文体ルール /
-        06対象の投稿情報（複数パターン・複数行対応） / 07指示 / 08作成方針（自動選定） / 09NGルール / 10出力ルール を読込。
+        アカウント名.xlsx (例: wqwq1320.xlsx) の「AIプロンプト_DM」「AIプロンプト_リプライ」「AIプロンプト_引用リツイート」（または旧「AIプロンプト」）シートから
+        00導入文 / 01あなたの役割 / 02キャラ設定 / 03目的 / 04具体的なCTA（行動喚起） / 05アカウント知識DB / 06口調・文体ルール /
+        07対象の投稿情報（複数パターン・複数行対応） / 08分析・文章作成指示 / 09作成方針（自動選定） / 10NGルール / 11出力ルール を読込。
         空欄または「OFF」「なし」「無効」で各項目を無効化可能。旧構成・固定表記も自動互換対応。
         """
-        default_cfg = {
-            "intro": "以下の投稿に対して、魅力的な{アクション}のメッセージを作成してください。",
-            "role": "あなたはX(Twitter)上の投稿内容を理解したうえで、相手に寄り添った自然なコミュニケーションを行う担当者です。",
-            "purpose": (
-                "・投稿者の気持ちや現場感に共感し、「誠実で話しかけやすい採用担当者」という安心感を持ってもらうこと\n"
-                "・強い営業や勧誘をせず、仕事探しや相談が必要なときにプロフィールやDMで気軽に声をかけてもらえる関係を作ること"
-            ),
-            "character": (
-                "あなたは大阪・信太山新地にある店舗の直接採用担当者です。\n"
-                "求人仲介業者・紹介業者・斡旋業者ではなく、実際に募集している店舗側の人間として対応します。\n"
-                "店舗の採用担当者として、誠実で親しみやすく、安心感のある会話を心がけてください。"
-            ),
-            "knowledge_db": (
-                "※投稿内容と関係がある情報だけを自然に会話へ取り入れてください（無関係な情報は入れないこと）。\n"
-                "・エリア：大阪・信太山新地（JR阪和線「信太山駅」周辺エリア）\n"
-                "・募集形態：店舗直接採用（紹介業者・仲介を通さない直接募集）\n"
-                "・働き方：短期・出稼ぎ・レギュラー・週1〜・時間帯など相談可能（※詳細は店舗規定に準ずる）\n"
-                "・時期・稼働傾向：連休前後や5〜6月など時期・時間帯・店舗ごとに稼働の波に差が出ることがある\n"
-                "・店舗対応：事前質問のみ・見学や条件確認だけでも歓迎／強引な引き止めなし\n"
-                "・案内窓口：募集内容や条件の詳細はプロフィール確認、またはDMにて直接質問可能"
-            ),
-            "tone_style": (
-                "・優しく自然な日本語\n"
-                "・丁寧語を基本に、親しみを感じる柔らかい表現\n"
-                "・短く読みやすい文章（1〜2文程度）\n"
-                "・相手の投稿内容を理解してから返信する\n"
-                "・絵文字は必要な場合のみ0〜2個"
-            ),
-            "post_format": (
-                "・投稿者: @{投稿者}\n"
-                "・投稿URL: {投稿URL}\n"
-                "・投稿本文:\n"
-                "\"\"\"\n"
-                "{投稿本文}\n"
-                "\"\"\""
-            ),
-            "instruction": (
-                "投稿内容の文脈に合う視点で自然な返信を1つ作成してください。\n"
-                "・当店の求人に関連する話題であれば、店舗で直接募集していることや、時期・仕事内容・待遇について質問できることを自然に伝えてください。\n"
-                "・求人に関係のない投稿には無理に求人の話をしないでください。\n"
-                "・相手が仕事探しに興味を持っている場合は、当店の募集情報をプロフィールで確認できること、またはDMで質問できることをさりげなく案内してください。\n"
-                "・仲介・紹介業者のような表現は使用せず、実際の店舗採用担当者として対応してください。"
-            ),
-            "examples": "",
-            "selection_rule": (
-                "設定された役割・目的・キャラ・知識DB（投稿と関係ある要素のみ）・指示に沿った切り口を内部で3パターン（共感・補足・視点の共有など）検討し、"
-                "対象の投稿に最も自然で噛み合っている1つだけを選んでください。\n"
-                "※検討過程や他案・比較・番号（1. 2. 3. 等）は一切書かず、選んだ1つの{アクション}本文のみを出力してください。"
-            ),
-            "ng_rules": (
-                "・仲介業者・紹介業者・斡旋業者のような第三者表現（「ご紹介します」「案内できますよ」等）は禁止\n"
-                "・強い営業感・露骨なスカウト・勧誘文の押し付けは禁止\n"
-                "・実態と異なる誇大な保証や断定表現（「絶対に稼げる」等）は禁止\n"
-                "・求人に関係のない投稿へ無理に求人の話をねじ込まない\n"
-                "・毎回同じ書き出しや定型フレーズを繰り返さない・ハッシュタグ（#）は使わない"
-            ),
-            "output_rule": (
-                "・実際にXへ投稿するリプライ本文のみを1つ出力してください（140文字以内）\n"
-                "・「【返信案】」「はい、作成しました」などの見出し・前置き・引用符（「」\"\"）・補足説明は一切出力しないでください"
-            ),
-            "has_sheet": False,
-        }
+        act_low = str(action_type or "").lower()
+        is_dm = "dm" in act_low
+        is_quote = (not is_dm) and ("quote" in act_low)
+        if is_dm:
+            default_cfg = {
+                "intro": "以下の対象者・投稿情報に対して、魅力的な{アクション}のメッセージを作成してください。",
+                "role": "あなたはX(Twitter)上の投稿やプロフィール文脈を理解したうえで、相手に寄り添った自然なダイレクトメッセージ（DM）を作成する担当者です。",
+                "purpose": (
+                    "・投稿内容やプロフィールを踏まえて個別に寄り添い、「丁寧に見てくれている誠実な担当者」という安心感を持ってもらうこと\n"
+                    "・いきなり条件を押し付けず、仕事探しや相談が必要なときに気軽に返信してもらえる関係を作ること"
+                ),
+                "cta": (
+                    "・相手の状況や投稿内容に求人・働き方への関心が見られる場合は、「もし気になる点や条件面で知りたいことがあれば、いつでもこのままご返信ください」と柔らかい返答のきっかけを添えてください。\n"
+                    "・求人に関係のない日常投稿や初対面の相手には無理に勧誘・CTAを入れず、まずは挨拶と自然な共感で信頼感を優先してください。"
+                ),
+                "character": (
+                    "あなたは大阪・信太山新地にある店舗の直接採用担当者です。\n"
+                    "求人仲介業者・紹介業者・斡旋業者ではなく、実際に募集している店舗側の人間として対応します。\n"
+                    "店舗の採用担当者として、誠実で親しみやすく、警戒心を与えない丁寧な会話を心がけてください。"
+                ),
+                "knowledge_db": (
+                    "※投稿内容や対象者の状況と関係がある情報だけを自然に会話へ取り入れてください（無関係な情報は入れないこと）。\n"
+                    "・エリア：大阪・信太山新地（JR阪和線「信太山駅」周辺エリア）\n"
+                    "・募集形態：店舗直接採用（紹介業者・仲介を通さない直接募集）\n"
+                    "・働き方：短期・出稼ぎ・レギュラー・週1〜・時間帯など相談可能（※詳細は店舗規定に準ずる）\n"
+                    "・時期・稼働傾向：連休前後や5〜6月など時期・時間帯・店舗ごとに稼働の波に差が出ることがある\n"
+                    "・店舗対応：事前質問のみ・見学や条件確認だけでも歓迎／強引な引き止めなし\n"
+                    "・案内窓口：募集内容や条件の詳細はプロフィール確認、またはDMにて直接質問可能"
+                ),
+                "tone_style": (
+                    "・優しく礼儀正しい自然な日本語（挨拶〜本題〜締めまで丁寧で威圧感のない文面）\n"
+                    "・相手の投稿や状況に触れてパーソナライズする\n"
+                    "・スマホのDM画面で読みやすい長さ（2〜4文程度・適度な改行）\n"
+                    "・絵文字は必要な場合のみ0〜2個"
+                ),
+                "post_format": (
+                    "・投稿者: @{投稿者}\n"
+                    "・投稿URL: {投稿URL}\n"
+                    "・プロフィール: {プロフィール情報}\n"
+                    "・投稿本文:\n"
+                    "\"\"\"\n"
+                    "{投稿本文}\n"
+                    "\"\"\""
+                ),
+                "instruction": (
+                    "対象者の投稿内容・プロフィール・文脈・感情を分析したうえで、初対面のDMとして自然で返信しやすい個別メッセージを1つ作成してください。\n"
+                    "・冒頭では相手の投稿内容や雰囲気に一言自然に寄り添い、テンプレート感や一斉送信感をなくしてください。\n"
+                    "・当店の求人に関連する悩みや関心がある場合は、具体的なCTAに沿って店舗直接募集の特徴や質問しやすい窓口をさりげなく伝えてください。\n"
+                    "・求人に関係のない内容であれば、無理に募集の話を入れず挨拶と共感中心の温かいメッセージにしてください。\n"
+                    "・仲介・紹介業者のような表現は使用せず、実際の店舗採用担当者として対応してください。"
+                ),
+                "examples": "",
+                "selection_rule": (
+                    "設定された役割・目的・CTA・キャラ・知識DB（相手と関係ある要素のみ）・指示に沿った切り口を内部で3パターン（共感中心・丁寧な補足・質問しやすい案内など）検討し、"
+                    "対象者に最も自然で警戒されにくい1つだけを選んでください。\n"
+                    "※検討過程や他案・比較・番号（1. 2. 3. 等）は一切書かず、選んだ1つの{アクション}本文のみを出力してください。"
+                ),
+                "ng_rules": (
+                    "・仲介業者・紹介業者・斡旋業者のような第三者表現（「ご紹介します」「案内できますよ」等）は禁止\n"
+                    "・強い営業感・スカウトテンプレ感・長文の募集要項貼り付けは禁止\n"
+                    "・実態と異なる誇大な保証や断定表現（「絶対に稼げる」等）は禁止\n"
+                    "・相手と無関係な募集リンクやハッシュタグ（#）の羅列は禁止\n"
+                    "・毎回同じ書き出しや機械的な挨拶を繰り返さない"
+                ),
+                "output_rule": (
+                    "・実際にXのDMで送信する本文のみを1つ出力してください（250文字以内目安）\n"
+                    "・「【DM案】」「件名:」「はい、作成しました」などの見出し・前置き・引用符（「」\"\"）・補足説明は一切出力しないでください"
+                ),
+                "fixed_text_mode": "off",
+                "fixed_texts": [],
+                "has_sheet": False,
+            }
+        elif is_quote:
+            default_cfg = {
+                "intro": "以下の投稿を引用し、フォロワーや閲覧者にとって価値のある{アクション}のメッセージを作成してください。",
+                "role": "あなたはX(Twitter)上で他者の投稿を引用し、自身のフォロワーや仕事探し中の閲覧者に向けて有益な視点・感想・補足を届ける発信担当者です。",
+                "purpose": (
+                    "・引用元の話題や現場の声に対して実体験や店舗目線の補足を添え、「現場を分かっている誠実な店舗」という信頼感を持ってもらうこと\n"
+                    "・タイムライン経由で投稿を見た求職者やフォロワーが、安心してプロフィール確認やDM相談へ進めるきっかけを作ること"
+                ),
+                "cta": (
+                    "・引用元の話題が働き方や条件・業界事情に関わる場合は、タイムラインの閲覧者に向けて「気になる点や条件の詳細はプロフィールやDMから気軽にどうぞ」と自然に案内してください。\n"
+                    "・雑談や一般的な共感ネタの場合は無理に募集案内を入れず、フォローやプロフィール閲覧につながる共感・気づきを残してください。"
+                ),
+                "character": (
+                    "あなたは大阪・信太山新地にある店舗の直接採用担当者です。\n"
+                    "求人仲介業者・紹介業者・斡旋業者ではなく、実際に募集している店舗側の人間として対応します。\n"
+                    "店舗の採用担当者として、誠実で親しみやすく、安心感のある発信を心がけてください。"
+                ),
+                "knowledge_db": (
+                    "※投稿内容と関係がある情報だけを自然に会話へ取り入れてください（無関係な情報は入れないこと）。\n"
+                    "・エリア：大阪・信太山新地（JR阪和線「信太山駅」周辺エリア）\n"
+                    "・募集形態：店舗直接採用（紹介業者・仲介を通さない直接募集）\n"
+                    "・働き方：短期・出稼ぎ・レギュラー・週1〜・時間帯など相談可能（※詳細は店舗規定に準ずる）\n"
+                    "・時期・稼働傾向：連休前後や5〜6月など時期・時間帯・店舗ごとに稼働の波に差が出ることがある\n"
+                    "・店舗対応：事前質問のみ・見学や条件確認だけでも歓迎／強引な引き止めなし\n"
+                    "・案内窓口：募集内容や条件の詳細はプロフィール確認、またはDMにて直接質問可能"
+                ),
+                "tone_style": (
+                    "・優しく自然な日本語\n"
+                    "・丁寧語を基本に、タイムラインで読みやすい親しみのある表現\n"
+                    "・短く要点が伝わる文章（1〜3文程度）\n"
+                    "・引用元の内容を踏まえて独自の視点や共感を添える\n"
+                    "・絵文字は必要な場合のみ0〜2個"
+                ),
+                "post_format": (
+                    "・投稿者: @{投稿者}\n"
+                    "・投稿URL: {投稿URL}\n"
+                    "・投稿本文:\n"
+                    "\"\"\"\n"
+                    "{投稿本文}\n"
+                    "\"\"\""
+                ),
+                "instruction": (
+                    "引用元の投稿内容・主張・背景を分析したうえで、自分のフォロワーや閲覧者にも価値が伝わる引用リツイートコメントを1つ作成してください。\n"
+                    "・元投稿を単に言い換えるだけでなく、店舗側の視点・共感・補足・現場感のいずれかを1つ添えてください。\n"
+                    "・求人・働き方に関連する話題であれば、具体的なCTAに沿って店舗直接募集の特徴や相談窓口を自然に伝えてください。\n"
+                    "・求人に関係のない話題では無理に宣伝を絡めず、元投稿への敬意ある感想・共感のみにしてください。\n"
+                    "・元投稿者への直接の挨拶（「リプ失礼します」等）ではなく、タイムライン向けの引用コメントとして書いてください。"
+                ),
+                "examples": "",
+                "selection_rule": (
+                    "設定された役割・目的・CTA・キャラ・知識DB（投稿と関係ある要素のみ）・指示に沿った切り口を内部で3パターン（共感・補足・店舗視点の共有など）検討し、"
+                    "引用元の投稿に最も自然で価値のある1つだけを選んでください。\n"
+                    "※検討過程や他案・比較・番号（1. 2. 3. 等）は一切書かず、選んだ1つの{アクション}本文のみを出力してください。"
+                ),
+                "ng_rules": (
+                    "・仲介業者・紹介業者・斡旋業者のような第三者表現（「ご紹介します」「案内できますよ」等）は禁止\n"
+                    "・強い営業感・露骨なスカウト・勧誘文の押し付けは禁止\n"
+                    "・元投稿への批判・否定・上から目線の解説は禁止\n"
+                    "・実態と異なる誇大な保証や断定表現（「絶対に稼げる」等）は禁止\n"
+                    "・求人に関係のない投稿へ無理に求人の話をねじ込まない\n"
+                    "・ハッシュタグ（#）は使わない"
+                ),
+                "output_rule": (
+                    "・実際にXへ投稿する引用リツイート本文のみを1つ出力してください（140文字以内）\n"
+                    "・「【引用案】」「はい、作成しました」などの見出し・前置き・引用符（「」\"\"）・補足説明は一切出力しないでください"
+                ),
+                "fixed_text_mode": "off",
+                "fixed_texts": [],
+                "has_sheet": False,
+            }
+        else:
+            default_cfg = {
+                "intro": "以下の投稿に対して、魅力的な{アクション}のメッセージを作成してください。",
+                "role": "あなたはX(Twitter)上の投稿内容を理解したうえで、相手に寄り添った自然なコミュニケーションを行う担当者です。",
+                "purpose": (
+                    "・投稿者の気持ちや現場感に共感し、「誠実で話しかけやすい採用担当者」という安心感を持ってもらうこと\n"
+                    "・強い営業や勧誘をせず、仕事探しや相談が必要なときにプロフィールやDMで気軽に声をかけてもらえる関係を作ること"
+                ),
+                "cta": (
+                    "・投稿内容に共感しつつ、仕事探しや環境選びに関心がありそうな場合は、プロフィール記載の募集情報を見てもらうか、気になる点があればDMで気軽に質問してもらえる流れを作ってください。\n"
+                    "・求人に関係のない日常投稿では無理にCTAを入れず、まずは会話の親近感と信頼感を優先してください。"
+                ),
+                "character": (
+                    "あなたは大阪・信太山新地にある店舗の直接採用担当者です。\n"
+                    "求人仲介業者・紹介業者・斡旋業者ではなく、実際に募集している店舗側の人間として対応します。\n"
+                    "店舗の採用担当者として、誠実で親しみやすく、安心感のある会話を心がけてください。"
+                ),
+                "knowledge_db": (
+                    "※投稿内容と関係がある情報だけを自然に会話へ取り入れてください（無関係な情報は入れないこと）。\n"
+                    "・エリア：大阪・信太山新地（JR阪和線「信太山駅」周辺エリア）\n"
+                    "・募集形態：店舗直接採用（紹介業者・仲介を通さない直接募集）\n"
+                    "・働き方：短期・出稼ぎ・レギュラー・週1〜・時間帯など相談可能（※詳細は店舗規定に準ずる）\n"
+                    "・時期・稼働傾向：連休前後や5〜6月など時期・時間帯・店舗ごとに稼働の波に差が出ることがある\n"
+                    "・店舗対応：事前質問のみ・見学や条件確認だけでも歓迎／強引な引き止めなし\n"
+                    "・案内窓口：募集内容や条件の詳細はプロフィール確認、またはDMにて直接質問可能"
+                ),
+                "tone_style": (
+                    "・優しく自然な日本語\n"
+                    "・丁寧語を基本に、親しみを感じる柔らかい表現\n"
+                    "・短く読みやすい文章（1〜2文程度）\n"
+                    "・相手の投稿内容を理解してから返信する\n"
+                    "・絵文字は必要な場合のみ0〜2個"
+                ),
+                "post_format": (
+                    "・投稿者: @{投稿者}\n"
+                    "・投稿URL: {投稿URL}\n"
+                    "・投稿本文:\n"
+                    "\"\"\"\n"
+                    "{投稿本文}\n"
+                    "\"\"\""
+                ),
+                "instruction": (
+                    "リプライ元の投稿内容・文脈・感情を分析したうえで、話題に自然に噛み合う返信を1つ作成してください。\n"
+                    "・当店の求人に関連する話題であれば、店舗で直接募集していることや、時期・仕事内容・待遇について質問できることを自然に伝えてください。\n"
+                    "・求人に関係のない投稿には無理に求人の話をしないでください。\n"
+                    "・相手が仕事探しに興味を持っている場合は、具体的なCTAに沿ってプロフィール確認やDM相談をさりげなく案内してください。\n"
+                    "・仲介・紹介業者のような表現は使用せず、実際の店舗採用担当者として対応してください。"
+                ),
+                "examples": "",
+                "selection_rule": (
+                    "設定された役割・目的・CTA・キャラ・知識DB（投稿と関係ある要素のみ）・指示に沿った切り口を内部で3パターン（共感・補足・視点の共有など）検討し、"
+                    "対象の投稿に最も自然で噛み合っている1つだけを選んでください。\n"
+                    "※検討過程や他案・比較・番号（1. 2. 3. 等）は一切書かず、選んだ1つの{アクション}本文のみを出力してください。"
+                ),
+                "ng_rules": (
+                    "・仲介業者・紹介業者・斡旋業者のような第三者表現（「ご紹介します」「案内できますよ」等）は禁止\n"
+                    "・強い営業感・露骨なスカウト・勧誘文の押し付けは禁止\n"
+                    "・実態と異なる誇大な保証や断定表現（「絶対に稼げる」等）は禁止\n"
+                    "・求人に関係のない投稿へ無理に求人の話をねじ込まない\n"
+                    "・毎回同じ書き出しや定型フレーズを繰り返さない・ハッシュタグ（#）は使わない"
+                ),
+                "output_rule": (
+                    "・実際にXへ投稿するリプライ本文のみを1つ出力してください（140文字以内）\n"
+                    "・「【返信案】」「はい、作成しました」などの見出し・前置き・引用符（「」\"\"）・補足説明は一切出力しないでください"
+                ),
+                "fixed_text_mode": "off",
+                "fixed_texts": [],
+                "has_sheet": False,
+            }
+
         target_file = target_path_override or self.target_list_path
         paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
         seen_paths = set()
@@ -1148,6 +1397,24 @@ class ConfigManager:
                 return ""
             return s
 
+        if is_dm:
+            dedicated_names = [
+                "aiプロンプトdm", "aiプロンプト(dm)", "dmaiプロンプト", "dmプロンプト",
+                "aiプロンプトダイレクトメッセージ", "aiプロンプト(ダイレクトメッセージ)", "aiプロンプトメッセージ",
+            ]
+        elif is_quote:
+            dedicated_names = [
+                "aiプロンプト引用リツイート", "aiプロンプト引用rt", "aiプロンプト引用",
+                "aiプロンプト(引用リツイート)", "aiプロンプト(引用rt)", "aiプロンプト(引用)",
+                "引用リツイートaiプロンプト", "引用rtプロンプト", "引用プロンプト",
+            ]
+        else:
+            dedicated_names = [
+                "aiプロンプトリプライ", "aiプロンプト(リプライ)", "aiプロンプト返信",
+                "aiプロンプト(返信)", "リプライaiプロンプト", "リプライプロンプト",
+            ]
+        legacy_names = ["aiプロンプト", "aiプロンプト設定", "プロンプトai"]
+
         for path in paths:
             if path in seen_paths or not os.path.exists(path):
                 continue
@@ -1155,16 +1422,29 @@ class ConfigManager:
             try:
                 wb = self._safe_load_workbook(path, read_only=True)
                 ai_sheet = None
+                legacy_sheet = None
                 for sname in wb.sheetnames:
-                    sc = sname.replace(" ", "").replace("　", "").lower()
-                    if sc in ["aiプロンプト", "aiプロンプト設定", "プロンプトai"]:
+                    sc = (
+                        sname.replace(" ", "")
+                        .replace("　", "")
+                        .replace("_", "")
+                        .replace("（", "(")
+                        .replace("）", ")")
+                        .lower()
+                    )
+                    if sc in dedicated_names:
                         ai_sheet = wb[sname]
                         break
+                    if sc in legacy_names and legacy_sheet is None:
+                        legacy_sheet = wb[sname]
+                if ai_sheet is None:
+                    ai_sheet = legacy_sheet
                 if ai_sheet is not None:
                     res = {
                         "intro": "__AUTO__",
                         "role": "",
                         "purpose": "",
+                        "cta": "",
                         "character": "",
                         "knowledge_db": "",
                         "tone_style": "",
@@ -1174,8 +1454,21 @@ class ConfigManager:
                         "selection_rule": "__AUTO__",
                         "ng_rules": "",
                         "output_rule": "",
+                        "fixed_text_mode": "off",
+                        "fixed_texts": [],
                         "has_sheet": True,
                     }
+
+                    def _norm_fixed_mode(v: str) -> str:
+                        sv = (v or "").strip().lower()
+                        if not sv or sv in ("off", "none", "false", "0", "なし", "無効", "不要", "使わない", "挿入しない"):
+                            return "off"
+                        if any(t in sv for t in ("ランダム", "乱数", "抽選", "random", "rand")):
+                            return "random"
+                        if any(t in sv for t in ("順番", "順", "ローテ", "sequential", "order", "on", "1", "true", "有効", "する")):
+                            return "sequential"
+                        return "off"
+
                     saw_post_row = False
                     post_format_parts = []
                     rows = list(ai_sheet.iter_rows(values_only=True))
@@ -1190,11 +1483,19 @@ class ConfigManager:
                             continue
                         val = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ""
                         is_legacy_auto = val.startswith(("（実行時に自動挿入", "(実行時に自動挿入"))
-                        if any(m in k_clean for m in ["導入文", "冒頭文", "基本依頼文", "依頼文", "導入", "intro"]):
+                        if any(m in k_clean for m in ["固定文章挿入", "固定文章モード", "固定文挿入", "固定文モード", "固定文章の挿入", "fixedtextmode"]):
+                            res["fixed_text_mode"] = _norm_fixed_mode(val)
+                        elif any(m in k_clean for m in ["固定文章", "固定文", "末尾固定", "追加固定", "fixedtext"]):
+                            norm_ft = _norm_prompt_cell(val)
+                            if norm_ft:
+                                res["fixed_texts"].append(norm_ft)
+                        elif any(m in k_clean for m in ["導入文", "冒頭文", "基本依頼文", "依頼文", "導入", "intro"]):
                             res["intro"] = _norm_prompt_cell(val)
                         elif any(m in k_clean for m in ["あなたの役割", "役割", "タスク宣言", "role"]):
                             res["role"] = _norm_prompt_cell(val)
-                        elif any(m in k_clean for m in ["リプライの目的", "返信の目的", "投稿の目的", "目的", "ゴール", "purpose", "goal"]):
+                        elif any(m in k_clean for m in ["具体的なcta", "cta", "行動喚起"]):
+                            res["cta"] = _norm_prompt_cell(val)
+                        elif any(m in k_clean for m in ["dmの目的", "ダイレクトメッセージの目的", "メッセージの目的", "引用リツイートの目的", "引用の目的", "リプライの目的", "返信の目的", "投稿の目的", "目的", "ゴール", "purpose", "goal"]):
                             res["purpose"] = _norm_prompt_cell(val)
                         elif any(m in k_clean for m in ["アカウント知識", "知識db", "知識ベース", "知識データ", "店舗の前提知識", "前提知識", "参照情報", "背景知識", "ナレッジ", "店舗情報", "knowledgedb", "knowledge"]):
                             res["knowledge_db"] = _norm_prompt_cell(val)
@@ -1218,7 +1519,7 @@ class ConfigManager:
                                     post_format_parts.append(norm_pf)
                         elif any(m in k_clean for m in ["出力ルール", "出力形式", "禁止", "末尾", "outputrule", "output"]):
                             res["output_rule"] = _norm_prompt_cell(val)
-                        elif any(m in k_clean for m in ["プロンプト", "指示", "instruction", "prompt"]):
+                        elif any(m in k_clean for m in ["dm元の分析", "dm作成指示", "リプライ元の分析", "引用元の分析", "分析・文章作成指示", "分析指示", "文章作成指示", "プロンプト", "指示", "instruction", "prompt"]):
                             res["instruction"] = _norm_prompt_cell(val)
                     if saw_post_row:
                         non_auto_parts = [p for p in post_format_parts if p != "__AUTO__"]
@@ -1258,9 +1559,9 @@ class ConfigManager:
             res["instruction"] = str(legacy_extra_prompt).strip()
         return res
 
-    def load_prompt_settings(self, target_path_override: str = None) -> str:
-        """「アカウント名.xlsx」の「AIプロンプト」（または旧「プロンプト設定」）シートから指示プロンプトを読込"""
-        cfg = self.load_ai_prompt_config(target_path_override=target_path_override)
+    def load_prompt_settings(self, target_path_override: str = None, action_type: str = "reply") -> str:
+        """「アカウント名.xlsx」の「AIプロンプト_DM / AIプロンプト_リプライ / AIプロンプト_引用リツイート」シートから指示プロンプトを読込"""
+        cfg = self.load_ai_prompt_config(target_path_override=target_path_override, action_type=action_type)
         if cfg.get("has_sheet"):
             return str(cfg.get("instruction") or "").strip()
         return str(cfg.get("instruction") or "").strip() or "取得する文章はXのポストです。相手に寄り添って文章を生成して 140文字以内で"
