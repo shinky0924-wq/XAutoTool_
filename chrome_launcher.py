@@ -146,7 +146,7 @@ def find_chrome_executable():
 
 
 def _cleanup_profile_before_launch(profile_dir: str):
-    """過去のPlaywrightロックや古い storage_state.json が正規ログインを邪魔しないよう事前整理"""
+    """過去のPlaywrightロックや古い storage_state.json が正規ログインを邪魔しないよう事前整理（portable_session.json は保護）"""
     for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
         lp = os.path.join(profile_dir, lock_name)
         if os.path.exists(lp) or os.path.islink(lp):
@@ -156,7 +156,9 @@ def _cleanup_profile_before_launch(profile_dir: str):
                 pass
 
     state_file = os.path.join(profile_dir, "storage_state.json")
-    if os.path.exists(state_file):
+    portable_file = os.path.join(profile_dir, "portable_session.json")
+    rebind_flag = os.path.join(profile_dir, ".portable_needs_rebind")
+    if os.path.exists(state_file) and not os.path.exists(rebind_flag) and not os.path.exists(portable_file):
         try:
             os.remove(state_file)
         except Exception:
@@ -178,6 +180,13 @@ def launch_chrome_profile(profile_name: str):
     os.makedirs(profile_dir, exist_ok=True)
 
     _cleanup_profile_before_launch(profile_dir)
+
+    rebind_flag = os.path.join(profile_dir, ".portable_needs_rebind")
+    portable_file = os.path.join(profile_dir, "portable_session.json")
+    if os.path.exists(rebind_flag) and os.path.exists(portable_file):
+        print("\n💡 [移行アカウント検知] portable_session.json の再バインド予約があります。")
+        print("   通常のツール実行（本番実行 / 安全テスト / アカウント編集ブラウザ起動）を行うと")
+        print("   別PCのセッションを自動復元してこのまま再ログイン不要で稼働します。")
 
     print(f"\n📁 プロファイル保存フォルダ: {profile_dir}")
     chrome_exe, browser_label = find_chrome_executable()
@@ -234,6 +243,11 @@ def launch_chrome_profile(profile_name: str):
 
         print("\n" + "=" * 64)
         if _has_saved_cookies(profile_dir):
+            try:
+                from browser_controller import save_host_fingerprint
+                save_host_fingerprint(profile_dir)
+            except Exception:
+                pass
             print(f"🎉 プロファイル [{clean_name}] のログイン状態・Cookie 保存を確認しました！")
         else:
             print(f"✅ プロファイル [{clean_name}] のブラウザを終了しました。")

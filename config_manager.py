@@ -11,6 +11,13 @@ import re
 import shutil
 import tempfile
 import time
+import json
+import zipfile
+import stat
+import socket
+import platform
+import getpass
+import hashlib
 from datetime import datetime
 import openpyxl
 
@@ -1811,3 +1818,966 @@ class ConfigManager:
             except Exception:
                 pass
         return default
+
+
+# ==============================================================================
+# ポータブルアカウント移行 (.zip 書き出し / 取り込み・DPAPI再バインド連携)
+# ==============================================================================
+
+_EXPORT_CACHE_DIR_NAMES = {
+    "cache",
+    "cache_data",
+    "code cache",
+    "gpucache",
+    "grshadercache",
+    "dawncache",
+    "dawngraphitecache",
+    "dawnwebgpucache",
+    "graphiteDawncache".lower(),
+    "shadercache",
+    "crashpad",
+    "media cache",
+    "browsermetrics",
+    "component_crx_cache",
+    "extensions_crx_cache",
+}
+
+_MIGRATION_LOCK_FILE_NAMES = {
+    "singletonlock",
+    "singletoncookie",
+    "singletonsocket",
+    "lockfile",
+}
+
+
+def _sanitize_migration_id(val: str) -> str:
+    clean = normalize_screen_name(val)
+    if not clean:
+        clean = re.sub(r'[\\/*?:"<>|]', "_", str(val or "").strip())
+    return clean or "unknown_account"
+
+
+def _json_safe_value(v):
+    if v is None:
+        return ""
+    if isinstance(v, (bool, int, float, str)):
+        return v
+    if isinstance(v, datetime):
+        return v.strftime("%Y-%m-%d %H:%M:%S")
+    return str(v)
+
+
+def _should_skip_profile_relpath(rel_parts: tuple[str, ...], is_dir: bool = False) -> bool:
+    """書き出し時にプロファイルから除外するキャッシュ・ロック・一時フラグを判定"""
+    if not rel_parts:
+        return False
+    low_parts = [p.lower() for p in rel_parts]
+    fname_low = low_parts[-1]
+
+    if is_dir:
+        if fname_low in _EXPORT_CACHE_DIR_NAMES:
+            return True
+        if len(low_parts) >= 2 and low_parts[-2] == "service worker" and fname_low in ("cachestorage", "scriptcache"):
+            return True
+        return False
+
+    if fname_low in _MIGRATION_LOCK_FILE_NAMES or fname_low == ".portable_needs_rebind":
+        return True
+    if fname_low.endswith(".tmp") or fname_low.endswith(".lock"):
+        return True
+    # 親ディレクトリがいずれかのキャッシュディレクトリの場合も除外
+    for i, part in enumerate(low_parts[:-1]):
+        if part in _EXPORT_CACHE_DIR_NAMES:
+            return True
+        if i + 1 < len(low_parts[:-1]) and part == "service worker" and low_parts[i + 1] in ("cachestorage", "scriptcache"):
+            return True
+    return False
+
+
+def _is_dpapi_cookie_relpath(rel_parts: tuple[str, ...]) -> bool:
+    """Windows DPAPI 暗号化が紐づくローカル Cookies SQLite DB か判定（取り込み時スキップ・除去用）"""
+    if not rel_parts:
+        return False
+    low_parts = [p.lower() for p in rel_parts]
+    fname = low_parts[-1]
+    if fname not in ("cookies", "cookies-journal"):
+        return False
+    if len(low_parts) >= 2 and (low_parts[0] == "default" or low_parts[0].startswith("profile ")):
+        if len(low_parts) == 2 or (len(low_parts) == 3 and low_parts[1] == "network"):
+            return True
+    return False
+
+
+def _cleanup_target_dpapi_cookies_and_locks(profile_dir: str) -> list[str]:
+    removed = []
+    if not profile_dir or not os.path.isdir(profile_dir):
+        return removed
+    for lname in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
+        lp = os.path.join(profile_dir, lname)
+        if os.path.exists(lp) or os.path.islink(lp):
+            try:
+                os.remove(lp)
+                removed.append(lname)
+            except Exception:
+                pass
+    subdirs = ["Default"]
+    try:
+        for e in os.listdir(profile_dir):
+            if e.startswith("Profile ") and os.path.isdir(os.path.join(profile_dir, e)):
+                subdirs.append(e)
+    except Exception:
+        pass
+    for sub in subdirs:
+        for rel in (
+            os.path.join(sub, "Cookies"),
+            os.path.join(sub, "Cookies-journal"),
+            os.path.join(sub, "Network", "Cookies"),
+            os.path.join(sub, "Network", "Cookies-journal"),
+        ):
+            cp = os.path.join(profile_dir, rel)
+            if os.path.isfile(cp) or os.path.islink(cp):
+                try:
+                    os.remove(cp)
+                    removed.append(rel.replace("\\", "/"))
+                except Exception:
+                    pass
+    return removed
+
+
+def has_profile_active_locks(base_dir: str, account_id: str) -> list[str]:
+    """対象アカウントのプロファイルにブラウザ起動中ロックが存在するか確認"""
+    clean_id = _sanitize_migration_id(account_id)
+    hits = []
+    for folder_root in ("browser_profiles", "chrome_profiles"):
+        pdir = os.path.join(base_dir, folder_root, clean_id)
+        if os.path.isdir(pdir):
+            for lname in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"):
+                lp = os.path.join(pdir, lname)
+                if os.path.exists(lp) or os.path.islink(lp):
+                    hits.append(lp)
+    return hits
+
+
+def _resolve_profile_dir_for_account(base_dir: str, account_id: str) -> str:
+    clean_id = _sanitize_migration_id(account_id)
+    for folder_root in ("browser_profiles", "chrome_profiles"):
+        cand = os.path.join(base_dir, folder_root, clean_id)
+        if os.path.isdir(cand):
+            return cand
+    return os.path.join(base_dir, "browser_profiles", clean_id)
+
+
+def _find_dedicated_excel_for_account(base_dir: str, account_id: str) -> tuple[str, bool]:
+    """(excel_path, is_shared_template) を返す。個別Excelが無ければアカウント名.xlsxを参照"""
+    clean_id = _sanitize_migration_id(account_id)
+    raw_clean = str(account_id or "").strip().lstrip("@")
+    if os.path.isdir(base_dir):
+        try:
+            for fname in os.listdir(base_dir):
+                if fname.lower().endswith(".xlsx") and not fname.startswith("~$") and fname != "アカウント情報.xlsx":
+                    stem = os.path.splitext(fname)[0].lstrip("@").strip().lower()
+                    if clean_id and stem == clean_id.lower():
+                        return os.path.join(base_dir, fname), False
+                    if raw_clean and stem == raw_clean.lower():
+                        return os.path.join(base_dir, fname), False
+                    for prefix in ("アカウント名_", "アカウント_", "target_", "targets_"):
+                        if clean_id and stem == f"{prefix}{clean_id.lower()}":
+                            return os.path.join(base_dir, fname), False
+        except Exception:
+            pass
+    for shared_name in ("アカウント名.xlsx", "アカウント名情報.xlsx"):
+        sp = os.path.join(base_dir, shared_name)
+        if os.path.isfile(sp):
+            return sp, True
+    return "", False
+
+
+def _find_account_db_file(base_dir: str, account_id: str) -> str:
+    clean_id = _sanitize_migration_id(account_id)
+    for folder_name in ("dbフォルダ", "db", "dbs"):
+        db_dir = os.path.join(base_dir, folder_name)
+        if not os.path.isdir(db_dir):
+            continue
+        for fname in os.listdir(db_dir):
+            if fname.lower().endswith(".db"):
+                stem = os.path.splitext(fname)[0].lstrip("@").strip().lower()
+                if stem == clean_id.lower():
+                    return os.path.join(db_dir, fname)
+    return ""
+
+
+def _find_account_asset_dirs(base_dir: str, account_id: str) -> list[tuple[str, str]]:
+    """アカウント専用の画像・添付フォルダがあれば [(abs_path, rel_path_from_base)] を返す"""
+    clean_id = _sanitize_migration_id(account_id)
+    cands = [
+        os.path.join("images", clean_id),
+        os.path.join("image", clean_id),
+        os.path.join("画像", clean_id),
+        os.path.join("画像フォルダ", clean_id),
+        os.path.join("media", clean_id),
+        os.path.join("attachments", clean_id),
+        f"{clean_id}_images",
+    ]
+    found = []
+    seen = set()
+    for rel in cands:
+        abs_p = os.path.join(base_dir, rel)
+        if os.path.isdir(abs_p):
+            rp = os.path.realpath(abs_p)
+            if rp not in seen:
+                seen.add(rp)
+                found.append((abs_p, rel.replace("\\", "/")))
+    return found
+
+
+def _safe_zip_resolve(dest_dir: str, member_rel_path: str, zip_info: zipfile.ZipInfo = None) -> str:
+    """
+    Zip Slip / ディレクトリトラバーサル / シンボリックリンク展開攻撃を完全防御。
+    不正なパスの場合は ValueError を送出する。
+    """
+    if zip_info is not None:
+        unix_mode = (zip_info.external_attr >> 16) & 0o170000
+        if unix_mode == stat.S_IFLNK:
+            raise ValueError(f"シンボリックリンクエントリはセキュリティ保護のため拒否されました: {member_rel_path}")
+
+    raw = str(member_rel_path or "")
+    if not raw or "\x00" in raw:
+        raise ValueError(f"不正なZIPパスです: {raw!r}")
+
+    norm = raw.replace("\\", "/")
+    if norm.startswith("/") or norm.startswith("//") or re.match(r"^[A-Za-z]:", norm):
+        raise ValueError(f"絶対パスまたはドライブ指定を含むZIPエントリは拒否されました (Zip Slip防止): {member_rel_path}")
+
+    parts = [p for p in norm.split("/") if p != ""]
+    if not parts:
+        raise ValueError(f"空のZIPパスです: {member_rel_path}")
+
+    for seg in parts:
+        if seg in (".", ".."):
+            raise ValueError(f"上位ディレクトリ参照(..)を含む不正ZIPパスを検知しました (Zip Slip防止): {member_rel_path}")
+
+    real_dest = os.path.realpath(dest_dir)
+    target_path = os.path.join(real_dest, *parts)
+    real_target = os.path.realpath(target_path)
+    if os.path.commonpath([real_dest, real_target]) != real_dest or real_target == real_dest:
+        raise ValueError(f"展開先フォルダ外への書き込みを検知したため中止しました (Zip Slip防止): {member_rel_path}")
+    return target_path
+
+
+def _normalize_migrated_path_value(val: str, base_dir: str, clean_id: str) -> str:
+    """Excelや設定値内に旧環境の絶対パスが含まれていた場合、現環境のパスへ自動補正"""
+    if not isinstance(val, str) or not val.strip():
+        return val
+    s = val.strip()
+    m_prof = re.search(r'(?:[A-Za-z]:[\\/]|/)[^\r\n"\']*?[\\/](?:browser_profiles|chrome_profiles)[\\/]([^\\/\r\n]+)', s, re.IGNORECASE)
+    if m_prof:
+        target_prof = m_prof.group(1) or clean_id
+        new_prof = os.path.join(base_dir, "browser_profiles", target_prof)
+        return re.sub(
+            r'(?:[A-Za-z]:[\\/]|/)[^\r\n"\']*?[\\/](?:browser_profiles|chrome_profiles)[\\/][^\\/\r\n]+',
+            new_prof.replace("\\", "\\\\"),
+            s,
+            flags=re.IGNORECASE,
+        )
+    return val
+
+
+def _normalize_excel_paths_after_import(excel_path: str, base_dir: str, clean_id: str) -> int:
+    """取り込んだアカウント用Excel内の旧環境プロファイル/画像フォルダパスを現環境に合わせて自動補正"""
+    if not excel_path or not os.path.isfile(excel_path):
+        return 0
+    changed = 0
+    try:
+        wb = openpyxl.load_workbook(excel_path)
+        for ws in wb.worksheets:
+            for row in ws.iter_rows():
+                for cell in row:
+                    if isinstance(cell.value, str) and (
+                        "browser_profiles" in cell.value.lower() or "chrome_profiles" in cell.value.lower()
+                    ):
+                        if cell.value.startswith("="):
+                            continue
+                        updated = _normalize_migrated_path_value(cell.value, base_dir, clean_id)
+                        if updated != cell.value:
+                            cell.value = updated
+                            changed += 1
+        if changed > 0:
+            wb.save(excel_path)
+        wb.close()
+    except Exception:
+        pass
+    return changed
+
+
+def export_account_package(base_dir: str, account_id: str, dest_zip_path: str, account_row: dict = None) -> dict:
+    """
+    1アカウント分のプロファイル（portable_session.json含む・キャッシュ/ロック除外）と
+    関連データ（アカウント設定行・個別Excel・DB・画像フォルダ・DMパスコード）を .zip に書き出す。
+    """
+    if not account_id or not str(account_id).strip():
+        raise ValueError("書き出し対象のアカウントIDが指定されていません。")
+    if not dest_zip_path:
+        raise ValueError("書き出し先のZIPファイルパスが指定されていません。")
+
+    raw_account_id = str(account_id).strip()
+    clean_id = _sanitize_migration_id(raw_account_id)
+    cfg_mgr = ConfigManager(base_dir=base_dir)
+
+    # アカウント設定行を取得
+    if account_row is None:
+        try:
+            for row in cfg_mgr.load_accounts():
+                cand_id = ""
+                for k, v in row.items():
+                    if k and v is not None and str(v).strip():
+                        kc = str(k).replace(" ", "").replace("　", "").replace("_", "").lower()
+                        if any(m in kc for m in ("アカウントid", "アカウント名", "ユーザー名", "アカウント", "id")):
+                            cand_id = str(v).strip()
+                            break
+                if _sanitize_migration_id(cand_id).lower() == clean_id.lower():
+                    account_row = row
+                    raw_account_id = cand_id or raw_account_id
+                    break
+        except Exception:
+            account_row = {}
+
+    serialized_row = {}
+    if isinstance(account_row, dict):
+        for k, v in account_row.items():
+            if k is not None and str(k).strip():
+                serialized_row[str(k).strip()] = _json_safe_value(v)
+
+    profile_dir = _resolve_profile_dir_for_account(base_dir, raw_account_id)
+    has_profile = os.path.isdir(profile_dir)
+
+    portable_path = os.path.join(profile_dir, "portable_session.json")
+    state_path = os.path.join(profile_dir, "storage_state.json")
+    has_portable_session = False
+    portable_saved_at = ""
+    cookie_count = 0
+    origin_count = 0
+    has_storage_state = os.path.isfile(state_path) and os.path.getsize(state_path) > 10
+
+    if os.path.isfile(portable_path) and os.path.getsize(portable_path) > 10:
+        try:
+            with open(portable_path, "r", encoding="utf-8") as f:
+                ps = json.load(f)
+            if isinstance(ps, dict):
+                cookies = ps.get("cookies", []) or []
+                origins = ps.get("origins", []) or []
+                cookie_count = len(cookies) if isinstance(cookies, list) else 0
+                origin_count = len(origins) if isinstance(origins, list) else 0
+                portable_saved_at = str(ps.get("saved_at") or "")
+                has_portable_session = cookie_count > 0 or origin_count > 0
+        except Exception:
+            pass
+    elif has_storage_state:
+        try:
+            with open(state_path, "r", encoding="utf-8") as f:
+                ss = json.load(f)
+            if isinstance(ss, dict):
+                cookies = ss.get("cookies", []) or []
+                origins = ss.get("origins", []) or []
+                cookie_count = len(cookies) if isinstance(cookies, list) else 0
+                origin_count = len(origins) if isinstance(origins, list) else 0
+        except Exception:
+            pass
+
+    host_fp = {}
+    fp_path = os.path.join(profile_dir, "fingerprint.json")
+    if os.path.isfile(fp_path):
+        try:
+            with open(fp_path, "r", encoding="utf-8") as f:
+                host_fp = json.load(f)
+        except Exception:
+            host_fp = {}
+    if not host_fp:
+        host_fp = {
+            "hostname": socket.gethostname(),
+            "system": platform.system(),
+            "machine": platform.machine(),
+            "username": getpass.getuser(),
+        }
+
+    # 保存済みパスコード取得
+    passcode_val = ""
+    try:
+        from db_manager import get_saved_passcodes
+        saved_p = get_saved_passcodes(base_dir)
+        for cand_k in (raw_account_id, clean_id, clean_id.lower(), f"@{clean_id}", f"@{clean_id.lower()}"):
+            if saved_p.get(cand_k):
+                passcode_val = str(saved_p[cand_k]).strip()
+                break
+    except Exception:
+        pass
+
+    dest_dir = os.path.dirname(os.path.abspath(dest_zip_path))
+    if dest_dir:
+        os.makedirs(dest_dir, exist_ok=True)
+    tmp_zip = dest_zip_path + ".tmp"
+
+    profile_files_written = 0
+    data_files_manifest = []
+    skipped_files = []
+    asset_dirs_manifest = []
+    from_shared_template = False
+
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            # 1. profile/
+            if has_profile:
+                for walk_root, dirs, files in os.walk(profile_dir):
+                    rel_dir = os.path.relpath(walk_root, profile_dir)
+                    rel_dir_parts = () if rel_dir == "." else tuple(rel_dir.split(os.sep))
+                    dirs[:] = [
+                        d for d in sorted(dirs)
+                        if not _should_skip_profile_relpath(rel_dir_parts + (d,), is_dir=True)
+                    ]
+                    for fname in sorted(files):
+                        f_parts = rel_dir_parts + (fname,)
+                        if _should_skip_profile_relpath(f_parts, is_dir=False):
+                            continue
+                        abs_file = os.path.join(walk_root, fname)
+                        arc_name = "profile/" + "/".join(f_parts)
+                        try:
+                            zf.write(abs_file, arc_name)
+                            profile_files_written += 1
+                        except (PermissionError, FileNotFoundError, OSError) as err:
+                            skipped_files.append(f"{arc_name} ({err.__class__.__name__})")
+
+            # 2. data/excel/
+            excel_path, is_shared_tmpl = _find_dedicated_excel_for_account(base_dir, raw_account_id)
+            from_shared_template = is_shared_tmpl
+            if excel_path and os.path.isfile(excel_path):
+                excel_arc_name = f"{clean_id}.xlsx" if is_shared_tmpl else os.path.basename(excel_path)
+                arc_path = f"data/excel/{excel_arc_name}"
+                try:
+                    zf.write(excel_path, arc_path)
+                    data_files_manifest.append(f"excel/{excel_arc_name}")
+                except (PermissionError, FileNotFoundError, OSError) as err:
+                    skipped_files.append(f"{arc_path} ({err.__class__.__name__})")
+
+            # 3. data/db/
+            db_path = _find_account_db_file(base_dir, raw_account_id)
+            if db_path and os.path.isfile(db_path):
+                db_arc = f"data/db/{os.path.basename(db_path)}"
+                try:
+                    zf.write(db_path, db_arc)
+                    data_files_manifest.append(f"db/{os.path.basename(db_path)}")
+                except (PermissionError, FileNotFoundError, OSError) as err:
+                    skipped_files.append(f"{db_arc} ({err.__class__.__name__})")
+
+            # 4. data/assets/ (アカウント専用画像フォルダ等があれば同梱)
+            for abs_asset_dir, rel_asset_dir in _find_account_asset_dirs(base_dir, raw_account_id):
+                asset_dirs_manifest.append(rel_asset_dir)
+                for w_root, _, a_files in os.walk(abs_asset_dir):
+                    for af in sorted(a_files):
+                        if af.startswith("~$") or af.lower().endswith(".tmp"):
+                            continue
+                        abs_af = os.path.join(w_root, af)
+                        rel_sub = os.path.relpath(abs_af, base_dir).replace("\\", "/")
+                        arc_af = f"data/assets/{rel_sub}"
+                        try:
+                            zf.write(abs_af, arc_af)
+                            data_files_manifest.append(f"assets/{rel_sub}")
+                        except (PermissionError, FileNotFoundError, OSError) as err:
+                            skipped_files.append(f"{arc_af} ({err.__class__.__name__})")
+
+            # 5. account_manifest.json
+            manifest = {
+                "format_version": 1,
+                "tool": "XAutoTool",
+                "account_id": raw_account_id,
+                "clean_id": clean_id,
+                "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "has_portable_session": has_portable_session,
+                "portable_session_saved_at": portable_saved_at,
+                "has_storage_state": has_storage_state,
+                "cookie_count": cookie_count,
+                "origin_count": origin_count,
+                "has_profile": has_profile,
+                "profile_dir_name": clean_id,
+                "profile_file_count": profile_files_written,
+                "host_fingerprint": host_fp,
+                "account_row": serialized_row,
+                "passcode": passcode_val,
+                "data_files": data_files_manifest,
+                "asset_dirs": asset_dirs_manifest,
+                "from_shared_template": from_shared_template,
+                "skipped_files": skipped_files,
+            }
+            zf.writestr("account_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+
+        os.replace(tmp_zip, dest_zip_path)
+    except Exception:
+        if os.path.exists(tmp_zip):
+            try:
+                os.remove(tmp_zip)
+            except Exception:
+                pass
+        raise
+
+    return {
+        "zip_path": dest_zip_path,
+        "account_id": raw_account_id,
+        "clean_id": clean_id,
+        "has_portable_session": has_portable_session,
+        "cookie_count": cookie_count,
+        "origin_count": origin_count,
+        "has_profile": has_profile,
+        "profile_file_count": profile_files_written,
+        "data_files": data_files_manifest,
+        "skipped_files": skipped_files,
+        "zip_size_bytes": os.path.getsize(dest_zip_path) if os.path.isfile(dest_zip_path) else 0,
+    }
+
+
+def inspect_account_package(zip_path: str, base_dir: str = "") -> dict:
+    """
+    アカウント書き出し .zip の妥当性検証（Zip Slip含む）と account_manifest.json プレビュー情報取得
+    """
+    if not zip_path or not os.path.isfile(zip_path):
+        raise FileNotFoundError(f"ZIPファイルが見つかりません: {zip_path}")
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        if not infos:
+            raise ValueError("ZIPファイルが空です。")
+
+        # 全エントリに対して Zip Slip / 不正パス検証
+        dummy_root = os.path.abspath(base_dir or tempfile.gettempdir())
+        profile_entries = 0
+        data_entries = 0
+        has_manifest = False
+        has_portable_in_zip = False
+        for info in infos:
+            norm = str(info.filename or "").replace("\\", "/")
+            if norm.endswith("/"):
+                # ディレクトリエントリでも上位参照や絶対パスは拒否
+                if norm.strip("/"):
+                    _safe_zip_resolve(dummy_root, norm.rstrip("/"), zip_info=info)
+                continue
+            _safe_zip_resolve(dummy_root, norm, zip_info=info)
+            if norm == "account_manifest.json":
+                has_manifest = True
+            elif norm.startswith("profile/"):
+                profile_entries += 1
+                if norm == "profile/portable_session.json":
+                    has_portable_in_zip = True
+            elif norm.startswith("data/"):
+                data_entries += 1
+
+        if not has_manifest:
+            raise ValueError("account_manifest.json が見つかりません。このツールで書き出したアカウントZIPファイルを選択してください。")
+
+        try:
+            manifest = json.loads(zf.read("account_manifest.json").decode("utf-8"))
+        except Exception as e:
+            raise ValueError(f"account_manifest.json の読み込みに失敗しました: {e}")
+
+        if not isinstance(manifest, dict):
+            raise ValueError("account_manifest.json の形式が不正です。")
+
+        clean_id = _sanitize_migration_id(manifest.get("clean_id") or manifest.get("account_id") or "")
+        if not clean_id or clean_id == "unknown_account":
+            raise ValueError("account_manifest.json に有効なアカウントIDが含まれていません。")
+
+        cookie_count = int(manifest.get("cookie_count") or 0)
+        origin_count = int(manifest.get("origin_count") or 0)
+        has_portable = bool(manifest.get("has_portable_session")) or has_portable_in_zip
+
+        if has_portable_in_zip and cookie_count == 0:
+            try:
+                ps_data = json.loads(zf.read("profile/portable_session.json").decode("utf-8"))
+                cookie_count = len(ps_data.get("cookies", []) or [])
+                origin_count = len(ps_data.get("origins", []) or [])
+                has_portable = cookie_count > 0 or origin_count > 0
+            except Exception:
+                pass
+
+    conflicts = {
+        "existing_profile": False,
+        "existing_excel": False,
+        "existing_db": False,
+        "existing_account_row": False,
+    }
+    if base_dir and os.path.isdir(base_dir):
+        conflicts["existing_profile"] = os.path.isdir(os.path.join(base_dir, "browser_profiles", clean_id))
+        ex_path, ex_shared = _find_dedicated_excel_for_account(base_dir, clean_id)
+        conflicts["existing_excel"] = bool(ex_path and not ex_shared and os.path.isfile(ex_path))
+        conflicts["existing_db"] = bool(_find_account_db_file(base_dir, clean_id))
+        try:
+            acc_cfg = os.path.join(base_dir, "アカウント情報.xlsx")
+            if os.path.isfile(acc_cfg):
+                for row in ConfigManager(base_dir=base_dir).load_accounts():
+                    cid = ""
+                    for k, v in row.items():
+                        if k and v is not None and str(v).strip():
+                            kc = str(k).replace(" ", "").replace("　", "").replace("_", "").lower()
+                            if any(m in kc for m in ("アカウントid", "アカウント名", "ユーザー名", "アカウント", "id")):
+                                cid = str(v).strip()
+                                break
+                    if _sanitize_migration_id(cid).lower() == clean_id.lower():
+                        conflicts["existing_account_row"] = True
+                        break
+        except Exception:
+            pass
+
+    return {
+        "manifest": manifest,
+        "format_version": manifest.get("format_version", 1),
+        "account_id": str(manifest.get("account_id") or clean_id),
+        "clean_id": clean_id,
+        "exported_at": str(manifest.get("exported_at") or ""),
+        "source_hostname": str((manifest.get("host_fingerprint") or {}).get("hostname") or ""),
+        "has_portable_session": has_portable,
+        "cookie_count": cookie_count,
+        "origin_count": origin_count,
+        "profile_entries": profile_entries,
+        "data_entries": data_entries,
+        "data_files": list(manifest.get("data_files") or []),
+        "has_account_row": bool(manifest.get("account_row")),
+        "has_passcode": bool(manifest.get("passcode")),
+        "conflicts": conflicts,
+    }
+
+
+def upsert_account_excel_row(
+    base_dir: str,
+    account_id: str,
+    account_row: dict,
+    overwrite_existing: bool = True,
+) -> str:
+    """
+    「アカウント情報.xlsx」の「アカウント設定」シートに対し、他アカウントの行や既存列を壊さずに Upsert する。
+    戻り値: 'inserted' | 'updated' | 'skipped_existing' | 'no_data'
+    """
+    clean_id = _sanitize_migration_id(account_id)
+    if not clean_id or clean_id == "unknown_account":
+        return "no_data"
+
+    row_dict = dict(account_row or {})
+    if not row_dict:
+        row_dict = {"アカウントID": clean_id, "アカウント名": clean_id}
+
+    acc_path = os.path.join(base_dir, "アカウント情報.xlsx")
+    os.makedirs(base_dir, exist_ok=True)
+
+    if not os.path.isfile(acc_path):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "アカウント設定"
+        headers = list(row_dict.keys())
+        if not any("アカウントid" in h.replace(" ", "").replace("　", "").replace("_", "").lower() for h in headers):
+            headers.insert(0, "アカウントID")
+        for c_idx, h in enumerate(headers, start=1):
+            ws.cell(row=1, column=c_idx, value=h)
+            val = row_dict.get(h, clean_id if c_idx == 1 else "")
+            ws.cell(row=2, column=c_idx, value="" if val is None else val)
+        wb.save(acc_path)
+        wb.close()
+        return "inserted"
+
+    for attempt in range(4):
+        try:
+            wb = openpyxl.load_workbook(acc_path)
+            break
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(0.6)
+
+    try:
+        target_sheet_name = None
+        for name in wb.sheetnames:
+            if "アカウント設定" in name or "X04" in name:
+                target_sheet_name = name
+                break
+        ws = wb[target_sheet_name] if target_sheet_name else wb.active
+
+        headers = []
+        max_col = max(1, ws.max_column)
+        for c_idx in range(1, max_col + 1):
+            hv = ws.cell(row=1, column=c_idx).value
+            headers.append(str(hv).strip() if hv is not None else "")
+
+        if not any(headers):
+            headers = list(row_dict.keys()) or ["アカウントID", "アカウントPW", "auth_token", "DMパスコード"]
+            for c_idx, h in enumerate(headers, start=1):
+                ws.cell(row=1, column=c_idx, value=h)
+
+        # ヘッダーの正規化マップ
+        def _norm_h(h: str) -> str:
+            return str(h or "").replace(" ", "").replace("　", "").replace("_", "").lower()
+
+        id_col_indices = [
+            idx + 1 for idx, h in enumerate(headers)
+            if h and any(m in _norm_h(h) for m in ("アカウントid", "アカウント名", "ユーザー名", "アカウント", "id"))
+        ]
+        if not id_col_indices:
+            id_col_indices = [1]
+
+        # 既存行とフッター注記行の境界探索
+        ignore_ids = {"モード", "モード名", "モード名称", "番号", "1", "2", "3", "4", "5", "※備考", "※使い方", "※複数指定の例"}
+        matched_row_idx = None
+        first_footer_row = None
+        last_account_row = 1
+
+        for r_idx in range(2, ws.max_row + 1):
+            row_vals = [ws.cell(row=r_idx, column=c).value for c in range(1, len(headers) + 1)]
+            if not any(v is not None and str(v).strip() != "" for v in row_vals):
+                continue
+            first_non_empty = next((str(v).strip() for v in row_vals if v is not None and str(v).strip() != ""), "")
+            first_clean = first_non_empty.replace(" ", "").replace("　", "").lower()
+            is_footer = (
+                first_clean in ignore_ids
+                or first_non_empty.startswith(("【", "※", "(", "（"))
+                or any(t in first_non_empty for t in ("モード設定", "モード一覧", "設定説明", "入力例", "対象取得モード"))
+            )
+            if is_footer:
+                if first_footer_row is None:
+                    first_footer_row = r_idx
+                continue
+
+            last_account_row = r_idx
+            for id_c in id_col_indices:
+                cell_v = ws.cell(row=r_idx, column=id_c).value
+                if cell_v is not None and _sanitize_migration_id(str(cell_v)).lower() == clean_id.lower():
+                    matched_row_idx = r_idx
+                    break
+            if matched_row_idx is not None:
+                break
+
+        # row_dict の値を各既存列にマッピングする関数
+        norm_row_lookup = {_norm_h(k): v for k, v in row_dict.items() if k is not None}
+
+        def _lookup_value_for_header(h: str):
+            if not h or h.startswith("col_"):
+                return None, False
+            if h in row_dict:
+                return row_dict[h], True
+            nh = _norm_h(h)
+            if nh in norm_row_lookup:
+                return norm_row_lookup[nh], True
+            # アカウントID <-> アカウント名 の表記ゆれ相互補完
+            if any(m in nh for m in ("アカウントid", "アカウント名", "ユーザー名")):
+                for alt_k in ("アカウントID", "アカウント名", "ユーザー名"):
+                    if alt_k in row_dict and str(row_dict[alt_k] or "").strip():
+                        return row_dict[alt_k], True
+                return str(account_id or clean_id), True
+            return None, False
+
+        if matched_row_idx is not None:
+            if not overwrite_existing:
+                wb.close()
+                return "skipped_existing"
+            for c_idx, h in enumerate(headers, start=1):
+                val, found = _lookup_value_for_header(h)
+                if not found:
+                    continue
+                cur_cell = ws.cell(row=matched_row_idx, column=c_idx)
+                if isinstance(cur_cell.value, str) and cur_cell.value.startswith("="):
+                    continue
+                cur_cell.value = val
+            action_res = "updated"
+        else:
+            if first_footer_row is not None and first_footer_row <= last_account_row + 2:
+                insert_row_idx = first_footer_row
+                ws.insert_rows(insert_row_idx)
+            else:
+                insert_row_idx = last_account_row + 1
+            for c_idx, h in enumerate(headers, start=1):
+                val, found = _lookup_value_for_header(h)
+                if found:
+                    ws.cell(row=insert_row_idx, column=c_idx, value=val)
+                elif c_idx in id_col_indices:
+                    ws.cell(row=insert_row_idx, column=c_idx, value=str(account_id or clean_id))
+            action_res = "inserted"
+
+        for save_try in range(4):
+            try:
+                wb.save(acc_path)
+                break
+            except PermissionError:
+                if save_try == 3:
+                    raise
+                time.sleep(0.6)
+        return action_res
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+
+
+def import_account_package(base_dir: str, zip_path: str, overwrite_existing: bool = True) -> dict:
+    """
+    アカウント書き出し .zip を検証・展開し、以下を安全に復元する：
+      - Zip Slip 完全防止
+      - browser_profiles/<id>/ 復元（旧DPAPI Cookies* とロックファイルをスキップ/除去し .portable_needs_rebind を配置）
+      - アカウント別 Excel / DB / 画像フォルダ復元（プロファイルパス等の環境補正付き）
+      - アカウント情報.xlsx への Upsert（他アカウント行・既存列を保持）
+    """
+    preview = inspect_account_package(zip_path, base_dir=base_dir)
+    manifest = preview["manifest"]
+    raw_account_id = preview["account_id"]
+    clean_id = preview["clean_id"]
+
+    profile_dir = os.path.join(base_dir, "browser_profiles", clean_id)
+    os.makedirs(profile_dir, exist_ok=True)
+
+    # 既存プロファイルの DPAPI Cookies とロックファイルを常に先制クリーンアップ
+    removed_dpapi = _cleanup_target_dpapi_cookies_and_locks(profile_dir)
+
+    profile_restored_cnt = 0
+    data_restored_files = []
+    restored_excel_paths = []
+    skipped_existing_items = []
+    rebind_scheduled = False
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            norm = str(info.filename or "").replace("\\", "/")
+            if norm.endswith("/"):
+                continue
+            if norm == "account_manifest.json":
+                continue
+
+            # 1. profile/
+            if norm.startswith("profile/"):
+                rel_sub = norm[len("profile/"):]
+                if not rel_sub:
+                    continue
+                rel_parts = tuple(p for p in rel_sub.split("/") if p)
+                if _is_dpapi_cookie_relpath(rel_parts):
+                    continue
+                if any(p.lower() in _MIGRATION_LOCK_FILE_NAMES for p in rel_parts):
+                    continue
+                if rel_parts[-1].lower() == ".portable_needs_rebind":
+                    continue
+
+                dest_path = _safe_zip_resolve(profile_dir, rel_sub, zip_info=info)
+                if not overwrite_existing and os.path.exists(dest_path):
+                    # portable_session.json がローカルに無ければ復元だけ許可
+                    if rel_parts[-1].lower() != "portable_session.json":
+                        skipped_existing_items.append(norm)
+                        continue
+                os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+                with zf.open(info, "r") as src, open(dest_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                profile_restored_cnt += 1
+                continue
+
+            # 2. data/
+            if norm.startswith("data/"):
+                sub = norm[len("data/"):]
+                if sub.startswith("excel/"):
+                    fname = os.path.basename(sub[len("excel/"):])
+                    if not fname or fname.startswith("~$"):
+                        continue
+                    if fname in ("アカウント情報.xlsx", "アカウント名.xlsx", "アカウント名情報.xlsx"):
+                        fname = f"{clean_id}.xlsx"
+                    dest_excel = _safe_zip_resolve(base_dir, fname, zip_info=info)
+                    if not overwrite_existing and os.path.exists(dest_excel):
+                        skipped_existing_items.append(norm)
+                        continue
+                    os.makedirs(os.path.dirname(dest_excel), exist_ok=True)
+                    with zf.open(info, "r") as src, open(dest_excel, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    restored_excel_paths.append(dest_excel)
+                    data_restored_files.append(fname)
+                elif sub.startswith("db/"):
+                    fname = os.path.basename(sub[len("db/"):])
+                    if not fname:
+                        continue
+                    from db_manager import get_db_dir
+                    db_dir = get_db_dir(base_dir)
+                    dest_db = _safe_zip_resolve(db_dir, fname, zip_info=info)
+                    if not overwrite_existing and os.path.exists(dest_db):
+                        skipped_existing_items.append(norm)
+                        continue
+                    os.makedirs(os.path.dirname(dest_db), exist_ok=True)
+                    with zf.open(info, "r") as src, open(dest_db, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    data_restored_files.append(f"db/{fname}")
+                elif sub.startswith("assets/"):
+                    rel_asset = sub[len("assets/"):]
+                    if not rel_asset:
+                        continue
+                    dest_asset = _safe_zip_resolve(base_dir, rel_asset, zip_info=info)
+                    if not overwrite_existing and os.path.exists(dest_asset):
+                        skipped_existing_items.append(norm)
+                        continue
+                    os.makedirs(os.path.dirname(dest_asset), exist_ok=True)
+                    with zf.open(info, "r") as src, open(dest_asset, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    data_restored_files.append(rel_asset)
+
+    # 復元後のプロファイルから再度 DPAPI Cookies / ロックを除去し、再バインド予約フラグを作成
+    removed_dpapi.extend(_cleanup_target_dpapi_cookies_and_locks(profile_dir))
+    rebind_flag_path = os.path.join(profile_dir, ".portable_needs_rebind")
+    try:
+        with open(rebind_flag_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "reason": "zip_import",
+                    "account_id": raw_account_id,
+                    "clean_id": clean_id,
+                    "source_hostname": preview.get("source_hostname", ""),
+                    "imported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                },
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+        rebind_scheduled = True
+    except Exception:
+        rebind_scheduled = False
+
+    # 復元されたExcelファイル内の旧環境プロファイルパスを現環境向けに補正
+    normalized_path_count = 0
+    for ep in restored_excel_paths:
+        normalized_path_count += _normalize_excel_paths_after_import(ep, base_dir, clean_id)
+
+    # DMパスコード復元
+    passcode_restored = False
+    passcode_val = str(manifest.get("passcode") or "").strip()
+    if passcode_val:
+        try:
+            from db_manager import save_account_passcode
+            passcode_restored = save_account_passcode(base_dir, raw_account_id, passcode_val)
+        except Exception:
+            passcode_restored = False
+
+    # アカウント情報.xlsx への Upsert
+    account_row = manifest.get("account_row")
+    if isinstance(account_row, dict):
+        cleaned_row = {
+            k: _normalize_migrated_path_value(v, base_dir, clean_id) if isinstance(v, str) else v
+            for k, v in account_row.items()
+        }
+    else:
+        cleaned_row = {"アカウントID": raw_account_id}
+    excel_upsert_status = upsert_account_excel_row(
+        base_dir,
+        raw_account_id,
+        cleaned_row,
+        overwrite_existing=overwrite_existing,
+    )
+
+    return {
+        "account_id": raw_account_id,
+        "clean_id": clean_id,
+        "profile_dir": profile_dir,
+        "profile_files_restored": profile_restored_cnt,
+        "data_files_restored": data_restored_files,
+        "has_portable_session": preview["has_portable_session"],
+        "cookie_count": preview["cookie_count"],
+        "origin_count": preview["origin_count"],
+        "dpapi_removed_count": len(removed_dpapi),
+        "rebind_scheduled": rebind_scheduled,
+        "excel_upsert_status": excel_upsert_status,
+        "passcode_restored": passcode_restored,
+        "normalized_path_count": normalized_path_count,
+        "skipped_existing_items": skipped_existing_items,
+    }

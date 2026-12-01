@@ -15,6 +15,11 @@ import random
 import math
 import shutil
 import subprocess
+import json
+import socket
+import platform
+import getpass
+import hashlib
 
 # Windows CP932 / Emoji UnicodeEncodeError 対策
 if sys.platform == "win32":
@@ -255,6 +260,321 @@ def cleanup_all_profiles_cache(base_dir: str, logger=None) -> tuple[int, int, in
     return total_profiles, total_bytes, total_files
 
 
+PORTABLE_SESSION_FILENAME = "portable_session.json"
+HOST_FINGERPRINT_FILENAME = "fingerprint.json"
+PORTABLE_REBIND_FLAG = ".portable_needs_rebind"
+_LOCK_FILENAMES = ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile")
+
+
+def get_host_fingerprint() -> dict:
+    """現在稼働中のPC/VPSのホスト識別情報を取得（DPAPI暗号化鍵の環境変化検知用）"""
+    host = ""
+    try:
+        host = socket.gethostname() or ""
+    except Exception:
+        pass
+    user = ""
+    try:
+        user = getpass.getuser() or ""
+    except Exception:
+        pass
+    machine_guid = ""
+    if sys.platform == "win32":
+        try:
+            import winreg
+            for flags in (winreg.KEY_READ, winreg.KEY_READ | getattr(winreg, "KEY_WOW64_64KEY", 0)):
+                try:
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0, flags) as k:
+                        val, _ = winreg.QueryValueEx(k, "MachineGuid")
+                        if val:
+                            machine_guid = str(val).strip()
+                            break
+                except OSError:
+                    continue
+        except Exception:
+            pass
+    else:
+        for mp in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+            try:
+                if os.path.isfile(mp):
+                    with open(mp, "r", encoding="utf-8", errors="ignore") as f:
+                        machine_guid = f.read().strip()
+                    if machine_guid:
+                        break
+            except Exception:
+                pass
+
+    guid_hash = hashlib.sha256(machine_guid.encode("utf-8")).hexdigest()[:16] if machine_guid else ""
+    fp_raw = "|".join([host.lower(), platform.system().lower(), platform.machine().lower(), user.lower(), guid_hash])
+    fp_id = hashlib.sha256(fp_raw.encode("utf-8")).hexdigest()[:32]
+    return {
+        "fingerprint_id": fp_id,
+        "hostname": host,
+        "system": platform.system(),
+        "machine": platform.machine(),
+        "platform": platform.platform(),
+        "username": user,
+        "machine_guid_hash": guid_hash,
+    }
+
+
+def save_host_fingerprint(profile_dir: str) -> bool:
+    """プロファイルディレクトリに現在ホストの指紋ファイル (fingerprint.json) を原子的に保存"""
+    if not profile_dir:
+        return False
+    try:
+        os.makedirs(profile_dir, exist_ok=True)
+        fp = get_host_fingerprint()
+        fp["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        fp_path = os.path.join(profile_dir, HOST_FINGERPRINT_FILENAME)
+        tmp_path = fp_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(fp, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, fp_path)
+        return True
+    except Exception:
+        return False
+
+
+def has_host_fingerprint_changed(profile_dir: str) -> tuple[bool, str]:
+    """保存済み fingerprint.json と現在のホスト環境を比較し、別PC/VPSへの移行有無を判定"""
+    if not profile_dir or not os.path.isdir(profile_dir):
+        return False, ""
+    fp_path = os.path.join(profile_dir, HOST_FINGERPRINT_FILENAME)
+    if not os.path.isfile(fp_path):
+        return False, ""
+    try:
+        with open(fp_path, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if not isinstance(saved, dict):
+            return False, ""
+    except Exception:
+        return False, ""
+
+    cur = get_host_fingerprint()
+    saved_id = str(saved.get("fingerprint_id") or "").strip()
+    if saved_id and cur.get("fingerprint_id") and saved_id != cur["fingerprint_id"]:
+        old_host = str(saved.get("hostname") or "unknown")
+        new_host = str(cur.get("hostname") or "unknown")
+        return True, f"ホスト環境変化 ({old_host} -> {new_host})"
+    saved_host = str(saved.get("hostname") or "").strip().lower()
+    cur_host = str(cur.get("hostname") or "").strip().lower()
+    if saved_host and cur_host and saved_host != cur_host:
+        return True, f"ホスト名変化 ({saved_host} -> {cur_host})"
+    return False, ""
+
+
+def cleanup_dpapi_cookies_and_locks(profile_dir: str) -> list[str]:
+    """
+    別PC/VPS移行時に復号不能・競合の原因となる古い DPAPI Cookies DB とロックファイルを除去。
+    ※ portable_session.json / storage_state.json / Local Storage / IndexedDB は保持する。
+    """
+    removed = []
+    if not profile_dir or not os.path.isdir(profile_dir):
+        return removed
+
+    for lname in _LOCK_FILENAMES:
+        lp = os.path.join(profile_dir, lname)
+        if os.path.exists(lp) or os.path.islink(lp):
+            try:
+                os.remove(lp)
+                removed.append(lname)
+            except Exception:
+                pass
+
+    profile_subdirs = ["Default"]
+    try:
+        for entry in os.listdir(profile_dir):
+            if entry.startswith("Profile ") and os.path.isdir(os.path.join(profile_dir, entry)):
+                profile_subdirs.append(entry)
+    except Exception:
+        pass
+
+    for sub in profile_subdirs:
+        for rel in (
+            os.path.join(sub, "Cookies"),
+            os.path.join(sub, "Cookies-journal"),
+            os.path.join(sub, "Network", "Cookies"),
+            os.path.join(sub, "Network", "Cookies-journal"),
+        ):
+            cp = os.path.join(profile_dir, rel)
+            if os.path.isfile(cp) or os.path.islink(cp):
+                try:
+                    os.remove(cp)
+                    removed.append(rel.replace("\\", "/"))
+                except Exception:
+                    pass
+    return removed
+
+
+def _has_portable_or_state_cookies(profile_dir: str) -> bool:
+    """再バインド用の portable_session.json または storage_state.json に有効なCookieがあるか確認"""
+    for fname in (PORTABLE_SESSION_FILENAME, "storage_state.json"):
+        p = os.path.join(profile_dir, fname)
+        if os.path.isfile(p) and os.path.getsize(p) > 10:
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                cookies = data.get("cookies", []) if isinstance(data, dict) else []
+                if isinstance(cookies, list) and len(cookies) > 0:
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def prepare_profile_rebind_if_needed(profile_dir: str, logger=None) -> tuple[bool, str]:
+    """
+    ブラウザ起動前に別PC/VPS移行(.portable_needs_rebind または fingerprint.json 変化)を検知し、
+    必要なら古い DPAPI Cookies DB とロックファイルを除去して再バインド準備を行う。
+    """
+    if not profile_dir or not os.path.isdir(profile_dir):
+        return False, ""
+
+    rebind_flag = os.path.join(profile_dir, PORTABLE_REBIND_FLAG)
+    has_flag = os.path.exists(rebind_flag)
+    fp_changed, fp_reason = has_host_fingerprint_changed(profile_dir)
+
+    if has_flag or fp_changed:
+        reason = "再バインド予約フラグ(.portable_needs_rebind)" if has_flag else fp_reason
+        if fp_changed and not has_flag and not _has_portable_or_state_cookies(profile_dir):
+            # ポータブルセッションが無い旧プロファイルコピー時は DPAPI Cookie を消さずに警告のみ
+            msg = f"⚠️ [移行検知] {fp_reason} を検知しましたが portable_session.json が未保存のため既存Cookieを保持します"
+            if logger:
+                logger(msg)
+            else:
+                print(msg, flush=True)
+            return False, reason
+
+        removed = cleanup_dpapi_cookies_and_locks(profile_dir)
+        if not has_flag:
+            try:
+                with open(rebind_flag, "w", encoding="utf-8") as f:
+                    json.dump({"reason": fp_reason, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S")}, f, ensure_ascii=False)
+            except Exception:
+                pass
+        msg = f"🔄 [DPAPI自動再バインド準備] {reason} を検知 -> 旧DPAPI Cookie/ロック({len(removed)}件)を整理し portable_session.json から復元します"
+        if logger:
+            logger(msg)
+        else:
+            print(msg, flush=True)
+        return True, reason
+
+    return False, ""
+
+
+def _evaluate_portable_session_safety(
+    url: str,
+    cookies: list,
+    has_login_btn: bool = False,
+    has_logged_in_dom: bool = False,
+    has_challenge_ui: bool = False,
+    body_text: str = "",
+) -> tuple[bool, str]:
+    """
+    portable_session.json を上書き保存して安全か厳格判定。
+    未ログイン・ログアウト・電話番号/SMS認証・アカウントロック/凍結画面のときは絶対に False を返す。
+    """
+    u = str(url or "").strip().lower()
+    if not u or u == "about:blank":
+        return False, "ページ未読込(about:blank)"
+
+    blocked_url_markers = (
+        "/login",
+        "/i/flow/",
+        "/logout",
+        "/onboarding",
+        "/account/access",
+        "/account/begin_password_reset",
+        "/account/verify",
+        "mode=login",
+    )
+    for marker in blocked_url_markers:
+        if marker in u:
+            return False, f"ログイン/認証/制限画面URL ({marker})"
+
+    if has_login_btn:
+        return False, "未ログイン画面(ログインボタン表示)"
+
+    if has_challenge_ui:
+        return False, "追加認証/SMS/電話番号確認入力欄を検知"
+
+    if body_text:
+        low_body = body_text.lower()
+        blocked_texts = (
+            "電話番号を確認",
+            "電話番号を追加",
+            "sms",
+            "確認コード",
+            "認証コード",
+            "アカウントは凍結されています",
+            "あなたのアカウントは凍結されました",
+            "アカウントがロックされました",
+            "アカウントの一部の機能が制限",
+            "verify your phone",
+            "confirm your phone",
+            "enter your phone",
+            "your account is suspended",
+            "your account has been locked",
+        )
+        for bt in blocked_texts:
+            if bt.lower() in low_body:
+                return False, f"認証・ロック画面文言検知 ({bt})"
+
+    if not isinstance(cookies, list) or len(cookies) == 0:
+        return False, "Cookieが空"
+
+    x_cookies = {}
+    for c in cookies:
+        if not isinstance(c, dict):
+            continue
+        dom = str(c.get("domain") or "").lower()
+        if "x.com" in dom or "twitter.com" in dom:
+            name = str(c.get("name") or "").strip()
+            val = str(c.get("value") or "").strip()
+            if name and val:
+                x_cookies[name] = val
+
+    has_auth = bool(x_cookies.get("auth_token")) or (bool(x_cookies.get("ct0")) and bool(x_cookies.get("twid")))
+    if not has_auth:
+        return False, "X認証Cookie(auth_token / ct0+twid)が未検出"
+
+    is_x_domain = ("x.com" in u or "twitter.com" in u)
+    if not has_logged_in_dom and not is_x_domain:
+        return False, "X画面外のため保存見送り"
+
+    if not has_logged_in_dom and "x.com/home" not in u and "twitter.com/home" not in u and not x_cookies.get("auth_token"):
+        return False, "ログイン済みDOM・auth_token未確認"
+
+    return True, "OK"
+
+
+def _sanitize_playwright_cookie(c: dict) -> dict | None:
+    """Playwright context.add_cookies 用にCookie辞書を安全整形（偽造値は一切追加しない）"""
+    if not isinstance(c, dict):
+        return None
+    name = str(c.get("name") or "").strip()
+    value = str(c.get("value") if c.get("value") is not None else "")
+    domain = str(c.get("domain") or "").strip()
+    if not name or not domain:
+        return None
+    cleaned = {
+        "name": name,
+        "value": value,
+        "domain": domain,
+        "path": str(c.get("path") or "/"),
+        "httpOnly": bool(c.get("httpOnly", False)),
+        "secure": bool(c.get("secure", False)),
+    }
+    exp = c.get("expires")
+    if isinstance(exp, (int, float)) and exp > 0:
+        cleaned["expires"] = float(exp)
+    ss = str(c.get("sameSite") or "").strip()
+    if ss in ("Strict", "Lax", "None"):
+        cleaned["sameSite"] = ss
+    return cleaned
+
+
 class XBrowserController:
     def __init__(
         self,
@@ -458,6 +778,7 @@ class XBrowserController:
             os.makedirs(self.user_data_dir, exist_ok=True)
             self._terminate_zombie_browsers()
             self._cleanup_profile_locks()
+            rebind_prepared, rebind_reason = prepare_profile_rebind_if_needed(self.user_data_dir)
             if self.auto_cache_cleanup:
                 freed_b, freed_cnt = cleanup_profile_cache(self.user_data_dir)
                 if freed_b >= 1024 * 1024:
@@ -507,31 +828,32 @@ class XBrowserController:
                     "3. ツール付属の『【修復】ブラウザ起動エラー解消.bat』を実行してブラウザ環境を修復してください。"
                 )
 
-            # storage_state.json が存在する場合:
-            # 手動Chromeログインで生成された正規の Cookies SQLite DB が新しい場合は上書きしない
+            # ポータブルセッション (portable_session.json) / storage_state.json からの復元判定:
+            # 1) .portable_needs_rebind が存在するとき（別PC/VPS移行・ZIP取り込み直後）は最優先で全Cookie + localStorage を復元
+            # 2) 手動Chromeログインで生成された正規の Cookies SQLite DB が新しい場合は上書きしない
+            portable_file = os.path.join(self.user_data_dir, PORTABLE_SESSION_FILENAME)
             state_file = os.path.join(self.user_data_dir, "storage_state.json")
+            rebind_flag_file = os.path.join(self.user_data_dir, PORTABLE_REBIND_FLAG)
+            rebind_active = rebind_prepared or os.path.exists(rebind_flag_file)
+
             cookie_db_candidates = [
                 os.path.join(self.user_data_dir, "Default", "Network", "Cookies"),
                 os.path.join(self.user_data_dir, "Default", "Cookies"),
             ]
             cookie_mtimes = [os.path.getmtime(cp) for cp in cookie_db_candidates if os.path.isfile(cp) and os.path.getsize(cp) > 0]
-            should_restore_state = False
-            if os.path.exists(state_file) and os.path.getsize(state_file) > 10:
-                if not cookie_mtimes:
-                    should_restore_state = True
-                elif os.path.getmtime(state_file) > max(cookie_mtimes):
-                    should_restore_state = True
 
-            if should_restore_state:
-                try:
-                    import json
-                    with open(state_file, "r", encoding="utf-8") as f:
-                        state_data = json.load(f)
-                    cookies = state_data.get("cookies", [])
-                    if cookies:
-                        self.context.add_cookies(cookies)
-                except Exception:
-                    pass
+            restore_source = ""
+            for cand in (portable_file, state_file):
+                if os.path.isfile(cand) and os.path.getsize(cand) > 10:
+                    if rebind_active or (not cookie_mtimes) or (os.path.getmtime(cand) > max(cookie_mtimes)):
+                        restore_source = cand
+                        break
+
+            if restore_source:
+                self._restore_portable_session_to_context(restore_source, is_rebind=rebind_active)
+            elif not os.path.isfile(os.path.join(self.user_data_dir, HOST_FINGERPRINT_FILENAME)):
+                save_host_fingerprint(self.user_data_dir)
+
             self.browser = None
             if len(self.context.pages) > 0:
                 self.page = self.context.pages[0]
@@ -619,14 +941,207 @@ class XBrowserController:
             except Exception:
                 pass
 
-    def save_storage_state(self):
-        """ブラウザのログインセッション・Cookie・キャッシュを永続化ファイルに確実に同期保存"""
-        if self.context and self.user_data_dir:
+    def _restore_portable_session_to_context(self, session_file: str, is_rebind: bool = False) -> bool:
+        """portable_session.json (または storage_state.json) から全Cookie と localStorage(origins) を復元する"""
+        if not self.context or not session_file or not os.path.isfile(session_file):
+            return False
+        try:
+            with open(session_file, "r", encoding="utf-8") as f:
+                state_data = json.load(f)
+            if not isinstance(state_data, dict):
+                return False
+
+            raw_cookies = state_data.get("cookies", []) or []
+            sanitized = [sc for sc in (_sanitize_playwright_cookie(c) for c in raw_cookies) if sc is not None]
+            restored_cookie_cnt = 0
+            if sanitized:
+                try:
+                    self.context.add_cookies(sanitized)
+                    restored_cookie_cnt = len(sanitized)
+                except Exception:
+                    for sc in sanitized:
+                        try:
+                            self.context.add_cookies([sc])
+                            restored_cookie_cnt += 1
+                        except Exception:
+                            pass
+
+            origins_list = state_data.get("origins", []) or []
+            origins_map = {}
+            for item in origins_list:
+                if not isinstance(item, dict):
+                    continue
+                origin_url = str(item.get("origin") or "").strip().rstrip("/")
+                ls_items = item.get("localStorage", []) or []
+                if origin_url and isinstance(ls_items, list) and ls_items:
+                    kv = {}
+                    for entry in ls_items:
+                        if isinstance(entry, dict) and entry.get("name") is not None:
+                            kv[str(entry.get("name"))] = "" if entry.get("value") is None else str(entry.get("value"))
+                    if kv:
+                        origins_map[origin_url] = kv
+
+            if origins_map:
+                origins_json = json.dumps(origins_map, ensure_ascii=False)
+                # 対象originに最初に着地した時だけ localStorage を復元 (再バインド時は既存未設定キー/初回適用を確実に復元)
+                init_js = f"""
+                (() => {{
+                    try {{
+                        const originMap = {origins_json};
+                        const curOrigin = (window.location && window.location.origin) ? window.location.origin.replace(/\\/+$/, '') : '';
+                        if (!curOrigin || !originMap[curOrigin]) return;
+                        const appliedKey = '__portable_ls_applied_' + curOrigin;
+                        if (window.sessionStorage && window.sessionStorage.getItem(appliedKey) === '1') return;
+                        const entries = originMap[curOrigin];
+                        for (const [k, v] of Object.entries(entries)) {{
+                            try {{
+                                if ({"true" if is_rebind else "window.localStorage.getItem(k) === null"}) {{
+                                    window.localStorage.setItem(k, v);
+                                }}
+                            }} catch (_e) {{}}
+                        }}
+                        if (window.sessionStorage) window.sessionStorage.setItem(appliedKey, '1');
+                    }} catch (_err) {{}}
+                }})();
+                """
+                try:
+                    self.context.add_init_script(init_js)
+                except Exception:
+                    pass
+
+            if is_rebind or restored_cookie_cnt > 0:
+                fname = os.path.basename(session_file)
+                print(
+                    f"🔑 [セッション復元] {fname} から Cookie {restored_cookie_cnt}件 / localStorage {len(origins_map)}サイト を復元しました"
+                    + ("（新環境へ再暗号化待機中）" if is_rebind else ""),
+                    flush=True,
+                )
+            return restored_cookie_cnt > 0 or len(origins_map) > 0
+        except Exception as e:
+            print(f"⚠️ セッション復元エラー: {e}", flush=True)
+            return False
+
+    def is_safe_to_save_portable_session(self, page: Page = None, cookies: list = None) -> tuple[bool, str]:
+        """現在のブラウザ状態がポータブルセッション保存に適した『正常ログイン状態』か判定"""
+        target_page = page or self.page
+        if target_page is None:
+            return False, "ページ未初期化"
+        try:
+            if target_page.is_closed():
+                return False, "ページが既に閉じられています"
+        except Exception:
+            return False, "ページ状態確認不可"
+
+        try:
+            cur_url = target_page.url or ""
+        except Exception:
+            cur_url = ""
+
+        has_login_btn = False
+        has_logged_in_dom = False
+        has_challenge_ui = False
+        body_text = ""
+
+        try:
+            has_login_btn = target_page.locator('a[data-testid="loginButton"], a[href="/login"]').count() > 0
+        except Exception:
+            pass
+        try:
+            has_logged_in_dom = (
+                target_page.locator(
+                    'a[data-testid="AppTabBar_DirectMessage_Link"], '
+                    'div[data-testid="SideNav_AccountSwitcher_Button"], '
+                    'button[data-testid="SideNav_NewTweet_Button"], '
+                    'nav[aria-label="主要メニュー"], '
+                    'nav[aria-label="Primary"]'
+                ).count() > 0
+            )
+        except Exception:
+            pass
+        try:
+            has_challenge_ui = target_page.locator('input[data-testid="ocfEnterTextTextInput"], [data-testid="ocfSettingsList"]').count() > 0
+        except Exception:
+            pass
+        if not has_logged_in_dom:
             try:
-                state_file = os.path.join(self.user_data_dir, "storage_state.json")
-                self.context.storage_state(path=state_file)
+                body_text = (target_page.locator("body").inner_text(timeout=1000) or "")[:800]
             except Exception:
-                pass
+                body_text = ""
+
+        if cookies is None and self.context:
+            try:
+                cookies = self.context.cookies()
+            except Exception:
+                cookies = []
+
+        return _evaluate_portable_session_safety(
+            url=cur_url,
+            cookies=cookies or [],
+            has_login_btn=has_login_btn,
+            has_logged_in_dom=has_logged_in_dom,
+            has_challenge_ui=has_challenge_ui,
+            body_text=body_text,
+        )
+
+    def save_portable_session(self, clear_rebind_flag: bool = False) -> bool:
+        """
+        認証Cookie・端末識別Cookie・localStorage(origins) を portable_session.json に安全保存。
+        未ログイン/ログアウト/電話・SMS認証/ロック画面時は既存データを保護して上書きしない。
+        """
+        if not self.context or not self.user_data_dir:
+            return False
+        try:
+            state = self.context.storage_state()
+            if not isinstance(state, dict):
+                return False
+            cookies = state.get("cookies", []) or []
+            origins = state.get("origins", []) or []
+
+            is_safe, reason = self.is_safe_to_save_portable_session(self.page, cookies=cookies)
+            portable_path = os.path.join(self.user_data_dir, PORTABLE_SESSION_FILENAME)
+            if not is_safe:
+                if os.path.isfile(portable_path) and not getattr(self, "_warned_portable_guard", False):
+                    self._warned_portable_guard = True
+                    print(f"🛡️ [ポータブルセッション保護] {reason} のため既存の {PORTABLE_SESSION_FILENAME} を上書きせず保護しました。", flush=True)
+                return False
+
+            self._warned_portable_guard = False
+            os.makedirs(self.user_data_dir, exist_ok=True)
+            payload = {
+                "format_version": 1,
+                "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "account_id": getattr(self, "current_account_id", "") or "",
+                "cookies": cookies,
+                "origins": origins,
+            }
+            tmp_portable = portable_path + ".tmp"
+            with open(tmp_portable, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_portable, portable_path)
+
+            state_file = os.path.join(self.user_data_dir, "storage_state.json")
+            tmp_state = state_file + ".tmp"
+            with open(tmp_state, "w", encoding="utf-8") as f:
+                json.dump(state, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_state, state_file)
+
+            save_host_fingerprint(self.user_data_dir)
+
+            if clear_rebind_flag:
+                rebind_flag = os.path.join(self.user_data_dir, PORTABLE_REBIND_FLAG)
+                if os.path.exists(rebind_flag):
+                    try:
+                        os.remove(rebind_flag)
+                        print("✅ [DPAPI再バインド完了] 新しいPC/VPS環境へのセッション再暗号化・再保存が完了しました。", flush=True)
+                    except Exception:
+                        pass
+            return True
+        except Exception:
+            return False
+
+    def save_storage_state(self, clear_rebind_flag: bool = False):
+        """ブラウザのログインセッション・Cookie・localStorageを安全に永続保存"""
+        self.save_portable_session(clear_rebind_flag=clear_rebind_flag)
 
     def _on_new_page(self, new_page: Page):
         """別タブやポップアップが開こうとしたら閉じる"""
@@ -1396,7 +1911,7 @@ class XBrowserController:
                 time.sleep(0.5)
                 if self._is_logged_in(allow_url_fallback=(idx >= 6)):
                     print(f"✅ [@{account_id}] プロファイルの既存セッションを確認しました！（ログイン維持 / 再認証不要）")
-                    self.save_storage_state()
+                    self.save_storage_state(clear_rebind_flag=True)
                     return True
                 lock_reason = self._detect_own_account_lock_or_suspension(page)
                 if lock_reason:
@@ -1447,7 +1962,7 @@ class XBrowserController:
 
                 if self._is_logged_in():
                     print(f"✅ [@{account_id}] セッションIDでのログインに成功しました！（プロファイルにセッション同期）")
-                    self.save_storage_state()
+                    self.save_storage_state(clear_rebind_flag=True)
                     return True
                 else:
                     print(f"⚠️ [@{account_id}] セッションIDでのログインに失敗しました（失効または強制ログアウト検知）。")
@@ -1552,7 +2067,7 @@ class XBrowserController:
                 for _ in range(15):
                     if self._is_logged_in():
                         print(f"🎉 [@{account_id}] ID・パスワードでのログインが成功しました！セッション情報をプロファイルに永続保存します。")
-                        self.save_storage_state()
+                        self.save_storage_state(clear_rebind_flag=True)
                         return True
                     time.sleep(1.0)
 
@@ -1574,7 +2089,7 @@ class XBrowserController:
             time.sleep(2.0)
             if self._is_logged_in():
                 print(f"🎉 [@{account_id}] ログインが確認できました！セッション情報を永続プロファイルに保存します。")
-                self.save_storage_state()
+                self.save_storage_state(clear_rebind_flag=True)
                 return True
             if wait_idx % 5 == 0 and wait_idx > 0:
                 print(f"   ⏳ ログイン完了を待機中... ({wait_idx * 2}/60秒)")
@@ -5350,9 +5865,9 @@ class XBrowserController:
         return discovered[:max_targets] if max_targets > 0 else discovered
 
     def close(self):
-        """ブラウザの安全な終了（Cookie・IndexedDB暗号化鍵・ストレージの完全ディスクフラッシュ）"""
+        """ブラウザの安全な終了（Cookie・localStorage・IndexedDB暗号化鍵の安全保存と完全ディスクフラッシュ）"""
         try:
-            self.save_storage_state()
+            self.save_portable_session(clear_rebind_flag=False)
             if self.page and not self.page.is_closed():
                 try:
                     self.page.wait_for_timeout(500)

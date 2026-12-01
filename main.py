@@ -2103,6 +2103,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         if is_ok:
                             mode_success_count += 1
                             total_actions_performed += 1
+                            try:
+                                browser_ctrl.save_portable_session(clear_rebind_flag=True)
+                            except Exception:
+                                pass
                             if mode_success_count < batch_target_count and t_idx < len(mode_targets):
                                 wait_time = random.uniform(target_min_sec, target_max_sec)
                                 wait_between_targets(wait_time, act_title, mode_success_count, batch_target_count, target_min_sec, target_max_sec, wait_kind="ランダムインターバル")
@@ -2168,6 +2172,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         log("ℹ️ 有効なターゲットが見つかりませんでした（サンプル/ダミーターゲットは除外）。再読み込み後も取得できなかったため安全に終了します。")
 
             if not session_failed:
+                try:
+                    browser_ctrl.save_portable_session(clear_rebind_flag=True)
+                except Exception:
+                    pass
                 try:
                     process_due_auto_deletes("セッション終了前")
                 except Exception:

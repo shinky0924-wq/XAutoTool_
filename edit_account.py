@@ -107,6 +107,10 @@ def main():
         success = browser_ctrl.login(account_id=account_id, auth_token=auth_token, password=password, passcode=dm_passcode)
         if success:
             print(f"✅ @{account_id} のログインに成功しました！")
+            try:
+                browser_ctrl.save_portable_session(clear_rebind_flag=True)
+            except Exception:
+                pass
             page = browser_ctrl.ensure_page()
             try:
                 page.goto(f"https://x.com/{account_id}", timeout=30000, wait_until="domcontentloaded")
@@ -121,11 +125,18 @@ def main():
             print("   ※ 終了したい場合は、ブラウザ画面の「✕」ボタンで閉じるか、GUIで「強制停止」を押してください。")
             print("=" * 60)
             
+            last_portable_save = time.time()
             while True:
                 try:
                     if not browser_ctrl.page or browser_ctrl.page.is_closed():
                         print("ブラウザウィンドウが閉じられました。")
                         break
+                    if time.time() - last_portable_save >= 5.0:
+                        try:
+                            browser_ctrl.save_portable_session(clear_rebind_flag=True)
+                        except Exception:
+                            pass
+                        last_portable_save = time.time()
                     time.sleep(1)
                 except Exception:
                     break

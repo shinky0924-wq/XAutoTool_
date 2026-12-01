@@ -278,10 +278,20 @@ except Exception:
     save_launcher_prefs = None
 
 try:
-    from config_manager import is_within_active_hours
+    from config_manager import (
+        is_within_active_hours,
+        export_account_package,
+        inspect_account_package,
+        import_account_package,
+        has_profile_active_locks,
+    )
 except Exception:
     def is_within_active_hours(_spec: str, _now=None):
         return True, 0
+    export_account_package = None
+    inspect_account_package = None
+    import_account_package = None
+    has_profile_active_locks = None
 
 class AppLauncherGUI:
     def get_db_dir(self) -> str:
@@ -368,6 +378,9 @@ class AppLauncherGUI:
         self.summary_frame = tk.Frame(self.root, bg="#1E293B", padx=14, pady=6)
         self.summary_frame.pack(fill=tk.X)
 
+        btn_reload = tk.Button(self.summary_frame, text="🔄 設定を今すぐ再読込", bg="#2563EB", fg="white", font=("Meiryo", 8, "bold"), relief=tk.FLAT, padx=6, pady=2, cursor="hand2", command=self.reload_all_configs)
+        btn_reload.pack(side=tk.RIGHT, padx=4)
+
         self.lbl_summary_acc = tk.Label(self.summary_frame, text="アカウント: 読込中...", font=("Meiryo", 9, "bold"), fg="#F8FAFC", bg="#1E293B")
         self.lbl_summary_acc.pack(side=tk.LEFT, padx=6)
 
@@ -379,9 +392,6 @@ class AppLauncherGUI:
 
         self.lbl_summary_target = tk.Label(self.summary_frame, text="ターゲット: -", font=("Meiryo", 9, "bold"), fg="#4ADE80", bg="#1E293B")
         self.lbl_summary_target.pack(side=tk.LEFT, padx=6)
-
-        btn_reload = tk.Button(self.summary_frame, text="🔄 設定を今すぐ再読込", bg="#2563EB", fg="white", font=("Meiryo", 8, "bold"), relief=tk.FLAT, padx=6, pady=2, cursor="hand2", command=self.reload_all_configs)
-        btn_reload.pack(side=tk.RIGHT, padx=4)
 
         # 3. メインのタブコンテナ (ttk.Notebook)
         style = ttk.Style()
@@ -526,6 +536,46 @@ class AppLauncherGUI:
         )
         self.btn_build_dist.pack(side=tk.LEFT, padx=3)
 
+        # 3段目: 別PC / VPS アカウント引っ越しバー (画面幅内に確実に両方表示)
+        row3 = tk.Frame(ctrl_box)
+        row3.pack(fill=tk.X, pady=(4, 2))
+
+        self.btn_export_acc = tk.Button(
+            row3,
+            text="📤 アカウント書き出し (.zip)",
+            font=("Meiryo", 8, "bold"),
+            bg="#0F766E",
+            fg="white",
+            padx=12,
+            pady=4,
+            relief=tk.FLAT,
+            cursor="hand2",
+            command=self._export_account_zip_dialog
+        )
+        self.btn_export_acc.pack(side=tk.LEFT, padx=3)
+
+        self.btn_import_acc = tk.Button(
+            row3,
+            text="📥 アカウント取り込み (.zip)",
+            font=("Meiryo", 8, "bold"),
+            bg="#0369A1",
+            fg="white",
+            padx=12,
+            pady=4,
+            relief=tk.FLAT,
+            cursor="hand2",
+            command=self._import_account_zip_dialog
+        )
+        self.btn_import_acc.pack(side=tk.LEFT, padx=3)
+
+        lbl_mig_hint = tk.Label(
+            row3,
+            text="※ 別PC・VPS引っ越し用 (Cookie・localStorage自動復元・ログアウト防止対応)",
+            font=("Meiryo", 8),
+            fg="#475569",
+        )
+        lbl_mig_hint.pack(side=tk.LEFT, padx=6)
+
         # 一時停止ステータスバナー（一時停止中に目立つ黄色・再開ボタン付き）
         self.pause_banner = tk.Frame(self.tab_run, bg="#FEF3C7", bd=1, relief=tk.SOLID, padx=10, pady=6)
         self.lbl_pause_banner = tk.Label(
@@ -622,10 +672,16 @@ class AppLauncherGUI:
         ttk.Button(top_bar, text="🔓 休止解除", command=self._clear_account_pause).pack(side=tk.RIGHT, padx=3)
 
         sub_bar = tk.Frame(self.tab_accounts)
-        sub_bar.pack(fill=tk.X, padx=8, pady=(0, 4))
+        sub_bar.pack(fill=tk.X, padx=8, pady=(0, 3))
         ttk.Button(sub_bar, text="👤 Chromeプロファイル起動 (chrome_launcher)", command=self._start_profile_launcher_process).pack(side=tk.RIGHT, padx=3)
         ttk.Button(sub_bar, text="🔑 DMパスコード設定 (初回保存)", command=self._set_passcode_dialog).pack(side=tk.RIGHT, padx=3)
         ttk.Button(sub_bar, text="🌐 アカウント編集ブラウザ起動 (ウィンドウ保持)", command=self._start_edit_browser_process).pack(side=tk.RIGHT, padx=3)
+
+        mig_bar = tk.Frame(self.tab_accounts)
+        mig_bar.pack(fill=tk.X, padx=8, pady=(0, 4))
+        ttk.Button(mig_bar, text="📤 アカウント書き出し (.zip)", command=self._export_account_zip_dialog).pack(side=tk.LEFT, padx=3)
+        ttk.Button(mig_bar, text="📥 アカウント取り込み (.zip)", command=self._import_account_zip_dialog).pack(side=tk.LEFT, padx=3)
+        tk.Label(mig_bar, text="※ 別PC・VPS引っ越し用 (Cookie・localStorage自動復元・ログアウト防止)", font=("Meiryo", 8), fg="#475569").pack(side=tk.LEFT, padx=6)
 
         cols = ("アカウントID", "アカウントPW", "auth_token状態", "DMパスコード", "動作設定Excel", "稼働時間帯", "稼働状態", "設定モード", "ターゲット件数", "DM実行", "いいね実行", "フォロー実行", "リプライ実行", "引用RT実行")
         self.tree_acc = ttk.Treeview(self.tab_accounts, columns=cols, show="headings", height=8)
@@ -735,6 +791,350 @@ class AppLauncherGUI:
                     self.reload_all_configs()
                 except Exception as e:
                     messagebox.showerror("エラー", f"保存に失敗しました: {e}", parent=self.root)
+
+    def _collect_exportable_accounts(self) -> list[dict]:
+        """アカウント情報.xlsx と browser_profiles/ の両方から書き出し候補一覧を取得"""
+        items = []
+        seen = set()
+        for acc in getattr(self, "accounts_data", []) or []:
+            raw_id = ""
+            for k, v in acc.items():
+                if k and v is not None and str(v).strip():
+                    kc = str(k).replace(" ", "").replace("　", "").replace("_", "").lower()
+                    if any(m in kc for m in ("アカウントid", "アカウント名", "ユーザー名", "アカウント", "id")):
+                        raw_id = str(v).strip()
+                        break
+            clean = normalize_screen_name(raw_id) or sanitize_filename(raw_id)
+            if clean and clean.lower() not in seen:
+                seen.add(clean.lower())
+                pdir = os.path.join(self.base_dir, "browser_profiles", sanitize_filename(clean))
+                has_ps = os.path.isfile(os.path.join(pdir, "portable_session.json"))
+                items.append({
+                    "account_id": raw_id or clean,
+                    "clean_id": clean,
+                    "account_row": acc,
+                    "has_profile": os.path.isdir(pdir),
+                    "has_portable_session": has_ps,
+                })
+
+        for folder_root in ("browser_profiles", "chrome_profiles"):
+            p_root = os.path.join(self.base_dir, folder_root)
+            if not os.path.isdir(p_root):
+                continue
+            try:
+                for entry in sorted(os.listdir(p_root)):
+                    ep = os.path.join(p_root, entry)
+                    if os.path.isdir(ep) and entry.lower() not in seen:
+                        seen.add(entry.lower())
+                        has_ps = os.path.isfile(os.path.join(ep, "portable_session.json"))
+                        items.append({
+                            "account_id": entry,
+                            "clean_id": entry,
+                            "account_row": {},
+                            "has_profile": True,
+                            "has_portable_session": has_ps,
+                        })
+            except Exception:
+                pass
+        return items
+
+    def _export_account_zip_dialog(self):
+        """📤 アカウント書き出し (.zip) ダイアログ"""
+        if export_account_package is None:
+            messagebox.showerror("エラー", "アカウント書き出しモジュールの読み込みに失敗しました。", parent=self.root)
+            return
+
+        if self.running_process:
+            if not messagebox.askyesno(
+                "ツール実行中の確認",
+                "現在ツールまたはブラウザが実行中です。\n\n"
+                "セッションの保存漏れやロック競合を防ぐため、停止またはブラウザを閉じた状態での書き出しを推奨します。\n"
+                "このまま安全なファイルコピー（ロックファイル除外）で続行しますか？",
+                parent=self.root,
+            ):
+                return
+
+        candidates = self._collect_exportable_accounts()
+        if not candidates:
+            messagebox.showinfo(
+                "案内",
+                "書き出し可能なアカウントが見つかりません。\n「アカウント情報.xlsx」へアカウントを追加するか、プロファイルを作成してください。",
+                parent=self.root,
+            )
+            return
+
+        chosen = None
+        selected = self.tree_acc.selection()
+        if selected:
+            sel_id = str(self.tree_acc.item(selected[0])["values"][0]).strip()
+            sel_clean = normalize_screen_name(sel_id).lower() or sel_id.lower()
+            for c in candidates:
+                if c["clean_id"].lower() == sel_clean or c["account_id"].lower() == sel_id.lower():
+                    chosen = c
+                    break
+
+        if chosen is None and len(candidates) == 1:
+            chosen = candidates[0]
+
+        if chosen is None:
+            picker = tk.Toplevel(self.root)
+            picker.title("📤 書き出すアカウントを選択")
+            picker.geometry("480x360")
+            picker.transient(self.root)
+            picker.grab_set()
+
+            tk.Label(
+                picker,
+                text="別PC / VPSへ引っ越し（書き出し）するアカウントを選択してください:",
+                font=("Meiryo", 9, "bold"),
+                pady=8,
+            ).pack(anchor="w", padx=12)
+
+            lb = tk.Listbox(picker, font=("Meiryo", 9), height=11, exportselection=False)
+            lb.pack(fill=tk.BOTH, expand=True, padx=12, pady=4)
+            for c in candidates:
+                ps_badge = "✅ ポータブルセッション有" if c["has_portable_session"] else ("📁 プロファイル有" if c["has_profile"] else "📄 Excel設定のみ")
+                lb.insert(tk.END, f"@{c['clean_id']}  [{ps_badge}]")
+            lb.selection_set(0)
+
+            picked_holder = {"item": None}
+
+            def _on_ok():
+                sel_idxs = lb.curselection()
+                if not sel_idxs:
+                    return
+                picked_holder["item"] = candidates[sel_idxs[0]]
+                picker.destroy()
+
+            lb.bind("<Double-1>", lambda e: _on_ok())
+            btn_f = tk.Frame(picker, pady=8)
+            btn_f.pack(fill=tk.X, padx=12)
+            tk.Button(btn_f, text="キャンセル", width=12, command=picker.destroy).pack(side=tk.RIGHT, padx=4)
+            tk.Button(
+                btn_f,
+                text="このアカウントを書き出す",
+                bg="#0F766E",
+                fg="white",
+                font=("Meiryo", 9, "bold"),
+                padx=12,
+                pady=4,
+                relief=tk.FLAT,
+                command=_on_ok,
+            ).pack(side=tk.RIGHT, padx=4)
+
+            self.root.wait_window(picker)
+            chosen = picked_holder["item"]
+            if chosen is None:
+                return
+
+        acc_id = chosen["account_id"]
+        clean_id = chosen["clean_id"]
+
+        if has_profile_active_locks is not None:
+            active_locks = has_profile_active_locks(self.base_dir, clean_id)
+            if active_locks:
+                if not messagebox.askyesno(
+                    "ブラウザ稼働中の可能性",
+                    f"アカウント @{clean_id} のプロファイルにロックファイルが見つかりました。\n"
+                    "ブラウザがまだ開いている場合は閉じてから書き出すことを推奨します。\n\n"
+                    "ロックファイルを除外してこのまま書き出しを続行しますか？",
+                    parent=self.root,
+                ):
+                    return
+
+        default_name = f"{clean_id}_portable_{time.strftime('%Y%m%d_%H%M')}.zip"
+        dest_zip = filedialog.asksaveasfilename(
+            title=f"アカウント書き出し (.zip) - @{clean_id}",
+            initialdir=self.base_dir,
+            initialfile=default_name,
+            defaultextension=".zip",
+            filetypes=[("ZIPアーカイブ (*.zip)", "*.zip"), ("すべてのファイル", "*.*")],
+            parent=self.root,
+        )
+        if not dest_zip:
+            return
+
+        try:
+            res = export_account_package(
+                self.base_dir,
+                acc_id,
+                dest_zip,
+                account_row=chosen.get("account_row") or None,
+            )
+            size_mb = res["zip_size_bytes"] / (1024 * 1024)
+            ps_msg = (
+                f"✅ あり (Cookie {res['cookie_count']}件 / localStorage {res['origin_count']}サイト)"
+                if res["has_portable_session"]
+                else "⚠️ 未生成（別PCで再ログイン防止のため、1度ツール/編集ブラウザでログイン確認後の書き出しを推奨）"
+            )
+            data_disp = ", ".join(res["data_files"]) if res["data_files"] else "なし"
+            self.log(
+                f"📤 【アカウント書き出し完了】 @{res['clean_id']} -> {os.path.basename(dest_zip)} ({size_mb:.2f} MB / Cookie:{res['cookie_count']}件)",
+                tag="SUCCESS",
+            )
+            messagebox.showinfo(
+                "📤 アカウント書き出し完了",
+                f"アカウント: @{res['clean_id']}\n"
+                f"保存先: {res['zip_path']}\n"
+                f"ZIPサイズ: {size_mb:.2f} MB\n\n"
+                f"ポータブルセッション: {ps_msg}\n"
+                f"プロファイルファイル: {res['profile_file_count']}件（キャッシュ・ロック除外済み）\n"
+                f"同梱データ: {data_disp}",
+                parent=self.root,
+            )
+        except Exception as e:
+            self.log(f"❌ アカウント書き出しエラー: {e}", tag="ERROR")
+            messagebox.showerror("書き出しエラー", f"アカウントの書き出しに失敗しました:\n{e}", parent=self.root)
+
+    def _import_account_zip_dialog(self):
+        """📥 アカウント取り込み (.zip) ダイアログ"""
+        if inspect_account_package is None or import_account_package is None:
+            messagebox.showerror("エラー", "アカウント取り込みモジュールの読み込みに失敗しました。", parent=self.root)
+            return
+
+        zip_path = filedialog.askopenfilename(
+            title="📥 取り込むアカウントZIP (.zip) を選択",
+            initialdir=self.base_dir,
+            filetypes=[("ZIPアーカイブ (*.zip)", "*.zip"), ("すべてのファイル", "*.*")],
+            parent=self.root,
+        )
+        if not zip_path:
+            return
+
+        try:
+            preview = inspect_account_package(zip_path, base_dir=self.base_dir)
+        except Exception as e:
+            self.log(f"❌ ZIP検証エラー ({os.path.basename(zip_path)}): {e}", tag="ERROR")
+            messagebox.showerror("ZIP読み込み・検証エラー", f"選択されたZIPファイルを取り込めません:\n\n{e}", parent=self.root)
+            return
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("📥 アカウント取り込みプレビューと確認")
+        dlg.geometry("540x430")
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        tk.Label(
+            dlg,
+            text=f"アカウント @{preview['clean_id']} の取り込み確認",
+            font=("Meiryo", 11, "bold"),
+            fg="#0F172A",
+            pady=8,
+        ).pack(anchor="w", padx=14)
+
+        info_frame = tk.LabelFrame(dlg, text=" 📋 ZIPマニフェスト詳細 ", font=("Meiryo", 9, "bold"), padx=10, pady=8)
+        info_frame.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
+
+        ps_txt = (
+            f"✅ あり (Cookie {preview['cookie_count']}件 / localStorage {preview['origin_count']}サイト)"
+            if preview["has_portable_session"]
+            else "⚠️ なし (portable_session.json 未同梱)"
+        )
+        data_txt = ", ".join(preview["data_files"]) if preview["data_files"] else "なし"
+        conflicts = preview.get("conflicts", {})
+        conflict_list = []
+        if conflicts.get("existing_profile"):
+            conflict_list.append("ブラウザプロファイル")
+        if conflicts.get("existing_account_row"):
+            conflict_list.append("アカウント情報.xlsxの行")
+        if conflicts.get("existing_excel"):
+            conflict_list.append("個別Excelファイル")
+        if conflicts.get("existing_db"):
+            conflict_list.append("送信履歴DB")
+
+        details = [
+            f"アカウントID: @{preview['clean_id']}  (元設定: {preview['account_id']})",
+            f"書き出し日時: {preview['exported_at'] or '不明'}  /  元環境: {preview['source_hostname'] or '不明'}",
+            f"ポータブルセッション: {ps_txt}",
+            f"プロファイル同梱数: {preview['profile_entries']} ファイル",
+            f"同梱データファイル: {data_txt}",
+            f"設定行データ: {'あり (アカウント情報.xlsxへUpsert)' if preview['has_account_row'] else 'IDのみ追加'}  /  DMパスコード: {'あり' if preview['has_passcode'] else 'なし'}",
+            "",
+            "※ 取り込み時に旧PCのDPAPI Cookiesとロックファイルは自動除去され、",
+            "   次回起動時に新しいPC/VPS環境へ自動再バインド (.portable_needs_rebind) されます。",
+        ]
+        if conflict_list:
+            details.append(f"⚠️ 既存データ検出: {', '.join(conflict_list)}")
+
+        txt_prev = scrolledtext.ScrolledText(info_frame, font=("Meiryo", 9), height=11, wrap=tk.WORD, bg="#F8FAFC")
+        txt_prev.insert("1.0", "\n".join(details))
+        txt_prev.config(state=tk.DISABLED)
+        txt_prev.pack(fill=tk.BOTH, expand=True)
+
+        var_overwrite = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            dlg,
+            text="既存アカウントのプロファイル・Excel行・DBがある場合は上書き更新する（推奨）",
+            variable=var_overwrite,
+            font=("Meiryo", 9, "bold" if conflict_list else "normal"),
+            fg="#B45309" if conflict_list else "#1E293B",
+        ).pack(anchor="w", padx=14, pady=(6, 4))
+
+        confirmed = {"ok": False}
+
+        def _do_confirm():
+            confirmed["ok"] = True
+            dlg.destroy()
+
+        btn_bar = tk.Frame(dlg, pady=10)
+        btn_bar.pack(fill=tk.X, padx=14)
+        tk.Button(btn_bar, text="キャンセル", width=12, command=dlg.destroy).pack(side=tk.RIGHT, padx=4)
+        tk.Button(
+            btn_bar,
+            text="📥 取り込みを実行する",
+            bg="#0369A1",
+            fg="white",
+            font=("Meiryo", 9, "bold"),
+            padx=14,
+            pady=5,
+            relief=tk.FLAT,
+            cursor="hand2",
+            command=_do_confirm,
+        ).pack(side=tk.RIGHT, padx=4)
+
+        self.root.wait_window(dlg)
+        if not confirmed["ok"]:
+            return
+
+        try:
+            res = import_account_package(
+                self.base_dir,
+                zip_path,
+                overwrite_existing=bool(var_overwrite.get()),
+            )
+            self.reload_all_configs()
+            upsert_map = {
+                "inserted": "新規追記",
+                "updated": "既存行を上書き更新",
+                "skipped_existing": "既存行を保持 (スキップ)",
+                "no_data": "変更なし",
+            }
+            upsert_lbl = upsert_map.get(res["excel_upsert_status"], res["excel_upsert_status"])
+            data_disp = ", ".join(res["data_files_restored"]) if res["data_files_restored"] else "なし"
+            ps_disp = (
+                f"✅ 復元待機 (Cookie {res['cookie_count']}件 / localStorage {res['origin_count']}サイト)"
+                if res["has_portable_session"]
+                else "⚠️ なし"
+            )
+            self.log(
+                f"📥 【アカウント取り込み完了】 @{res['clean_id']} (Excel:{upsert_lbl} / Profile:{res['profile_files_restored']}件 / 再バインド予約:{'ON' if res['rebind_scheduled'] else 'OFF'})",
+                tag="SUCCESS",
+            )
+            messagebox.showinfo(
+                "📥 アカウント取り込み完了",
+                f"アカウント @{res['clean_id']} の取り込みが完了しました！\n\n"
+                f"・ポータブルセッション: {ps_disp}\n"
+                f"・自動再バインド予約: {'✅ 設定済み (.portable_needs_rebind)' if res['rebind_scheduled'] else '未設定'}\n"
+                f"・プロファイル復元: {res['profile_files_restored']}件 (旧DPAPI削除: {res['dpapi_removed_count']}件)\n"
+                f"・アカウント情報.xlsx: {upsert_lbl}\n"
+                f"・復元データファイル: {data_disp}\n"
+                f"・DMパスコード復元: {'あり' if res['passcode_restored'] else 'なし'}\n\n"
+                "※ 次回このアカウントでブラウザを起動すると、新しいPC/VPS向けにCookieとlocalStorageが自動復元・再保存されます。",
+                parent=self.root,
+            )
+        except Exception as e:
+            self.log(f"❌ アカウント取り込みエラー: {e}", tag="ERROR")
+            messagebox.showerror("取り込みエラー", f"アカウントの取り込み中にエラーが発生しました:\n\n{e}", parent=self.root)
 
     def _build_targets_tab(self):
         # 各シート用サブタブ (検索キーワード / URLリスト / 送信文面＆AIプロンプト)
@@ -952,7 +1352,14 @@ class AppLauncherGUI:
             pw_val = str(acc.get("アカウントPW", "") or acc.get("パスワード", "") or acc.get("password", "") or "").strip()
             pw_display = "設定済 (●●●●)" if pw_val else "未入力 (Profile連携)"
 
-            if has_profile:
+            has_rebind_flag = bool(prof_dir and os.path.isfile(os.path.join(prof_dir, ".portable_needs_rebind")))
+            has_portable_json = bool(prof_dir and os.path.isfile(os.path.join(prof_dir, "portable_session.json")))
+
+            if has_rebind_flag and has_portable_json:
+                has_token = "🔄 移行再バインド待機"
+            elif has_profile and has_portable_json:
+                has_token = "✅ profile連携済(移行可)"
+            elif has_profile:
                 has_token = "✅ profile連携済"
             elif acc.get("auth_token"):
                 has_token = "設定済 (Cookie)"
