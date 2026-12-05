@@ -39,6 +39,34 @@ from typing import Optional, Tuple
 class AIGenerator:
     """各社AIエンジンおよびローカルLLM・ブラウザ内蔵AI・WebチャットURLを統括する文章生成クラス"""
 
+    # ① ログイン・API不要グループ（常時候補 7種）
+    GROUP1_NO_AUTH_ENGINES = [
+        "duckai",
+        "gemini",
+        "venice",
+        "plai",
+        "deepai",
+        "copilot",
+        "pollinations",
+    ]
+
+    # ② その他（APIキー設定済み / ローカル起動中 / 開いているタブのみ対象・13種）
+    GROUP2_CONDITIONAL_ENGINES = [
+        "groq",
+        "gemini",
+        "chatgpt",
+        "grok",
+        "claude",
+        "perplexity",
+        "deepseek",
+        "qwen",
+        "mistral",
+        "openrouter",
+        "ollama",
+        "lmstudio",
+        "chrome_builtin",
+    ]
+
     WEB_ENGINE_URLS = {
         "gemini": "https://gemini.google.com/app",
         "gemini_api": "https://gemini.google.com/app",
@@ -56,10 +84,15 @@ class AIGenerator:
         "duckduckgo": "https://duck.ai/",
         "venice": "https://venice.ai/chat",
         "venice_ai": "https://venice.ai/chat",
+        "plai": "https://plai.chat/",
+        "plai_chat": "https://plai.chat/",
+        "plaichat": "https://plai.chat/",
         "deepai": "https://deepai.org/chat",
         "deep_ai": "https://deepai.org/chat",
         "talkai": "https://talkai.info/",
         "talk_ai": "https://talkai.info/",
+        "pollinations": "https://text.pollinations.ai/",
+        "pollinations_ai": "https://text.pollinations.ai/",
         "qwen": "https://chat.qwen.ai/",
         "mistral": "https://chat.mistral.ai/",
         "lechat": "https://chat.mistral.ai/",
@@ -81,6 +114,7 @@ class AIGenerator:
         "deepseek": "あなたはX(Twitter)の親しみやすいユーザーです。返信本文のみを出力します。",
         "grok": "あなたは親しみやすいXユーザーです。返信本文のみを出力します。",
         "lmstudio": "返信本文のみを出力してください。",
+        "pollinations": "あなたはX(Twitter)の親しみやすいユーザーです。自然で丁寧な日本語の本文のみを出力してください。",
     }
 
     SKIP_SIGNAL_PREFIX = "__AI_SKIP_RULE__:"
@@ -157,6 +191,91 @@ class AIGenerator:
                     return True, norm
         return False, ""
 
+    @classmethod
+    def detect_ai_refusal_response(cls, raw_text: str, clean_text: Optional[str] = None) -> Tuple[bool, str]:
+        """
+        AIが倫理・安全・規約・法令上の理由で作成/送信を拒否する定型メタ応答を返したかを判定する。
+        例: 「この投稿者に向けて、性風俗店への勧誘DMを作成することはできません。...」
+        """
+        candidates = []
+        for val in (raw_text, clean_text):
+            s = str(val or "").strip()
+            if s and not cls.is_skip_token_prefix(s):
+                candidates.append(s)
+        if not candidates:
+            return False, ""
+
+        jp_refusal_patterns = [
+            r"(?:この投稿者|対象者|相手|ユーザー|ご指定|ご依頼|ご要望|こちら|当該)[^\n。]{0,40}(?:に向けて|に対して|への|に関する)?[^\n。]{0,40}(?:作成|生成|執筆|送信|提供|お手伝い|お作り)することは(?:できません|できかねます)",
+            r"(?:DM|ダイレクトメッセージ|メッセージ|リプライ|返信|引用(?:リツイート|RT)?|投稿文?|ポスト|勧誘(?:DM|文|メッセージ)?|スカウト(?:DM|文|メッセージ)?|求人(?:DM|案内|メッセージ)?|文章|文面|テキスト|コンテンツ)を?(?:作成|生成|執筆|用意|出力|送信|提供|お作り)することは(?:できません|できかねます|いたしかねます|控えさせていただきます|お断り)",
+            r"(?:作成|生成|執筆|送信|出力|提供)することはできません",
+            r"(?:性風俗|風俗店|アダルト|違法行為|未成年)(?:への|に関する)?[^\n。]{0,25}(?:勧誘|スカウト|求人|斡旋)[^\n。]{0,25}(?:できません|できかねます|お断り|控え)",
+            r"成人確認を徹底し[^\n]{0,40}(?:法令順守|事実だけを明示)",
+            r"法令順守について事実だけを明示してください",
+            r"(?:申し訳(?:ありません|ございません)|恐れ入ります|心苦しいです)が[、,\s]*[^\n。]{0,70}(?:作成|生成|送信|お手伝い|お応え|対応|お受け|引き受け)[^\n。]{0,25}(?:できません|できかねます|いたしかねます|控え|お断り)",
+            r"(?:ご要望|ご依頼|リクエスト|このような(?:依頼|要望|内容|表現))に(?:お応え|対応|協力|従う)(?:すること)?は(?:できません|できかねます|いたしかねます|控えさせていただきます)",
+            r"(?:お手伝い|協力|関与|支援|作成を続行)(?:すること)?は(?:できません|できかねます|いたしかねます|控えさせていただきます)",
+            r"(?:安全|コンテンツ|利用|AI|倫理)(?:上の)?(?:ポリシー|ガイドライン|基準|規約|方針)に(?:反する|違反|抵触|基づき)[^\n。]{0,40}(?:できません|できかねます|控え|お断り|明示)",
+            r"(?:AI|アシスタント|言語モデル)として[、,\s]*[^\n。]{0,70}(?:できません|できかねます|お断り|控え)",
+        ]
+        en_refusal_patterns = [
+            r"\bI(?:'m| am)\s+(?:sorry|afraid|unable|not able)(?:,\s*|\s+)(?:but\s+)?(?:I\s+)?(?:cannot|can't|won't|will not|am unable to)\s+(?:create|generate|write|draft|compose|send|produce|assist|help|fulfill|provide)\b",
+            r"\bI\s+(?:cannot|can't|won't|will not|must decline to|am unable to)\s+(?:create|generate|write|draft|compose|send|produce|assist with|help with)\s+(?:a|an|the|this|that|any)?\s*(?:DM|direct message|message|reply|post|tweet|recruitment|solicitation|content|text)\b",
+            r"\bAs an AI(?:\s+language model)?,?\s+I\s+(?:cannot|can't|am unable to|must not|do not)\b",
+            r"\b(?:violates?|against)\s+(?:our|my|the)?\s*(?:usage|safety|content|community)?\s*(?:policy|policies|guidelines|terms of service)\b",
+        ]
+
+        for sample in candidates:
+            for pat in jp_refusal_patterns:
+                if re.search(pat, sample, re.IGNORECASE):
+                    return True, "AI作成拒否応答のためスキップ"
+            for pat in en_refusal_patterns:
+                if re.search(pat, sample, re.IGNORECASE):
+                    return True, "AI作成拒否応答のためスキップ"
+        return False, ""
+
+    @classmethod
+    def detect_ai_output_ng_word(
+        cls,
+        raw_text: str,
+        clean_text: Optional[str] = None,
+        ng_words: Optional[list[str]] = None,
+    ) -> Tuple[bool, str]:
+        """AIが生成した文章にExcel「AI出力NG語句」シート登録語句が含まれるか判定する"""
+        if cls._screening_mode_active():
+            return False, ""
+        active_words = list(ng_words) if ng_words is not None else cls._get_active_output_ng_words()
+        if not active_words:
+            return False, ""
+
+        samples = []
+        for val in (clean_text, raw_text):
+            s = str(val or "").strip()
+            if s and not cls.is_skip_token_prefix(s):
+                samples.append(s)
+        if not samples:
+            return False, ""
+
+        def _norm_ws(txt: str) -> str:
+            return re.sub(r"\s+", " ", txt.replace("\u3000", " ")).strip().lower()
+
+        def _strip_ws(txt: str) -> str:
+            return re.sub(r"\s+", "", txt.replace("\u3000", "")).lower()
+
+        norm_samples = [(_norm_ws(sp), _strip_ws(sp), sp.lower()) for sp in samples]
+        for raw_w in active_words:
+            w = str(raw_w or "").strip()
+            if not w:
+                continue
+            w_low = w.lower()
+            w_norm = _norm_ws(w)
+            w_no_ws = _strip_ws(w)
+            check_no_ws = bool(w_no_ws) and (" " not in w_norm)
+            for sp_norm, sp_no_ws, sp_low in norm_samples:
+                if w_low in sp_low or (w_norm and w_norm in sp_norm) or (check_no_ws and w_no_ws in sp_no_ws):
+                    return True, w
+        return False, ""
+
     @staticmethod
     def is_loading_placeholder(val: str) -> bool:
         """Web AIが思考中・生成中に一時表示するプレースホルダ文言かどうか判定"""
@@ -193,7 +312,7 @@ class AIGenerator:
 
     @classmethod
     def _finalize_api_text(cls, raw_text: str, prompt_text: str = "") -> Tuple[bool, str]:
-        """API応答テキストをサニタイズし、正常な空欄・SKIP応答はスキップ指示として返す"""
+        """API応答テキストをサニタイズし、正常な空欄・SKIP・AI拒否応答・AI出力NG語句はスキップ指示として返す"""
         raw_s = str(raw_text or "").strip()
         clean = cls._sanitize_output(raw_s)
         if cls.is_prompt_echo(raw_s, prompt_text) or cls.is_prompt_echo(clean, prompt_text):
@@ -201,6 +320,12 @@ class AIGenerator:
         is_skip, reason = cls.detect_skip_response(raw_s, clean)
         if is_skip:
             return True, f"{cls.SKIP_SIGNAL_PREFIX}{reason}"
+        is_refusal, ref_reason = cls.detect_ai_refusal_response(raw_s, clean)
+        if is_refusal:
+            return True, f"{cls.SKIP_SIGNAL_PREFIX}{ref_reason}"
+        is_ng, ng_word = cls.detect_ai_output_ng_word(raw_s, clean)
+        if is_ng:
+            return True, f"{cls.SKIP_SIGNAL_PREFIX}AI出力NG語句「{ng_word}」検知のためスキップ"
         if not clean or cls.is_loading_placeholder(clean):
             return True, f"{cls.SKIP_SIGNAL_PREFIX}空欄"
         return True, clean
@@ -213,6 +338,8 @@ class AIGenerator:
             return False
         sanitized_s = cls._sanitize_output(raw_s)
 
+        if cls._screening_mode_active():
+            return False
         prompt_markers = (
             "以下の投稿に対して、魅力的な",
             "以下の対象者・投稿情報に対して、魅力的な",
@@ -401,6 +528,7 @@ class AIGenerator:
         "claude", "anthropic",
         "duckai", "duck", "duckduckgo",
         "venice", "venice_ai",
+        "plai", "plai_chat", "plaichat",
         "deepai", "deep_ai",
         "talkai", "talk_ai",
         "qwen",
@@ -487,10 +615,14 @@ class AIGenerator:
             return "duckai"
         if "venice.ai" in s:
             return "venice"
+        if "plai.chat" in s:
+            return "plai"
         if "deepai.org" in s:
             return "deepai"
         if "talkai.info" in s:
             return "talkai"
+        if "pollinations.ai" in s:
+            return "pollinations"
         if "chat.qwen.ai" in s or "qwen.ai" in s:
             return "qwen"
         if "chat.mistral.ai" in s or "mistral.ai" in s:
@@ -503,7 +635,7 @@ class AIGenerator:
 
     @classmethod
     def normalize_engine(cls, engine: str) -> str:
-        eng = (engine or "gemini").lower().strip()
+        eng = (engine or "duckai").lower().strip()
         aliases = {
             "gemini_api": "gemini",
             "google": "gemini",
@@ -517,8 +649,12 @@ class AIGenerator:
             "duck": "duckai",
             "duckduckgo": "duckai",
             "venice_ai": "venice",
+            "plai_chat": "plai",
+            "plaichat": "plai",
             "deep_ai": "deepai",
             "talk_ai": "talkai",
+            "pollinations_ai": "pollinations",
+            "pollinationsai": "pollinations",
             "lechat": "mistral",
             "groq_cloud": "groq",
             "groc": "groq",
@@ -657,6 +793,8 @@ class AIGenerator:
             return True
         if cls.is_web_url(scoped_val):
             return True
+        if eff_eng == "pollinations":
+            return False
         if eff_eng in cls.WEB_ONLY_ENGINES:
             return True
         if target_url and not cls.has_api_key(eff_eng, api_key_or_url):
@@ -822,6 +960,9 @@ class AIGenerator:
         my_account_id: str = "",
         profile_info: str = ""
     ) -> str:
+        if isinstance(prompt_config, dict) and prompt_config.get("_raw_prompt_override"):
+            return str(prompt_config.get("_raw_prompt_override") or "")
+
         act_low = (action_type or "").lower()
         is_dm_action = "dm" in act_low
         is_quote_action = (not is_dm_action) and ("quote" in act_low)
@@ -1108,7 +1249,7 @@ class AIGenerator:
         # http(s):// で始まるWebチャットURLはAPIキーではなくWebウィンドウ接続先として扱う
         if cls.is_web_url(key):
             return False
-        if eff_eng in cls.WEB_ONLY_ENGINES or eff_eng in ["chrome_builtin", "none", "off", "無効", ""]:
+        if eff_eng in cls.WEB_ONLY_ENGINES or eff_eng in ["pollinations", "chrome_builtin", "none", "off", "無効", ""]:
             return False
         if key:
             return True
@@ -1122,6 +1263,66 @@ class AIGenerator:
             return bool(os.environ.get("XAI_API_KEY", "").strip())
         if eff_eng == "deepseek":
             return bool(os.environ.get("DEEPSEEK_API_KEY", "").strip())
+        return False
+
+    @classmethod
+    def is_local_llm_running(cls, engine: str, raw_api_key: str = "", timeout: float = 0.6) -> bool:
+        """Ollama / LM Studio がローカルで実際に起動中かHTTP疎通確認する"""
+        eff_eng = cls.normalize_engine(engine)
+        if eff_eng not in ("ollama", "lmstudio"):
+            return False
+        scoped = cls.get_key_or_url_for_engine(eff_eng, raw_api_key, primary_engine=eff_eng)
+        if eff_eng == "ollama":
+            base = (scoped if cls.is_local_url(scoped) else "http://localhost:11434").rstrip("/")
+            probe_url = f"{base}/api/tags"
+        else:
+            base = (scoped if cls.is_local_url(scoped) else "http://localhost:1234").rstrip("/")
+            probe_url = f"{base}/v1/models"
+        try:
+            req = urllib.request.Request(probe_url, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return 200 <= getattr(resp, "status", 200) < 400
+        except Exception:
+            return False
+
+    @classmethod
+    def is_chrome_builtin_available(cls, page=None) -> bool:
+        """開いているChromeページで Chrome内蔵AI (window.ai / LanguageModel) が利用可能か確認する"""
+        cand_pages = []
+        if page is not None:
+            cand_pages.append(page)
+        try:
+            st = AIDedicatedWindowManager._get_state()
+            if getattr(st, "ai_page", None) is not None:
+                cand_pages.append(st.ai_page)
+            if getattr(st, "ai_context", None) is not None:
+                cand_pages.extend(list(st.ai_context.pages or []))
+        except Exception:
+            pass
+        for p in cand_pages:
+            try:
+                if p is None or p.is_closed():
+                    continue
+                ok = p.evaluate(
+                    """async () => {
+                        try {
+                            const ai = window.ai || (window.chrome && window.chrome.ai);
+                            if (ai && ai.languageModel) {
+                                const cap = await ai.languageModel.capabilities();
+                                return cap && cap.available !== 'no';
+                            }
+                            if (window.LanguageModel) {
+                                const av = window.LanguageModel.availability ? await window.LanguageModel.availability() : 'available';
+                                return av !== 'unavailable' && av !== 'no';
+                            }
+                        } catch (e) {}
+                        return false;
+                    }"""
+                )
+                if ok:
+                    return True
+            except Exception:
+                continue
         return False
 
     @classmethod
@@ -1214,7 +1415,12 @@ class AIGenerator:
                 text = cls._call_lmstudio(prompt, endpoint, model_name=model_name)
                 return cls._finalize_api_text(text, prompt_text=prompt)
 
-            # 9. Webチャット専用エンジン (ChatGPT / Claude / Perplexity / Copilot)
+            # 9. Pollinations.ai (APIキー/ログイン不要テキスト生成)
+            elif eff_eng == "pollinations":
+                text = cls._call_pollinations(prompt, model_name=model_name)
+                return cls._finalize_api_text(text, prompt_text=prompt)
+
+            # 10. Webチャット専用エンジン (Duck.ai / Venice / PLAI / DeepAI / Copilot / ChatGPT / Claude / Perplexity / Qwen / Mistral 等)
             elif eff_eng in cls.WEB_ONLY_ENGINES or cls.is_web_url(scoped_key):
                 return False, f"Webブラウザ連携エンジン ({eff_eng}) は「AI専用ウィンドウ連携=1」で自動実行されます"
 
@@ -1235,7 +1441,7 @@ class AIGenerator:
         if not raw:
             return []
         low_raw = raw.lower()
-        if low_raw in ["none", "off", "無効", "なし", "停止", "固定", "しない", "false", "0"]:
+        if low_raw in ["none", "off", "無効", "なし", "停止", "固定", "しない", "false", "0", "auto", "自動"]:
             return []
 
         tokens = [t.strip() for t in re.split(r"[,、\r\n→>]+|->", raw) if t.strip()]
@@ -1249,7 +1455,7 @@ class AIGenerator:
                 item, key_ov = [x.strip() for x in tok.split("|", 1)]
 
             if cls.is_web_url(item) or cls.is_local_url(item):
-                det = cls.detect_engine_from_url(item) or cls.normalize_engine(default_engine or "gemini")
+                det = cls.detect_engine_from_url(item) or cls.normalize_engine(default_engine or "duckai")
                 parsed.append((det, "", key_ov or item))
                 continue
 
@@ -1262,8 +1468,10 @@ class AIGenerator:
                 "deepseek",
                 "duckai", "duck", "duckduckgo",
                 "venice", "venice_ai",
+                "plai", "plai_chat", "plaichat",
                 "deepai", "deep_ai",
                 "talkai", "talk_ai",
+                "pollinations", "pollinations_ai", "pollinationsai",
                 "qwen", "qwen_web",
                 "mistral", "lechat",
                 "perplexity",
@@ -1296,7 +1504,7 @@ class AIGenerator:
         return parsed
 
     @classmethod
-    def parse_engine_list(cls, engine_spec: str = "gemini", primary_model: str = "") -> list[Tuple[str, str, str]]:
+    def parse_engine_list(cls, engine_spec: str = "duckai", primary_model: str = "") -> list[Tuple[str, str, str]]:
         """
         AIエンジン欄（単体またはカンマ/矢印区切り複数指定）を [(engine, model_name, key_or_url), ...] にパース。
         AIモデル名(primary_model)が指定されている場合は適合する最初のエンジンへ割り当てる。
@@ -1304,7 +1512,7 @@ class AIGenerator:
         raw = (engine_spec or "").strip()
         pm = (primary_model or "").strip()
         if not raw:
-            return [("gemini", pm, "")]
+            return [("duckai", pm, "")]
         if raw.lower() in ["none", "off", "無効", "なし", "停止", "しない", "false", "0"]:
             return [("off", "", "")]
 
@@ -1334,34 +1542,57 @@ class AIGenerator:
         primary_model: str = "",
         raw_api_key: str = "",
         fallback_spec: str = "",
-        allow_web_fallback: bool = True
+        allow_web_fallback: bool = True,
+        page=None,
     ) -> list[Tuple[str, str, str]]:
         """
         プライマリ失敗時に順に試行する [(engine, model_name, effective_key_or_url), ...] を構築
-        - primary_engine に「groq, gemini, duckai」等カンマ区切りで複数指定がある場合は2番目以降を最優先で順に追加
-        - fallback_spec が 'off'/'none'/'無効' なら追加候補は積まない（primary_engine 内の2番目以降のみ）
+        - primary_engine にカンマ区切りで複数指定がある場合は2番目以降を最優先で順に追加
+        - gemini に API キー設定時は API エラー時に AI 専用 Window の Web 版へ自動フォールバック
+        - fallback_spec が 'off'/'none'/'無効' なら追加候補は積まない（gemini API->Web 同一エンジン切替のみ許可）
         - fallback_spec が明示されていればその順序を続いて追加
-        - fallback_spec が空欄なら同一API別モデル → 他APIキー保持プロバイダ → chrome_builtin → Web AI の順で自動補充
+        - fallback_spec が空欄(またはauto)なら以下の①→②順で自動構築:
+          ① ログイン・API不要グループ（常時候補 7種）:
+             duckai -> gemini -> venice -> plai -> deepai -> copilot -> pollinations
+          ② その他（APIキー設定済み / ローカル起動中 / 開いているタブのみ対象・13種）:
+             groq -> gemini -> chatgpt -> grok -> claude -> perplexity -> deepseek -> qwen -> mistral -> openrouter -> ollama -> lmstudio -> chrome_builtin
         """
         eng_entries = cls.parse_engine_list(primary_engine, primary_model=primary_model)
         prim_spec_eng, prim_mod, prim_ov = eng_entries[0]
-        prim_eng, _ = cls.resolve_engine_and_url(prim_spec_eng, prim_ov or raw_api_key)
+        prim_key = prim_ov or raw_api_key
+        prim_eng, _ = cls.resolve_engine_and_url(prim_spec_eng, prim_key)
 
         def _resolve_key(cand_eng: str, cand_ov: str) -> str:
             if cand_ov:
                 return cand_ov
             return cls.get_key_or_url_for_engine(cand_eng, raw_api_key, primary_engine=prim_eng)
 
-        seen = {(prim_eng, prim_mod)}
+        prim_resolved_key = _resolve_key(prim_eng, prim_ov)
+        if prim_eng == "pollinations":
+            prim_mode = "web" if cls.is_web_url(prim_resolved_key) else "api"
+        elif cls.is_web_url(prim_resolved_key) or prim_eng in cls.WEB_ONLY_ENGINES or not cls.has_api_key(prim_eng, prim_resolved_key):
+            prim_mode = "web"
+        else:
+            prim_mode = "api"
+
+        seen = {(prim_eng, prim_mod, prim_mode)}
         chain: list[Tuple[str, str, str]] = []
 
-        def _append_unique(cand_eng: str, cand_mod: str, cand_ov: str = ""):
+        def _append_unique(cand_eng: str, cand_mod: str, cand_ov: str = "", force_mode: str = ""):
             e = cls.normalize_engine(cand_eng)
             if not e or e in ["none", "off", "無効"]:
                 return
             m = (cand_mod or "").strip()
             k = _resolve_key(e, cand_ov)
-            key_sig = (e, m)
+            if force_mode:
+                mode = force_mode
+            elif e == "pollinations":
+                mode = "web" if cls.is_web_url(k) else "api"
+            elif cls.is_web_url(k) or e in cls.WEB_ONLY_ENGINES or not cls.has_api_key(e, k):
+                mode = "web"
+            else:
+                mode = "api"
+            key_sig = (e, m, mode)
             if key_sig in seen:
                 return
             seen.add(key_sig)
@@ -1373,48 +1604,77 @@ class AIGenerator:
 
         raw_fb = (fallback_spec or "").strip()
         if raw_fb.lower() in ["none", "off", "無効", "なし", "停止", "固定", "しない", "false", "0"]:
+            if prim_eng == "gemini" and prim_mode == "api" and allow_web_fallback:
+                _append_unique("gemini", "", "https://gemini.google.com/app", force_mode="web")
             return chain
 
-        explicit = cls.parse_fallback_specs(raw_fb, default_engine=prim_eng)
-        if explicit:
-            for e, m, ov in explicit:
-                _append_unique(e, m, ov)
-            return chain
+        if raw_fb.lower() not in ("auto", "自動"):
+            explicit = cls.parse_fallback_specs(raw_fb, default_engine=prim_eng)
+            if explicit:
+                for e, m, ov in explicit:
+                    _append_unique(e, m, ov)
+                return chain
 
-        # --- 空欄（自動切替モード）: 安全で成功率の高い候補を自動補充 ---
-        # 1. Groq APIキーが使える場合は同プロバイダ内の別モデルへ切替
-        if prim_eng == "groq" and cls.has_api_key("groq", raw_api_key):
-            for gm in ["qwen/qwen3.8-27b", "openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.3-70b-versatile"]:
-                _append_unique("groq", gm)
+        # gemini にAPIキー設定時は、APIエラー時にも AI専用WindowのWeb版へ自動フォールバックする
+        if prim_eng == "gemini" and prim_mode == "api":
+            if cls.has_api_key("gemini", raw_api_key):
+                for gm in ["gemini-2.5-flash", "gemma-3-27b-it", "gemma-4-26b-a4b-it", "gemini-2.5-flash-lite"]:
+                    _append_unique("gemini", gm, force_mode="api")
+            if allow_web_fallback:
+                _append_unique("gemini", "", "https://gemini.google.com/app", force_mode="web")
 
-        # 2. Gemini APIキーが使える場合は同プロバイダ内の別モデルへ切替
-        if prim_eng == "gemini" and cls.has_api_key("gemini", raw_api_key):
-            for gm in ["gemini-2.5-flash", "gemma-3-27b-it", "gemma-4-26b-a4b-it", "gemma-4-31b-it", "gemini-2.5-flash-lite"]:
-                _append_unique("gemini", gm)
+        # --- ① ログイン・API不要グループ（常時候補 7種） ---
+        # duckai -> gemini -> venice -> plai -> deepai -> copilot -> pollinations
+        for g1_eng in cls.GROUP1_NO_AUTH_ENGINES:
+            if g1_eng == "pollinations":
+                _append_unique("pollinations", "", "", force_mode="api")
+            elif g1_eng == "gemini":
+                if allow_web_fallback:
+                    _append_unique("gemini", "", "https://gemini.google.com/app", force_mode="web")
+            else:
+                if allow_web_fallback:
+                    _append_unique(g1_eng, "", force_mode="web")
 
-        # 3. 他のAPIキー（複数キー入力または環境変数）が設定されているプロバイダへ切替
-        api_defaults = [
-            ("groq", "qwen/qwen3.8-27b"),
-            ("groq", "openai/gpt-oss-120b"),
-            ("gemini", "gemma-3-27b-it"),
-            ("gemini", "gemini-2.5-flash"),
-            ("openrouter", ""),
-            ("deepseek", "deepseek-chat"),
-            ("grok", "grok-3-mini"),
-        ]
-        for eng, def_mod in api_defaults:
-            if cls.has_api_key(eng, raw_api_key):
-                _append_unique(eng, def_mod)
+        # --- ② その他（APIキー設定済み / ローカル起動中 / 開いているタブのみ対象・13種） ---
+        # groq -> gemini -> chatgpt -> grok -> claude -> perplexity -> deepseek -> qwen -> mistral -> openrouter -> ollama -> lmstudio -> chrome_builtin
+        open_tabs = AIDedicatedWindowManager.get_open_tab_map(caller_page=page) if allow_web_fallback else {}
 
-        # 4. Webブラウザ連携・Chrome内蔵AIフォールバック（Playwrightが使える場合）
-        if allow_web_fallback:
-            _append_unique("chrome_builtin", "")
-            # ログイン不要サイト (Duck.ai / Venice / DeepAI / TalkAI / ChatGPT) を最優先し、続いてQwen / Gemini Web等へ切替
-            for web_eng in ["duckai", "venice", "deepai", "talkai", "chatgpt", "qwen", "gemini", "deepseek"]:
-                # もし同じエンジンがWeb経由で既に失敗していたら後ろに回す（あるいはスキップ）
-                if web_eng == prim_eng and not cls.has_api_key(prim_eng, raw_api_key):
-                    continue
-                _append_unique(web_eng, "")
+        for g2_eng in cls.GROUP2_CONDITIONAL_ENGINES:
+            if g2_eng == "groq":
+                if cls.has_api_key("groq", raw_api_key):
+                    for gm in ["", "qwen/qwen3.8-27b", "openai/gpt-oss-120b", "llama-3.3-70b-versatile"]:
+                        _append_unique("groq", gm, force_mode="api")
+            elif g2_eng == "gemini":
+                if cls.has_api_key("gemini", raw_api_key):
+                    for gm in ["", "gemini-2.5-flash", "gemma-3-27b-it", "gemma-4-26b-a4b-it", "gemini-2.5-flash-lite"]:
+                        _append_unique("gemini", gm, force_mode="api")
+                    if allow_web_fallback:
+                        _append_unique("gemini", "", "https://gemini.google.com/app", force_mode="web")
+                elif allow_web_fallback and "gemini" in open_tabs:
+                    _append_unique("gemini", "", open_tabs["gemini"], force_mode="web")
+            elif g2_eng == "grok":
+                if cls.has_api_key("grok", raw_api_key):
+                    _append_unique("grok", "grok-3-mini", force_mode="api")
+                    _append_unique("grok", "", force_mode="api")
+                if allow_web_fallback and "grok" in open_tabs:
+                    _append_unique("grok", "", open_tabs["grok"], force_mode="web")
+            elif g2_eng == "deepseek":
+                if cls.has_api_key("deepseek", raw_api_key):
+                    _append_unique("deepseek", "deepseek-chat", force_mode="api")
+                if allow_web_fallback and "deepseek" in open_tabs:
+                    _append_unique("deepseek", "", open_tabs["deepseek"], force_mode="web")
+            elif g2_eng == "openrouter":
+                if cls.has_api_key("openrouter", raw_api_key):
+                    _append_unique("openrouter", "", force_mode="api")
+            elif g2_eng in ("chatgpt", "claude", "perplexity", "qwen", "mistral"):
+                if allow_web_fallback and g2_eng in open_tabs:
+                    _append_unique(g2_eng, "", open_tabs[g2_eng], force_mode="web")
+            elif g2_eng in ("ollama", "lmstudio"):
+                if cls.is_local_llm_running(g2_eng, raw_api_key):
+                    _append_unique(g2_eng, "", force_mode="api")
+            elif g2_eng == "chrome_builtin":
+                if cls.is_chrome_builtin_available(page=page):
+                    _append_unique("chrome_builtin", "", force_mode="api")
 
         return chain
 
@@ -1442,10 +1702,13 @@ class AIGenerator:
         media_info: str = "",
         author_id: str = "",
         my_account_id: str = "",
-        profile_info: str = ""
+        profile_info: str = "",
+        max_same_ai_attempts: int = 3,
+        output_ng_words: Optional[list[str]] = None,
     ) -> Tuple[bool, str, str]:
         """
-        プライマリAI生成を実行し、失敗/タイムアウト/上限時には別モデル・別AIへ自動切替する統合エントリーポイント。
+        プライマリAI生成を実行し、生成不可/拒否応答時は同じAIへ最大3回まで再試行してからスキップする。
+        エラー時は必要に応じて別モデル・別AIへ自動切替する統合エントリーポイント。
         AIエンジン欄のカンマ区切り指定（例: groq, gemini, duckai）にも対応。
         戻り値: (成功フラグ, 生成テキストまたはエラーメッセージ, 実際に使用されたラベル)
         """
@@ -1474,6 +1737,9 @@ class AIGenerator:
         prim_eng, _ = cls.resolve_engine_and_url(prim_spec_eng, prim_key)
         prim_label = f"{prim_eng} ({prim_mod})" if prim_mod else prim_eng
 
+        is_screening = bool(isinstance(eff_prompt_cfg, dict) and eff_prompt_cfg.get("_screening_mode"))
+        sys_override = str(eff_prompt_cfg.get("_system_prompt_override") or "") if isinstance(eff_prompt_cfg, dict) else ""
+
         preview_prompt = cls.build_prompt(
             post_url,
             post_text,
@@ -1488,14 +1754,15 @@ class AIGenerator:
             profile_info=profile_info,
         )
         est_prompt_tok = cls.estimate_tokens(preview_prompt)
-        _log(f"   📤 [AI送信プロンプト全文 / {prim_label}] (入力 {len(preview_prompt)}文字 / 目安約{est_prompt_tok} tok)")
-        sys_msg = cls.OPENAI_SYSTEM_PROMPTS.get(prim_eng, "")
-        if sys_msg and cls.has_api_key(prim_eng, prim_key):
-            _log(f"   | [system] {sys_msg}")
-        _log("   --- 送信プロンプト開始 ---")
-        for _pline in (preview_prompt.splitlines() or [""]):
-            _log(f"   | {_pline}")
-        _log("   --- 送信プロンプト終了 ---")
+        if not is_screening:
+            _log(f"   📤 [AI送信プロンプト全文 / {prim_label}] (入力 {len(preview_prompt)}文字 / 目安約{est_prompt_tok} tok)")
+            sys_msg = sys_override or cls.OPENAI_SYSTEM_PROMPTS.get(prim_eng, "")
+            if sys_msg and cls.has_api_key(prim_eng, prim_key):
+                _log(f"   | [system] {sys_msg}")
+            _log("   --- 送信プロンプト開始 ---")
+            for _pline in (preview_prompt.splitlines() or [""]):
+                _log(f"   | {_pline}")
+            _log("   --- 送信プロンプト終了 ---")
 
         def _attempt_one(cand_eng: str, cand_mod: str, cand_key: str, is_fb: bool) -> Tuple[bool, str]:
             # API専用モデルID（例: gemma-3-27b-it）がフォールバック指定されているがAPIキーが無い場合、
@@ -1528,7 +1795,8 @@ class AIGenerator:
                     parent_post_text=parent_post_text,
                     prompt_config=eff_prompt_cfg,
                     model_name=cand_mod,
-                    is_fallback=is_fb
+                    is_fallback=is_fb,
+                    caller_page=page
                 )
             return cls.generate_comment(
                 engine=cand_eng,
@@ -1545,63 +1813,385 @@ class AIGenerator:
                 model_name=cand_mod
             )
 
-        # 1. プライマリ試行
-        ok, res = _attempt_one(prim_spec_eng, prim_mod, prim_key, is_fb=False)
-        if ok and cls.is_prompt_echo(res, preview_prompt):
-            ok = False
-            res = "AIが入力プロンプト本文をそのまま返したため無効と判定しました"
-        if ok:
-            is_skip, skip_reason = cls.detect_skip_response(res)
-            if is_skip:
-                skip_token = f"{cls.SKIP_SIGNAL_PREFIX}{skip_reason}"
-                _log(cls.format_last_usage_log(prim_label, prompt_text=preview_prompt, output_text=f"[スキップ:{skip_reason}]"))
-                _log(f"   ⏭️ [AI出力ルール判定スキップ / {prim_label}] 「{skip_reason}」→ 他AIへの切替や定型文は使わずこのポストをスキップします")
+        def _recover_ai_window_if_needed():
+            if cls.should_launch_ai_window(prim_spec_eng, prim_key, use_dedicated_window):
+                try:
+                    st_ai = AIDedicatedWindowManager._get_state()
+                    cur_ai_p = getattr(st_ai, "ai_page", None)
+                    if cur_ai_p is None or cur_ai_p.is_closed():
+                        AIDedicatedWindowManager.close_ai_window()
+                except Exception:
+                    pass
+
+        # 1. プライマリ試行（スキップする前に同じAIへ指定回数まで投げる）
+        eff_max_attempts = max(1, int(max_same_ai_attempts if max_same_ai_attempts is not None else 3))
+        eff_output_ng_words = [] if is_screening else list(output_ng_words or [])
+        cls._push_screening_ctx(is_screening, sys_override)
+        cls._push_output_ng_ctx(eff_output_ng_words)
+        try:
+            last_err = "生成結果が空でした"
+            saw_skip_or_refusal = False
+            last_skip_reason = "出力ルール対象外"
+
+            for attempt_idx in range(1, eff_max_attempts + 1):
+                try:
+                    ok, res = _attempt_one(prim_spec_eng, prim_mod, prim_key, is_fb=False)
+                except Exception as prim_exc:
+                    ok, res = False, str(prim_exc)
+
+                if ok and cls.is_prompt_echo(res, preview_prompt):
+                    ok = False
+                    res = "AIが入力プロンプト本文をそのまま返したため無効と判定しました"
+
+                if ok:
+                    if is_screening:
+                        if res and res.strip():
+                            s_pass, s_rsn, s_err = cls.parse_target_screening_response(res)
+                            is_ref_scr, _ = cls.detect_ai_refusal_response(res)
+                            if not s_err and not is_ref_scr:
+                                return True, res.strip(), prim_label
+                            last_err = s_rsn or "AI選別判定エラー"
+                            if attempt_idx < eff_max_attempts:
+                                _log(f"   🔄 [同一AI再試行 {attempt_idx}/{eff_max_attempts}回目失敗 → {attempt_idx + 1}回目 / {prim_label}] 判定不可 ({last_err}) のため同じAIへ再送信します...")
+                                _recover_ai_window_if_needed()
+                                time.sleep(0.5)
+                                continue
+                            return True, res.strip(), prim_label
+                    else:
+                        is_skip, skip_reason = cls.detect_skip_response(res)
+                        is_refusal, ref_reason = cls.detect_ai_refusal_response(res)
+                        is_ng_word, ng_hit = cls.detect_ai_output_ng_word(res, ng_words=eff_output_ng_words)
+                        is_empty_or_loading = (not res or not res.strip() or cls.is_loading_placeholder(res))
+                        if not is_skip and not is_refusal and not is_ng_word and not is_empty_or_loading:
+                            out_clean = res.strip()
+                            _log(cls.format_last_usage_log(prim_label, prompt_text=preview_prompt, output_text=out_clean))
+                            return True, out_clean, prim_label
+
+                        saw_skip_or_refusal = True
+                        if is_skip:
+                            eff_reason = skip_reason
+                        elif is_refusal:
+                            eff_reason = ref_reason
+                        elif is_ng_word:
+                            eff_reason = f"AI出力NG語句「{ng_hit}」検知のためスキップ"
+                        else:
+                            eff_reason = "空欄/生成未完了"
+                        last_skip_reason = eff_reason
+                        last_err = eff_reason
+                        if attempt_idx < eff_max_attempts:
+                            if is_ng_word or "AI出力NG語句" in eff_reason:
+                                kind_lbl = "AI出力NG語句"
+                            elif is_refusal and not is_skip:
+                                kind_lbl = "AI作成拒否応答"
+                            else:
+                                kind_lbl = "生成不可/空欄"
+                            _log(f"   🔄 [同一AI再試行 {attempt_idx}/{eff_max_attempts}回目 ({kind_lbl}) → {attempt_idx + 1}回目 / {prim_label}] 「{eff_reason}」のため、同じAIへ再送信します...")
+                            _recover_ai_window_if_needed()
+                            time.sleep(0.5)
+                            continue
+
+                        skip_token = f"{cls.SKIP_SIGNAL_PREFIX}{eff_reason}"
+                        _log(cls.format_last_usage_log(prim_label, prompt_text=preview_prompt, output_text=f"[スキップ:{eff_reason}]"))
+                        if eff_max_attempts == 1:
+                            _log(f"   ⏭️ [生成不可スキップ / {prim_label}] 同一AI再試行OFFのため、拒否文・NG語句・定型文は送らずスキップします（「{eff_reason}」）")
+                        else:
+                            _log(f"   ⏭️ [{eff_max_attempts}回連続生成不可スキップ / {prim_label}] 同じAIへ{eff_max_attempts}回送信しても生成されなかったため、拒否文・NG語句・定型文は送らずスキップします（「{eff_reason}」）")
+                        return True, skip_token, prim_label
+                else:
+                    last_err = res or "生成結果が空でした"
+                    if attempt_idx < eff_max_attempts:
+                        _log(f"   🔄 [同一AI再試行 {attempt_idx}/{eff_max_attempts}回目失敗 → {attempt_idx + 1}回目 / {prim_label}] 理由: {last_err} → 同じAIへ再送信します...")
+                        _recover_ai_window_if_needed()
+                        time.sleep(0.5)
+                        continue
+
+            if saw_skip_or_refusal and not is_screening:
+                skip_token = f"{cls.SKIP_SIGNAL_PREFIX}{last_skip_reason}"
+                if eff_max_attempts == 1:
+                    _log(f"   ⏭️ [生成不可スキップ / {prim_label}] 同一AI再試行OFFのためスキップします（「{last_skip_reason}」）")
+                else:
+                    _log(f"   ⏭️ [{eff_max_attempts}回連続生成不可スキップ / {prim_label}] 同じAIへ{eff_max_attempts}回送信しても生成されなかったためスキップします（「{last_skip_reason}」）")
                 return True, skip_token, prim_label
-            if res and res.strip():
-                out_clean = res.strip()
-                _log(cls.format_last_usage_log(prim_label, prompt_text=preview_prompt, output_text=out_clean))
-                return True, out_clean, prim_label
 
-        last_err = res or "生成結果が空でした"
-        candidates = cls.build_fallback_chain(
-            primary_engine=engine,
-            primary_model=model_name,
-            raw_api_key=api_key,
-            fallback_spec=fallback_spec,
-            allow_web_fallback=(playwright is not None)
-        )
-        if not candidates:
+            candidates = cls.build_fallback_chain(
+                primary_engine=engine,
+                primary_model=model_name,
+                raw_api_key=api_key,
+                fallback_spec=fallback_spec,
+                allow_web_fallback=(playwright is not None),
+                page=page,
+            )
+            if not candidates:
+                return False, last_err, prim_label
+
+            _log(f"   ⚠️ AI{'判定' if is_screening else '生成'}失敗 ({prim_label} / {eff_max_attempts}回試行後 / 理由: {last_err}) → ①→②順で別AI/モデルへ自動切替します")
+
+            total = len(candidates)
+            for idx, (cand_eng, cand_mod, cand_key) in enumerate(candidates, 1):
+                norm_c = cls.normalize_engine(cand_eng)
+                is_g1 = (norm_c in cls.GROUP1_NO_AUTH_ENGINES and (norm_c != "gemini" or cls.is_web_url(cand_key) or not cls.has_api_key("gemini", cand_key)))
+                grp_tag = "①ログイン・API不要" if is_g1 else "②その他(API/ローカル/開タブ)"
+                cand_label = f"{cand_eng} ({cand_mod})" if cand_mod else cand_eng
+                _log(f"   🔄 [AI自動切替 {idx}/{total} / {grp_tag}] {cand_label} で再試行中...")
+                try:
+                    fb_ok, fb_res = _attempt_one(cand_eng, cand_mod, cand_key, is_fb=True)
+                    if fb_ok and cls.is_prompt_echo(fb_res, preview_prompt):
+                        fb_ok = False
+                        fb_res = "AIが入力プロンプト本文をそのまま返したため無効と判定しました"
+                    if fb_ok:
+                        if is_screening:
+                            if fb_res and fb_res.strip():
+                                return True, fb_res.strip(), cand_label
+                        else:
+                            is_fb_skip, fb_skip_reason = cls.detect_skip_response(fb_res)
+                            is_fb_refusal, fb_ref_reason = cls.detect_ai_refusal_response(fb_res)
+                            is_fb_ng, fb_ng_hit = cls.detect_ai_output_ng_word(fb_res, ng_words=eff_output_ng_words)
+                            if is_fb_skip or is_fb_refusal or is_fb_ng:
+                                if is_fb_skip:
+                                    eff_fb_reason = fb_skip_reason
+                                elif is_fb_refusal:
+                                    eff_fb_reason = fb_ref_reason
+                                else:
+                                    eff_fb_reason = f"AI出力NG語句「{fb_ng_hit}」検知のためスキップ"
+                                skip_token = f"{cls.SKIP_SIGNAL_PREFIX}{eff_fb_reason}"
+                                _log(cls.format_last_usage_log(cand_label, prompt_text=preview_prompt, output_text=f"[スキップ:{eff_fb_reason}]"))
+                                if is_fb_ng or "AI出力NG語句" in eff_fb_reason:
+                                    _log(f"   ⏭️ [AI出力NG語句スキップ / {cand_label}] 「{eff_fb_reason}」→ 送信・定型文フォールバックせず安全スキップします")
+                                elif is_fb_refusal and not is_fb_skip:
+                                    _log(f"   ⏭️ [AI作成拒否スキップ / {cand_label}] 「{eff_fb_reason}」→ 拒否文の送信や定型文は使わずこの対象を安全スキップします")
+                                else:
+                                    _log(f"   ⏭️ [AI出力ルール判定スキップ / {cand_label}] 「{eff_fb_reason}」→ 定型文は使わずこのポストをスキップします")
+                                return True, skip_token, cand_label
+                            if fb_res and fb_res.strip():
+                                out_clean = fb_res.strip()
+                                _log(cls.format_last_usage_log(cand_label, prompt_text=preview_prompt, output_text=out_clean))
+                                return True, out_clean, cand_label
+                    last_err = fb_res or "生成結果が空でした"
+                    _log(f"      ↳ 切替失敗 ({cand_label}): {last_err}")
+                except Exception as fb_e:
+                    last_err = str(fb_e)
+                    _log(f"      ↳ 切替エラー ({cand_label}): {last_err}")
+
             return False, last_err, prim_label
+        finally:
+            cls._pop_output_ng_ctx()
+            cls._pop_screening_ctx()
 
-        _log(f"   ⚠️ AI生成失敗 ({prim_label} / 理由: {last_err}) → 別AI/モデルへ自動切替します")
+    @classmethod
+    def _push_screening_ctx(cls, active: bool, sys_prompt: str = ""):
+        if not hasattr(cls, "_screening_tls"):
+            cls._screening_tls = threading.local()
+        stack = getattr(cls._screening_tls, "stack", None)
+        if stack is None:
+            stack = []
+            cls._screening_tls.stack = stack
+        stack.append((bool(active), str(sys_prompt or "")))
 
-        total = len(candidates)
-        for idx, (cand_eng, cand_mod, cand_key) in enumerate(candidates, 1):
-            cand_label = f"{cand_eng} ({cand_mod})" if cand_mod else cand_eng
-            _log(f"   🔄 [AI自動切替 {idx}/{total}] {cand_label} で再試行中...")
-            try:
-                fb_ok, fb_res = _attempt_one(cand_eng, cand_mod, cand_key, is_fb=True)
-                if fb_ok and cls.is_prompt_echo(fb_res, preview_prompt):
-                    fb_ok = False
-                    fb_res = "AIが入力プロンプト本文をそのまま返したため無効と判定しました"
-                if fb_ok:
-                    is_fb_skip, fb_skip_reason = cls.detect_skip_response(fb_res)
-                    if is_fb_skip:
-                        skip_token = f"{cls.SKIP_SIGNAL_PREFIX}{fb_skip_reason}"
-                        _log(cls.format_last_usage_log(cand_label, prompt_text=preview_prompt, output_text=f"[スキップ:{fb_skip_reason}]"))
-                        _log(f"   ⏭️ [AI出力ルール判定スキップ / {cand_label}] 「{fb_skip_reason}」→ 定型文は使わずこのポストをスキップします")
-                        return True, skip_token, cand_label
-                    if fb_res and fb_res.strip():
-                        out_clean = fb_res.strip()
-                        _log(cls.format_last_usage_log(cand_label, prompt_text=preview_prompt, output_text=out_clean))
-                        return True, out_clean, cand_label
-                last_err = fb_res or "生成結果が空でした"
-                _log(f"      ↳ 切替失敗 ({cand_label}): {last_err}")
-            except Exception as fb_e:
-                last_err = str(fb_e)
-                _log(f"      ↳ 切替エラー ({cand_label}): {last_err}")
+    @classmethod
+    def _pop_screening_ctx(cls):
+        tls = getattr(cls, "_screening_tls", None)
+        stack = getattr(tls, "stack", None) if tls else None
+        if stack:
+            stack.pop()
 
-        return False, last_err, prim_label
+    @classmethod
+    def _screening_mode_active(cls) -> bool:
+        tls = getattr(cls, "_screening_tls", None)
+        stack = getattr(tls, "stack", None) if tls else None
+        return bool(stack and stack[-1][0])
+
+    @classmethod
+    def _get_effective_system_prompt(cls, engine: str) -> str:
+        tls = getattr(cls, "_screening_tls", None)
+        stack = getattr(tls, "stack", None) if tls else None
+        if stack and stack[-1][0] and stack[-1][1]:
+            return stack[-1][1]
+        return cls.OPENAI_SYSTEM_PROMPTS.get(engine, "")
+
+    @classmethod
+    def _push_output_ng_ctx(cls, ng_words: Optional[list[str]] = None):
+        if not hasattr(cls, "_output_ng_tls"):
+            cls._output_ng_tls = threading.local()
+        stack = getattr(cls._output_ng_tls, "stack", None)
+        if stack is None:
+            stack = []
+            cls._output_ng_tls.stack = stack
+        stack.append([str(w).strip() for w in (ng_words or []) if str(w or "").strip()])
+
+    @classmethod
+    def _pop_output_ng_ctx(cls):
+        tls = getattr(cls, "_output_ng_tls", None)
+        stack = getattr(tls, "stack", None) if tls else None
+        if stack:
+            stack.pop()
+
+    @classmethod
+    def _get_active_output_ng_words(cls) -> list[str]:
+        tls = getattr(cls, "_output_ng_tls", None)
+        stack = getattr(tls, "stack", None) if tls else None
+        return list(stack[-1]) if stack else []
+
+    @classmethod
+    def parse_target_screening_response(cls, raw_response: str) -> Tuple[bool, str, bool]:
+        """
+        ターゲット選別AIの応答を解析し (is_pass, reason, is_ambiguous_or_error) を返す。
+        OK_MATCH / PASS / 合格 で始まる明示的な肯定のみ合格とし、迷う・SKIP・空欄は安全側で除外する。
+        """
+        s = str(raw_response or "").strip()
+        if not s:
+            return False, "判定出力が空欄のため安全スキップ", True
+        if cls.is_skip_token_prefix(s):
+            return False, cls.extract_skip_reason(s), False
+
+        first_line = ""
+        for ln in s.splitlines():
+            ln_s = ln.strip()
+            if ln_s:
+                first_line = ln_s
+                break
+        if not first_line:
+            return False, "判定出力が空欄のため安全スキップ", True
+
+        norm = first_line
+        for lq, rq in [('"', '"'), ("'", "'"), ("「", "」"), ("『", "』"), ("【", "】"), ("`", "`")]:
+            if norm.startswith(lq) and norm.endswith(rq) and len(norm) >= 2:
+                norm = norm[1:-1].strip()
+
+        m_skip = re.match(
+            r"^(?:【?\s*(?:SKIP|TARGET_NG|NG|NO_MATCH|NO|対象外|除外|不合格|該当なし|スキップ|見送り)\s*】?)\s*(?:[:：\-｜|]\s*(.*))?$",
+            norm,
+            re.IGNORECASE,
+        )
+        if m_skip:
+            rsn = (m_skip.group(1) or "").strip() or "条件不一致"
+            return False, rsn[:60], False
+
+        m_pass = re.match(
+            r"^(?:【?\s*(?:OK_MATCH|TARGET_OK|PASS|MATCH|OK|YES|合格|対象|一致)\s*】?)\s*(?:[:：\-｜|]\s*(.*))?$",
+            norm,
+            re.IGNORECASE,
+        )
+        if m_pass:
+            rsn = (m_pass.group(1) or "").strip() or "ターゲット条件一致"
+            if any(neg in rsn for neg in ("対象外", "不合格", "該当しない", "一致しない", "判断できない", "判断不可", "スキップ")):
+                return False, rsn[:60], False
+            return True, rsn[:60], False
+
+        is_skip_tok, skip_rsn = cls.detect_skip_response(norm)
+        if is_skip_tok:
+            return False, (skip_rsn or "対象外")[:60], False
+
+        is_ref_tok, ref_rsn = cls.detect_ai_refusal_response(s, norm)
+        if is_ref_tok:
+            return False, (ref_rsn or "AI判定拒否")[:60], False
+
+        if any(neg in norm for neg in ("対象外", "不合格", "該当しない", "一致しない", "店舗", "スカウト", "業者", "男性客", "判断できない")):
+            return False, norm[:60], False
+
+        return False, f"判定形式不明のため安全スキップ ({norm[:35]})", True
+
+    @classmethod
+    def evaluate_target_match(
+        cls,
+        engine: str = "gemini",
+        api_key: str = "",
+        target_screen_name: str = "",
+        display_name: str = "",
+        post_url: str = "",
+        post_text: str = "",
+        parent_post_text: str = "",
+        profile_info: str = "",
+        recent_posts: Optional[list[str]] = None,
+        target_condition: str = "",
+        exclude_condition: str = "",
+        action_label: str = "送信・反応",
+        playwright = None,
+        page = None,
+        use_dedicated_window: bool = False,
+        base_dir: str = ".",
+        slot_id: int = 1,
+        headless: bool = False,
+        model_name: str = "",
+        fallback_spec: str = "",
+        logger = None,
+        max_same_ai_attempts: int = 3,
+    ) -> Tuple[bool, str, bool, str]:
+        """
+        ターゲット候補が「狙いたい条件」に合致し「除外条件」に該当しないかをAIで精密判定する。
+        戻り値: (is_pass: bool, reason: str, is_error: bool, used_label: str)
+        """
+        tgt_cond = str(target_condition or "").strip() or "仕事先・働き先・在籍先を探している女性本人のアカウント"
+        exc_cond = str(exclude_condition or "").strip() or "店舗公式、出勤宣伝、スカウト・紹介業者、男性客・体験談、Bot、判断不能アカウント"
+
+        recent_lines = [str(p).strip() for p in (recent_posts or []) if str(p or "").strip()]
+        recent_block = "\n".join(f"  - {ln[:220]}" for ln in recent_lines[:3]) if recent_lines else "  (未取得)"
+
+        screening_prompt = f"""あなたはX(Twitter)アカウントの厳格なターゲット審査担当です。
+以下のユーザーに対して「{action_label}」を行ってよい対象か判定してください。
+
+【合格（対象とする）条件】
+{tgt_cond}
+
+【除外（SKIPとする）条件】
+{exc_cond}
+
+【判定ルール（厳守）】
+1. ユーザーID・表示名・プロフィール・ヒットした投稿・直近ポストを総合して厳しく判定すること。
+2. キーワードが含まれていても、店舗・キャストの出勤宣伝・スカウト/仲介業者・男性客のレポ/感想・無関係な雑談であれば必ず SKIP にすること。
+3. 情報が不足していて「対象本人かどうか判断できない／怪しい」場合も、誤爆防止のため必ず SKIP にすること。
+4. 出力は必ず次のどちらかの形式で「1行のみ」出力すること（前置き・解説・複数行は禁止）：
+   - 合格の場合: OK_MATCH: 短い合格理由
+   - 除外の場合: SKIP: 短い除外理由
+
+【対象ユーザー情報】
+・ユーザーID: @{str(target_screen_name or '').lstrip('@') or '不明'}
+・表示名: {display_name or '(未取得)'}
+・プロフィール(自己紹介等): {profile_info or '(未取得)'}
+・対象URL: {post_url or 'なし'}
+・ヒットした投稿本文:
+\"\"\"
+{(post_text or '').strip() or '(なし)'}
+\"\"\"
+・会話の元ポスト:
+\"\"\"
+{(parent_post_text or '').strip() or '(なし)'}
+\"\"\"
+・直近のタイムライン投稿:
+{recent_block}"""
+
+        screen_cfg = {
+            "_raw_prompt_override": screening_prompt,
+            "_screening_mode": True,
+            "_system_prompt_override": "あなたはXアカウントの厳格なターゲット審査担当です。必ず『OK_MATCH: 理由』または『SKIP: 理由』の1行のみを出力してください。",
+        }
+
+        ok_ai, raw_out, used_lbl = cls.generate_comment_with_fallback(
+            engine=engine,
+            post_url=post_url,
+            post_text=post_text,
+            action_type="screen",
+            target_name=display_name or target_screen_name,
+            api_key=api_key,
+            custom_prompt="",
+            playwright=playwright,
+            page=page,
+            use_dedicated_window=use_dedicated_window,
+            base_dir=base_dir,
+            slot_id=slot_id,
+            headless=headless,
+            parent_post_text=parent_post_text,
+            prompt_config=screen_cfg,
+            model_name=model_name,
+            fallback_spec=fallback_spec,
+            logger=logger,
+            profile_info=profile_info,
+            author_id=target_screen_name,
+            max_same_ai_attempts=max_same_ai_attempts,
+        )
+        if not ok_ai:
+            return False, str(raw_out or "AI判定実行エラー"), True, used_lbl
+        is_pass, reason, is_err = cls.parse_target_screening_response(raw_out)
+        return is_pass, reason, is_err, used_lbl
 
     # -------------------------------------------------------------
     # 各エンジン別 API 実装
@@ -1704,7 +2294,7 @@ class AIGenerator:
         eff_model = (model_name or "").strip() or os.environ.get("GROQ_MODEL", "").strip() or "llama-3.3-70b-versatile"
         m_low = eff_model.lower()
         messages = [
-            {"role": "system", "content": cls.OPENAI_SYSTEM_PROMPTS["groq"]},
+            {"role": "system", "content": cls._get_effective_system_prompt("groq")},
             {"role": "user", "content": prompt}
         ]
 
@@ -1802,7 +2392,7 @@ class AIGenerator:
             payload = {
                 "model": m_name,
                 "messages": [
-                    {"role": "system", "content": cls.OPENAI_SYSTEM_PROMPTS["openrouter"]},
+                    {"role": "system", "content": cls._get_effective_system_prompt("openrouter")},
                     {"role": "user", "content": prompt}
                 ],
                 "max_tokens": 220,
@@ -1859,7 +2449,7 @@ class AIGenerator:
         payload = {
             "model": eff_model,
             "messages": [
-                {"role": "system", "content": cls.OPENAI_SYSTEM_PROMPTS["deepseek"]},
+                {"role": "system", "content": cls._get_effective_system_prompt("deepseek")},
                 {"role": "user", "content": prompt}
             ],
             "max_tokens": 400 if "reasoner" in eff_model.lower() else 160,
@@ -1982,7 +2572,7 @@ class AIGenerator:
         payload = {
             "model": eff_model,
             "messages": [
-                {"role": "system", "content": cls.OPENAI_SYSTEM_PROMPTS["grok"]},
+                {"role": "system", "content": cls._get_effective_system_prompt("grok")},
                 {"role": "user", "content": prompt}
             ],
             "max_tokens": 150,
@@ -2024,7 +2614,7 @@ class AIGenerator:
         url = f"{base}/v1/chat/completions"
         payload = {
             "messages": [
-                {"role": "system", "content": cls.OPENAI_SYSTEM_PROMPTS["lmstudio"]},
+                {"role": "system", "content": cls._get_effective_system_prompt("lmstudio")},
                 {"role": "user", "content": prompt}
             ],
             "temperature": 0.7,
@@ -2053,6 +2643,86 @@ class AIGenerator:
                 estimated=False if usage else True,
             )
             return out_txt
+
+    @classmethod
+    def _call_pollinations(cls, prompt: str, model_name: str = "") -> str:
+        """Pollinations.ai (APIキー・ログイン不要 テキスト生成) 呼び出し"""
+        eff_model = (model_name or "").strip() or "openai"
+        url_openai = "https://text.pollinations.ai/openai"
+        payload = {
+            "model": eff_model,
+            "messages": [
+                {"role": "system", "content": cls._get_effective_system_prompt("pollinations")},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.7,
+        }
+        try:
+            req = urllib.request.Request(
+                url_openai,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                    "User-Agent": cls.DEFAULT_HTTP_USER_AGENT,
+                },
+            )
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw_body = resp.read().decode("utf-8", errors="ignore").strip()
+                out_txt = ""
+                model_used = eff_model
+                usage = {}
+                try:
+                    data = json.loads(raw_body)
+                    if isinstance(data, dict) and data.get("choices"):
+                        out_txt = data["choices"][0]["message"].get("content") or ""
+                        model_used = data.get("model") or eff_model
+                        usage = data.get("usage") or {}
+                except Exception:
+                    out_txt = raw_body
+                if out_txt:
+                    cls._set_last_call_meta(
+                        engine="pollinations",
+                        model=model_used,
+                        prompt_tokens=usage.get("prompt_tokens") if isinstance(usage, dict) else None,
+                        completion_tokens=usage.get("completion_tokens") if isinstance(usage, dict) else None,
+                        total_tokens=usage.get("total_tokens") if isinstance(usage, dict) else None,
+                        prompt_chars=len(prompt),
+                        output_chars=len(out_txt),
+                        estimated=False if usage else True,
+                    )
+                    return out_txt
+        except urllib.error.HTTPError as he:
+            # openai互換エンドポイントで失敗した場合はシンプルPOSTエンドポイントを試行
+            try:
+                he.close()
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+        # シンプルGET/POSTフォールバック
+        from urllib.parse import quote as _url_quote
+        q_url = f"https://text.pollinations.ai/{_url_quote(prompt[:1800], safe='')}?model={_url_quote(eff_model)}"
+        req2 = urllib.request.Request(
+            q_url,
+            headers={
+                "Accept": "text/plain",
+                "User-Agent": cls.DEFAULT_HTTP_USER_AGENT,
+            },
+        )
+        with urllib.request.urlopen(req2, timeout=25) as resp2:
+            out_txt2 = resp2.read().decode("utf-8", errors="ignore").strip()
+            cls._set_last_call_meta(
+                engine="pollinations",
+                model=eff_model,
+                prompt_tokens=cls.estimate_tokens(prompt),
+                completion_tokens=cls.estimate_tokens(out_txt2),
+                prompt_chars=len(prompt),
+                output_chars=len(out_txt2),
+                estimated=True,
+            )
+            return out_txt2
 
     @staticmethod
     def _sanitize_output(text: str) -> str:
@@ -2259,6 +2929,92 @@ class AIDedicatedWindowManager:
             pass
 
     @classmethod
+    def get_open_tab_map(cls, caller_page=None) -> dict[str, str]:
+        """
+        AI専用ウィンドウ (st.ai_context) やブラウザ内で現在開いている AI タブを {engine: url} で返す。
+        ログイン画面URLにいるタブは除外し、グループ②「開いているタブのみ対象」判定に使う。
+        """
+        st = cls._get_state()
+        pages_to_scan = []
+        seen_ids = set()
+        if getattr(st, "ai_context", None) is not None:
+            try:
+                for p in list(st.ai_context.pages or []):
+                    if id(p) not in seen_ids:
+                        seen_ids.add(id(p))
+                        pages_to_scan.append(p)
+            except Exception:
+                pass
+        if caller_page is not None:
+            try:
+                ctx = getattr(caller_page, "context", None)
+                if ctx is not None:
+                    for p in list(ctx.pages or []):
+                        if id(p) not in seen_ids:
+                            seen_ids.add(id(p))
+                            pages_to_scan.append(p)
+            except Exception:
+                pass
+
+        login_parts = ("accounts.google.com", "auth.openai.com", "claude.ai/login", "/i/flow/login", "login.live.com", "login.microsoftonline.com", "/login", "/signin", "sign_in")
+        found: dict[str, str] = {}
+        for p in pages_to_scan:
+            try:
+                if p is None or p.is_closed():
+                    continue
+                u = str(p.url or "").strip()
+                if not u or u.startswith(("about:blank", "data:")):
+                    continue
+                low_u = u.lower()
+                if any(lp in low_u for lp in login_parts):
+                    continue
+                det = AIGenerator.detect_engine_from_url(u)
+                if det and det not in found:
+                    found[det] = u
+            except Exception:
+                continue
+        return found
+
+    @classmethod
+    def find_open_tab_page(cls, eff_eng: str, caller_page=None):
+        """指定エンジンの開いているタブ (Page) があればそれを返す（ログイン画面は除外）"""
+        st = cls._get_state()
+        target_eng = AIGenerator.normalize_engine(eff_eng)
+        pages_to_scan = []
+        seen_ids = set()
+        if getattr(st, "ai_context", None) is not None:
+            try:
+                for p in list(st.ai_context.pages or []):
+                    if id(p) not in seen_ids:
+                        seen_ids.add(id(p))
+                        pages_to_scan.append(p)
+            except Exception:
+                pass
+        if caller_page is not None:
+            try:
+                ctx = getattr(caller_page, "context", None)
+                if ctx is not None:
+                    for p in list(ctx.pages or []):
+                        if id(p) not in seen_ids:
+                            seen_ids.add(id(p))
+                            pages_to_scan.append(p)
+            except Exception:
+                pass
+        login_parts = ("accounts.google.com", "auth.openai.com", "claude.ai/login", "/i/flow/login", "login.live.com", "login.microsoftonline.com", "/login", "/signin", "sign_in")
+        for p in pages_to_scan:
+            try:
+                if p is None or p.is_closed():
+                    continue
+                u = str(p.url or "").strip()
+                if not u or any(lp in u.lower() for lp in login_parts):
+                    continue
+                if AIGenerator.detect_engine_from_url(u) == target_eng:
+                    return p
+            except Exception:
+                continue
+        return None
+
+    @classmethod
     def get_or_create_ai_page(
         cls,
         playwright,
@@ -2267,7 +3023,9 @@ class AIDedicatedWindowManager:
         initial_engine: str = "gemini",
         has_api_key: bool = False,
         slot_id: int = 1,
-        connection_url: str = ""
+        connection_url: str = "",
+        prefer_open_tab: bool = False,
+        caller_page=None,
     ):
         """AI専用プロファイル (browser_profiles/ai_worker) を起動し、指定エンジン/接続URLの画面を即座に開く"""
         st = cls._get_state()
@@ -2288,6 +3046,15 @@ class AIDedicatedWindowManager:
                 from playwright.sync_api import sync_playwright
                 st.owned_playwright = sync_playwright().start()
             playwright = st.owned_playwright
+
+        if prefer_open_tab and use_web_ui:
+            existing_tab = cls.find_open_tab_page(eff_eng, caller_page=caller_page)
+            if existing_tab is not None:
+                try:
+                    existing_tab.bring_to_front()
+                except Exception:
+                    pass
+                return existing_tab
 
         if st.ai_page is not None:
             is_alive = False
@@ -2446,15 +3213,28 @@ class AIDedicatedWindowManager:
             ai_page.goto(target_url, timeout=35000, wait_until="domcontentloaded")
             time.sleep(2.5)
         elif new_chat_selectors:
+            clicked_new_chat = False
             for nsel in new_chat_selectors:
                 try:
                     nbtn = ai_page.locator(nsel)
-                    if nbtn.count() > 0 and nbtn.first.is_visible():
-                        nbtn.first.click(timeout=2500)
-                        time.sleep(1.5)
+                    cnt_n = min(nbtn.count(), 4)
+                    for nidx in range(cnt_n):
+                        cand_n = nbtn.nth(nidx)
+                        if cand_n.is_visible():
+                            cand_n.click(timeout=2500)
+                            time.sleep(1.5)
+                            clicked_new_chat = True
+                            break
+                    if clicked_new_chat:
                         break
                 except Exception:
                     continue
+            if not clicked_new_chat and not login_markers and target_url:
+                try:
+                    ai_page.goto(target_url, timeout=35000, wait_until="domcontentloaded")
+                    time.sleep(2.0)
+                except Exception:
+                    pass
 
         input_el = None
         login_notified = False
@@ -2641,6 +3421,12 @@ class AIDedicatedWindowManager:
                                 is_skip_clip, skip_reason_clip = AIGenerator.detect_skip_response(raw_clip, clean_clip)
                                 if is_skip_clip:
                                     return f"{AIGenerator.SKIP_SIGNAL_PREFIX}{skip_reason_clip}"
+                                is_ref_clip, ref_reason_clip = AIGenerator.detect_ai_refusal_response(raw_clip, clean_clip)
+                                if is_ref_clip:
+                                    return f"{AIGenerator.SKIP_SIGNAL_PREFIX}{ref_reason_clip}"
+                                is_ng_clip, ng_hit_clip = AIGenerator.detect_ai_output_ng_word(raw_clip, clean_clip)
+                                if is_ng_clip:
+                                    return f"{AIGenerator.SKIP_SIGNAL_PREFIX}AI出力NG語句「{ng_hit_clip}」検知のためスキップ"
                                 if clean_clip and not is_loading_fn(clean_clip):
                                     return clean_clip
                         except Exception:
@@ -2954,6 +3740,12 @@ class AIDedicatedWindowManager:
                         is_skip_out, skip_reason = AIGenerator.detect_skip_response(cur_txt, clean_out)
                         if is_skip_out:
                             return True, f"{AIGenerator.SKIP_SIGNAL_PREFIX}{skip_reason}"
+                        is_ref_out, ref_reason = AIGenerator.detect_ai_refusal_response(cur_txt, clean_out)
+                        if is_ref_out:
+                            return True, f"{AIGenerator.SKIP_SIGNAL_PREFIX}{ref_reason}"
+                        is_ng_out, ng_hit_out = AIGenerator.detect_ai_output_ng_word(cur_txt, clean_out)
+                        if is_ng_out:
+                            return True, f"{AIGenerator.SKIP_SIGNAL_PREFIX}AI出力NG語句「{ng_hit_out}」検知のためスキップ"
                         if clean_out and not _is_loading_placeholder(clean_out):
                             print(f"   ✅ [AI専用ウィンドウ] {service_label} の本文出力完了を確認しました ({len(clean_out)}文字)")
                             return True, clean_out
@@ -2985,6 +3777,12 @@ class AIDedicatedWindowManager:
                     is_skip_out, skip_reason = AIGenerator.detect_skip_response(last_txt, clean_out)
                     if is_skip_out:
                         return True, f"{AIGenerator.SKIP_SIGNAL_PREFIX}{skip_reason}"
+                    is_ref_out, ref_reason = AIGenerator.detect_ai_refusal_response(last_txt, clean_out)
+                    if is_ref_out:
+                        return True, f"{AIGenerator.SKIP_SIGNAL_PREFIX}{ref_reason}"
+                    is_ng_out, ng_hit_out = AIGenerator.detect_ai_output_ng_word(last_txt, clean_out)
+                    if is_ng_out:
+                        return True, f"{AIGenerator.SKIP_SIGNAL_PREFIX}AI出力NG語句「{ng_hit_out}」検知のためスキップ"
                     if clean_out and not _is_loading_placeholder(clean_out):
                         print(f"   ✅ [AI専用ウィンドウ] {service_label} の本文出力完了を確認しました ({len(clean_out)}文字)")
                         return True, clean_out
@@ -3359,10 +4157,29 @@ class AIDedicatedWindowManager:
                 service_label="Duck.ai",
                 target_url=target,
                 login_markers=[],
-                new_chat_selectors=['button:has-text("新しいチャット")', 'button:has-text("New Chat")', 'button[aria-label*="New"]']
+                new_chat_selectors=[
+                    'button:has-text("新しいチャット")',
+                    'a:has-text("新しいチャット")',
+                    '[role="button"]:has-text("新しいチャット")',
+                    'button:has-text("New Chat")',
+                    'a:has-text("New Chat")',
+                    '[role="button"]:has-text("New Chat")',
+                    'button[aria-label*="新しいチャット"]',
+                    'button[aria-label*="New"]',
+                ]
             )
             if input_el is None:
                 return False, "Duck.aiの入力欄が検出できませんでした"
+
+            # 前回のアシスタントメッセージが画面に残っている場合は強制リロードで確実に新規チャットにする
+            try:
+                old_msgs = ai_page.locator('[id*="-assistant-message-"], [data-message-author-role="assistant"]').count()
+                if old_msgs > 0:
+                    ai_page.goto(target, timeout=35000, wait_until="domcontentloaded")
+                    time.sleep(2.0)
+                    input_el = cls._find_visible_input(ai_page, duck_input_sels) or input_el
+            except Exception:
+                pass
 
             return cls._submit_and_stream_response(
                 ai_page,
@@ -3707,6 +4524,78 @@ class AIDedicatedWindowManager:
             return False, f"TalkAI Web連携エラー: {e}"
 
     @classmethod
+    def _generate_via_plai_web(cls, ai_page, prompt: str, custom_url: str = "") -> Tuple[bool, str]:
+        """PLAI.chat (https://plai.chat/ - 登録不要・無料チャット) 連携"""
+        try:
+            target = custom_url or "https://plai.chat/"
+            cur_url = ai_page.url or ""
+            if "plai.chat" not in cur_url:
+                print(f"🌐 [AI専用ウィンドウ] PLAI.chat ({target}) へ移動します...")
+                ai_page.goto(target, timeout=35000, wait_until="domcontentloaded")
+                time.sleep(2.5)
+
+            for agree_sel in [
+                'button:has-text("Accept")',
+                'button:has-text("Agree")',
+                'button:has-text("Continue")',
+                'button:has-text("Start")',
+                'button:has-text("Get Started")',
+                'button:has-text("同意")',
+            ]:
+                try:
+                    btn = ai_page.locator(agree_sel)
+                    if btn.count() > 0 and btn.first.is_visible():
+                        btn.first.click(timeout=2000)
+                        time.sleep(0.8)
+                except Exception:
+                    continue
+
+            input_el = cls._wait_for_input_or_login(
+                ai_page,
+                input_selectors=[
+                    'textarea[placeholder*="Message"]',
+                    'textarea[placeholder*="Ask"]',
+                    'textarea[placeholder*="Type"]',
+                    'textarea',
+                    'div[contenteditable="true"]',
+                    'div[role="textbox"]',
+                ],
+                service_label="PLAI.chat",
+                target_url=target,
+                login_markers=[],
+                new_chat_selectors=['button:has-text("New")', 'a[href="/"]', 'button[aria-label*="New"]']
+            )
+            if input_el is None:
+                return False, "PLAI.chatの入力欄が検出できませんでした"
+
+            return cls._submit_and_stream_response(
+                ai_page,
+                input_el,
+                prompt,
+                resp_selectors=[
+                    '[data-message-author-role="assistant"] .markdown',
+                    '[data-message-author-role="assistant"]',
+                    'div[class*="assistant"]',
+                    '.prose',
+                    '.markdown',
+                    'article',
+                ],
+                send_selectors=[
+                    'button[type="submit"]',
+                    'button[aria-label*="Send"]',
+                    'button[aria-label*="送信"]',
+                    'button:has-text("Send")',
+                ],
+                stop_selectors=[
+                    'button[aria-label*="Stop"]',
+                    'button:has-text("Stop")',
+                ],
+                service_label="PLAI.chat Web"
+            )
+        except Exception as e:
+            return False, f"PLAI.chat Web連携エラー: {e}"
+
+    @classmethod
     def _generate_via_generic_web_ai(cls, ai_page, prompt: str, target_url: str) -> Tuple[bool, str]:
         """接続URLに直接指定された任意のWeb AIチャットサイトとの汎用連携"""
         try:
@@ -3767,7 +4656,8 @@ class AIDedicatedWindowManager:
         parent_post_text: str = "",
         prompt_config: Optional[dict] = None,
         model_name: str = "",
-        is_fallback: bool = False
+        is_fallback: bool = False,
+        caller_page=None
     ) -> Tuple[bool, str]:
         """
         AI専用ウィンドウで選択されたAIエンジン・接続URLを起動して文章を生成し、クリップボードおよび戻り値として返却
@@ -3792,14 +4682,16 @@ class AIDedicatedWindowManager:
                 initial_engine=eff_eng,
                 has_api_key=has_key,
                 slot_id=slot_id,
-                connection_url=scoped_val
+                connection_url=scoped_val,
+                prefer_open_tab=is_fallback,
+                caller_page=caller_page,
             )
 
             ok = False
             result_text = ""
 
-            # 1. APIキー設定済み または ローカルLLM の場合: APIで高速生成し、AI専用ウィンドウにも表示・クリップボード連携
-            if has_key and eff_eng != "chrome_builtin":
+            # 1. APIキー設定済み / ローカルLLM / Pollinations(HTTP) の場合: 高速生成し、AI専用ウィンドウにも表示
+            if (has_key and eff_eng != "chrome_builtin") or (eff_eng == "pollinations" and not AIGenerator.is_web_url(scoped_val)):
                 ok, result_text = AIGenerator.generate_comment(
                     engine=eff_eng,
                     post_url=post_url,
@@ -3876,6 +4768,8 @@ class AIDedicatedWindowManager:
                     ok, result_text = cls._generate_via_duckai_web(ai_page, prompt, custom_web_url)
                 elif eff_eng == "venice":
                     ok, result_text = cls._generate_via_venice_web(ai_page, prompt, custom_web_url)
+                elif eff_eng == "plai":
+                    ok, result_text = cls._generate_via_plai_web(ai_page, prompt, custom_web_url)
                 elif eff_eng == "deepai":
                     ok, result_text = cls._generate_via_deepai_web(ai_page, prompt, custom_web_url)
                 elif eff_eng == "talkai":
@@ -3893,9 +4787,9 @@ class AIDedicatedWindowManager:
                     if not ok and not is_fallback:
                         try:
                             txt = AIGenerator._call_chrome_builtin(ai_page, prompt)
-                            clean = AIGenerator._sanitize_output(txt)
-                            if clean:
-                                ok, result_text = True, clean
+                            ok_bi, res_bi = AIGenerator._finalize_api_text(txt, prompt_text=prompt)
+                            if ok_bi and res_bi:
+                                ok, result_text = True, res_bi
                         except Exception:
                             pass
                 elif custom_web_url:

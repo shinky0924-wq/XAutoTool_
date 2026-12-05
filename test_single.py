@@ -201,10 +201,33 @@ def main():
     except (EOFError, Exception):
         choice = "1"
 
-    # ブラウザ起動 (提案2: 画像・動画ブロックで超軽量起動)
-    print("\n🚀 ブラウザを起動します (headless=False: 画面表示 / ⚡ 画像・動画メディア遮断で高速・省メモリ)...")
+    # ブラウザ起動 (GUIトグル + Excel個別上書き連動 + メディア遮断で高速・省メモリ)
+    anti_det_cfg = acc_settings.get("anti_detection", {}) or {}
+    gui_headless = os.environ.get("TOOL_HEADLESS", "").strip().lower() in ("1", "true", "yes", "on")
+    gui_stealth = os.environ.get("TOOL_STEALTH_ENV_GUARD", "1").strip().lower() not in ("0", "false", "no", "off")
+    gui_sim_guard = os.environ.get("TOOL_SIMULTANEOUS_GUARD", "1").strip().lower() not in ("0", "false", "no", "off")
+    gui_warmup = os.environ.get("TOOL_STARTUP_WARMUP_MODE", "always").strip().lower() or "always"
+
+    _sb_ov = anti_det_cfg.get("show_browser")
+    headless_mode = gui_headless if _sb_ov is None else (not bool(_sb_ov))
+    _st_ov = anti_det_cfg.get("stealth_env_guard")
+    stealth_guard = gui_stealth if _st_ov is None else bool(_st_ov)
+    _sg_ov = anti_det_cfg.get("simultaneous_guard")
+    simultaneous_guard = gui_sim_guard if _sg_ov is None else bool(_sg_ov)
+    _wu_ov = str(anti_det_cfg.get("warmup_mode") or "").strip().lower()
+    warmup_mode = _wu_ov if _wu_ov in ("always", "startup_only", "wait_only", "migration", "off") else gui_warmup
+
+    print(f"\n🚀 ブラウザを起動します ({'headless=True: 非表示' if headless_mode else 'headless=False: 画面表示'} / 同時稼働ガード={'ON' if simultaneous_guard else 'OFF'} / ステルス={'ON' if stealth_guard else 'OFF'} / ウォームアップ={warmup_mode})...")
     profile_dir = os.path.join(base_dir, "browser_profiles", sanitize_filename(account_id))
-    ctrl = XBrowserController(headless=False, user_data_dir=profile_dir, base_dir=base_dir, block_media=True)
+    ctrl = XBrowserController(
+        headless=headless_mode,
+        user_data_dir=profile_dir,
+        base_dir=base_dir,
+        block_media=True,
+        stealth_mode=stealth_guard,
+        simultaneous_guard=simultaneous_guard,
+        account_id=account_id,
+    )
     
     try:
         ctrl.start()
@@ -218,6 +241,7 @@ def main():
             return
         
         print("✅ ログイン成功！")
+        ctrl.perform_startup_warmup(warmup_mode=warmup_mode, account_id=account_id)
         time.sleep(2)
 
         # 一時停止チェック（GUIの一時停止ボタン対応・ウィンドウ保持）

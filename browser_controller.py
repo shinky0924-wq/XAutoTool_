@@ -263,7 +263,221 @@ def cleanup_all_profiles_cache(base_dir: str, logger=None) -> tuple[int, int, in
 PORTABLE_SESSION_FILENAME = "portable_session.json"
 HOST_FINGERPRINT_FILENAME = "fingerprint.json"
 PORTABLE_REBIND_FLAG = ".portable_needs_rebind"
+PORTABLE_WARMUP_FLAG = ".portable_needs_warmup"
+ACTIVE_SESSION_LOCK_FILENAME = ".active_session.lock"
 _LOCK_FILENAMES = ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile")
+
+_DESKTOP_VIEWPORT_WIDTHS = (1248, 1264, 1280, 1296, 1312, 1328, 1344, 1360, 1376, 1392, 1408, 1424)
+_DESKTOP_VIEWPORT_HEIGHTS = (848, 864, 880, 896, 904, 920, 936, 952)
+
+
+def _is_pid_running(pid: int) -> bool:
+    """指定PIDのプロセスが現在稼働中か確認"""
+    try:
+        pid_int = int(pid)
+        if pid_int <= 0:
+            return False
+    except Exception:
+        return False
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            SYNCHRONIZE = 0x00100000
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    STILL_ACTIVE = 259
+                    return exit_code.value == STILL_ACTIVE
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def acquire_profile_session_lock(profile_dir: str, account_id: str = "", guard_enabled: bool = True) -> tuple[bool, str]:
+    """
+    プロファイル単位の排他セッションロック (.active_session.lock) を取得。
+    同一PCでの多重起動、またはクラウド同期フォルダ経由の別PC同時稼働による強制ログアウトを防止する。
+    """
+    if not profile_dir:
+        return True, ""
+    os.makedirs(profile_dir, exist_ok=True)
+    lock_path = os.path.join(profile_dir, ACTIVE_SESSION_LOCK_FILENAME)
+    cur_host = ""
+    try:
+        cur_host = socket.gethostname() or ""
+    except Exception:
+        pass
+    cur_pid = os.getpid()
+
+    if os.path.isfile(lock_path):
+        try:
+            with open(lock_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+
+        lock_host = str(data.get("hostname") or "").strip()
+        lock_pid = data.get("pid")
+        lock_started = str(data.get("started_at") or "").strip()
+        lock_ts = float(data.get("heartbeat_ts") or 0.0)
+        if lock_ts <= 0:
+            try:
+                lock_ts = os.path.getmtime(lock_path)
+            except Exception:
+                lock_ts = 0.0
+        age_sec = max(0.0, time.time() - lock_ts) if lock_ts > 0 else 999999.0
+
+        conflict_reason = ""
+        if lock_host and cur_host and lock_host.lower() == cur_host.lower():
+            if lock_pid and int(lock_pid) != cur_pid and _is_pid_running(int(lock_pid)):
+                conflict_reason = f"同一PC上で別プロセスが稼働中 (PID:{lock_pid} / 開始:{lock_started})"
+        elif lock_host and cur_host and lock_host.lower() != cur_host.lower():
+            if age_sec < 900.0:
+                conflict_reason = f"別PC/VPS ({lock_host}) で直近稼働中のロックを検知 ({lock_started or '直近'}) — 同時ログインによる強制ログアウト防止"
+
+        if conflict_reason:
+            if guard_enabled:
+                return False, conflict_reason
+            print(f"⚠️ [同時稼働ガードOFF] 競合ロックを検知しましたが続行します: {conflict_reason}", flush=True)
+
+    payload = {
+        "pid": cur_pid,
+        "hostname": cur_host,
+        "account_id": str(account_id or ""),
+        "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "heartbeat_ts": time.time(),
+    }
+    try:
+        tmp = lock_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, lock_path)
+    except Exception:
+        pass
+    return True, ""
+
+
+def release_profile_session_lock(profile_dir: str):
+    """自プロセス・自ホストが保持する .active_session.lock のみを安全に解放"""
+    if not profile_dir:
+        return
+    lock_path = os.path.join(profile_dir, ACTIVE_SESSION_LOCK_FILENAME)
+    if not os.path.isfile(lock_path):
+        return
+    try:
+        cur_host = (socket.gethostname() or "").strip().lower()
+        cur_pid = os.getpid()
+        with open(lock_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            l_host = str(data.get("hostname") or "").strip().lower()
+            l_pid = data.get("pid")
+            if (not l_host or l_host == cur_host) and (not l_pid or int(l_pid) == cur_pid):
+                os.remove(lock_path)
+    except Exception:
+        try:
+            os.remove(lock_path)
+        except Exception:
+            pass
+
+
+def _get_account_viewport(user_data_dir: str = "", account_id: str = "", stealth_enabled: bool = True) -> dict:
+    """アカウントごとに一貫した自然なデスクトップ画面サイズを決定論的に割り当てる（全アカウント画一1280x900回避）"""
+    if not stealth_enabled:
+        return {"width": 1280, "height": 900}
+    seed_key = str(account_id or "").strip().lstrip("@").lower()
+    if not seed_key and user_data_dir:
+        seed_key = os.path.basename(os.path.normpath(user_data_dir)).lower()
+    if not seed_key:
+        seed_key = "default_account"
+    digest = hashlib.sha256(seed_key.encode("utf-8")).digest()
+    w = _DESKTOP_VIEWPORT_WIDTHS[digest[0] % len(_DESKTOP_VIEWPORT_WIDTHS)]
+    h = _DESKTOP_VIEWPORT_HEIGHTS[digest[1] % len(_DESKTOP_VIEWPORT_HEIGHTS)]
+    return {"width": w, "height": h}
+
+
+def build_stealth_init_script(stealth_enabled: bool = True) -> str:
+    """自動化のJSレベル痕跡（webdriver / languages / plugins / chromeオブジェクト / permissions）を自然に補正"""
+    if not stealth_enabled:
+        return ""
+    return """
+    (() => {
+        try {
+            if (typeof Navigator !== 'undefined' && Navigator.prototype) {
+                try {
+                    if (navigator.webdriver !== undefined) {
+                        Object.defineProperty(Navigator.prototype, 'webdriver', {
+                            get: () => undefined,
+                            configurable: true,
+                        });
+                    }
+                } catch (_e1) {}
+                try {
+                    Object.defineProperty(Navigator.prototype, 'language', {
+                        get: () => 'ja-JP',
+                        configurable: true,
+                    });
+                    Object.defineProperty(Navigator.prototype, 'languages', {
+                        get: () => ['ja-JP', 'ja', 'en-US', 'en'],
+                        configurable: true,
+                    });
+                } catch (_e2) {}
+                try {
+                    if (!navigator.plugins || navigator.plugins.length === 0) {
+                        const fakePlugins = [
+                            { name: 'PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+                            { name: 'Chrome PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+                            { name: 'Chromium PDF Viewer', filename: 'internal-pdf-viewer', description: 'Portable Document Format' },
+                        ];
+                        Object.defineProperty(Navigator.prototype, 'plugins', {
+                            get: () => fakePlugins,
+                            configurable: true,
+                        });
+                    }
+                } catch (_e3) {}
+            }
+            try {
+                if (!window.chrome) {
+                    Object.defineProperty(window, 'chrome', {
+                        value: { runtime: {}, app: { isInstalled: false } },
+                        configurable: true,
+                    });
+                } else if (!window.chrome.runtime) {
+                    window.chrome.runtime = {};
+                }
+            } catch (_e4) {}
+            try {
+                if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+                    const origQuery = navigator.permissions.query.bind(navigator.permissions);
+                    navigator.permissions.query = (params) => {
+                        if (params && params.name === 'notifications' && typeof Notification !== 'undefined') {
+                            return Promise.resolve({ state: Notification.permission === 'default' ? 'prompt' : Notification.permission });
+                        }
+                        return origQuery(params);
+                    };
+                }
+            } catch (_e5) {}
+        } catch (_err) {}
+    })();
+    """
 
 
 def get_host_fingerprint() -> dict:
@@ -453,6 +667,13 @@ def prepare_profile_rebind_if_needed(profile_dir: str, logger=None) -> tuple[boo
                     json.dump({"reason": fp_reason, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S")}, f, ensure_ascii=False)
             except Exception:
                 pass
+        warmup_flag = os.path.join(profile_dir, PORTABLE_WARMUP_FLAG)
+        if not os.path.exists(warmup_flag):
+            try:
+                with open(warmup_flag, "w", encoding="utf-8") as f:
+                    json.dump({"reason": reason, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S")}, f, ensure_ascii=False)
+            except Exception:
+                pass
         msg = f"🔄 [DPAPI自動再バインド準備] {reason} を検知 -> 旧DPAPI Cookie/ロック({len(removed)}件)を整理し portable_session.json から復元します"
         if logger:
             logger(msg)
@@ -585,6 +806,9 @@ class XBrowserController:
         preferred_channel: str = "",
         low_spec_mode: bool = None,
         auto_cache_cleanup: bool = True,
+        stealth_mode: bool = None,
+        simultaneous_guard: bool = None,
+        account_id: str = "",
     ):
         self.headless = headless
         self.user_data_dir = user_data_dir
@@ -592,11 +816,17 @@ class XBrowserController:
         if low_spec_mode is None:
             low_spec_mode = os.environ.get("TOOL_LOW_SPEC_MODE", "").strip().lower() in ("1", "true", "yes", "on")
         self.low_spec_mode = bool(low_spec_mode)
+        if stealth_mode is None:
+            stealth_mode = os.environ.get("TOOL_STEALTH_ENV_GUARD", "1").strip().lower() not in ("0", "false", "no", "off")
+        self.stealth_mode = bool(stealth_mode)
+        if simultaneous_guard is None:
+            simultaneous_guard = os.environ.get("TOOL_SIMULTANEOUS_GUARD", "1").strip().lower() not in ("0", "false", "no", "off")
+        self.simultaneous_guard = bool(simultaneous_guard)
         self.auto_cache_cleanup = bool(auto_cache_cleanup)
         self.block_media = True if self.low_spec_mode else bool(block_media)
         self.preferred_channel = preferred_channel
         self.active_channel = None
-        self.current_account_id = ""
+        self.current_account_id = str(account_id or "").strip().lstrip("@")
         self.current_passcode = ""
         self.playwright = None
         self.browser = None
@@ -606,6 +836,7 @@ class XBrowserController:
         self.last_created_post_url = ""
         self.last_fetched_media_info = ""
         self._profile_info_cache = {}
+        self._profile_snapshot_cache = {}
         self.last_unavailable_reason = ""
         self.last_error_screenshot = ""
         self.last_login_failure_reason = ""
@@ -753,8 +984,10 @@ class XBrowserController:
         args = [
             "--disable-blink-features=AutomationControlled",
             "--no-default-browser-check",
-            "--disable-infobars"
+            "--disable-infobars",
         ]
+        if self.stealth_mode:
+            args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
         if self.low_spec_mode:
             args.extend([
                 "--disable-gpu",
@@ -773,9 +1006,17 @@ class XBrowserController:
         self.browser = None
         self.page = None
         last_error = None
+        eff_viewport = _get_account_viewport(self.user_data_dir, self.current_account_id, stealth_enabled=self.stealth_mode)
 
         if self.user_data_dir:
             os.makedirs(self.user_data_dir, exist_ok=True)
+            lock_ok, lock_msg = acquire_profile_session_lock(
+                self.user_data_dir,
+                account_id=self.current_account_id,
+                guard_enabled=self.simultaneous_guard,
+            )
+            if not lock_ok:
+                raise RuntimeError(f"SIMULTANEOUS_GUARD_BLOCKED:{lock_msg}")
             self._terminate_zombie_browsers()
             self._cleanup_profile_locks()
             rebind_prepared, rebind_reason = prepare_profile_rebind_if_needed(self.user_data_dir)
@@ -795,18 +1036,22 @@ class XBrowserController:
                         "headless": self.headless,
                         "args": args,
                         "ignore_default_args": ["--enable-automation"],
-                        "viewport": {"width": 1280, "height": 900},
+                        "viewport": eff_viewport,
                         "locale": "ja-JP",
                     }
+                    if self.stealth_mode:
+                        launch_kwargs["timezone_id"] = "Asia/Tokyo"
                     if ch:
                         launch_kwargs["channel"] = ch
                     else:
-                        launch_kwargs["user_agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                        launch_kwargs["user_agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+                    if self.stealth_mode and self.headless and "user_agent" not in launch_kwargs:
+                        launch_kwargs["user_agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
                     
-                    print(f"🌐 ブラウザ [{ch_label}] を起動試行中...", flush=True)
+                    print(f"🌐 ブラウザ [{ch_label}] を起動試行中... ({'画面非表示' if self.headless else '画面表示'} / {eff_viewport['width']}x{eff_viewport['height']})", flush=True)
                     self.context = self.playwright.chromium.launch_persistent_context(**launch_kwargs)
                     self.active_channel = ch
-                    print(f"✅ ブラウザ [{ch_label}] の起動に成功しました！（ウィンドウ表示）", flush=True)
+                    print(f"✅ ブラウザ [{ch_label}] の起動に成功しました！（{'ヘッドレス起動' if self.headless else 'ウィンドウ表示'}）", flush=True)
                     break
                 except Exception as e:
                     last_error = e
@@ -883,13 +1128,24 @@ class XBrowserController:
                 raise RuntimeError(f"ブラウザの起動に失敗しました: {last_error}")
 
             ctx_kwargs = {
-                "viewport": {"width": 1280, "height": 900},
+                "viewport": eff_viewport,
                 "locale": "ja-JP",
             }
-            if not self.active_channel:
-                ctx_kwargs["user_agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            if self.stealth_mode:
+                ctx_kwargs["timezone_id"] = "Asia/Tokyo"
+            if not self.active_channel or (self.stealth_mode and self.headless):
+                ctx_kwargs["user_agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
             self.context = self.browser.new_context(**ctx_kwargs)
             self.page = self.context.new_page()
+
+        # 1.5 ステルス補強 init_script 登録 (項目5)
+        if self.stealth_mode and self.context:
+            try:
+                stealth_js = build_stealth_init_script(True)
+                if stealth_js:
+                    self.context.add_init_script(stealth_js)
+            except Exception:
+                pass
 
         # 2. メインページ生成完了後にのみ、別タブ・ポップアップ抑止リスナーを登録
         self.context.on("page", self._on_new_page)
@@ -1142,6 +1398,339 @@ class XBrowserController:
     def save_storage_state(self, clear_rebind_flag: bool = False):
         """ブラウザのログインセッション・Cookie・localStorageを安全に永続保存"""
         self.save_portable_session(clear_rebind_flag=clear_rebind_flag)
+
+    def _get_scroll_metrics(self, page: Page) -> dict:
+        """現在のページ位置・スクロール可能高さ・表示ツイート数を安全に取得"""
+        try:
+            metrics = page.evaluate("""() => {
+                const doc = document.scrollingElement || document.documentElement || document.body;
+                const sh = doc ? Math.round(doc.scrollHeight || 0) : 0;
+                const ch = Math.round(window.innerHeight || (doc ? doc.clientHeight : 0) || 0);
+                const sy = Math.round(window.scrollY || (doc ? doc.scrollTop : 0) || 0);
+                const tweets = document.querySelectorAll('article[data-testid="tweet"], div[data-testid="cellInnerDiv"]').length;
+                let colBox = null;
+                const col = document.querySelector('div[data-testid="primaryColumn"]') || document.querySelector('main[role="main"]');
+                if (col) {
+                    const r = col.getBoundingClientRect();
+                    if (r && r.width > 120 && r.height > 120) {
+                        colBox = { left: r.left, top: r.top, width: r.width, height: r.height };
+                    }
+                }
+                return { scrollHeight: sh, innerHeight: ch, scrollY: sy, tweets: tweets, colBox: colBox };
+            }""")
+            if isinstance(metrics, dict):
+                return metrics
+        except Exception:
+            pass
+        return {"scrollHeight": 0, "innerHeight": 900, "scrollY": 0, "tweets": 0, "colBox": None}
+
+    def _wait_for_timeline_scrollable(self, page: Page, max_wait_sec: float = 8.0, stop_checker=None, pause_checker=None) -> dict:
+        """Xホーム/検索等のタイムライン描画とスクロール可能高さの確定を待つ"""
+        deadline = time.time() + max(1.0, float(max_wait_sec or 8.0))
+        metrics = self._get_scroll_metrics(page)
+        while time.time() < deadline:
+            if stop_checker:
+                stop_checker()
+            if pause_checker:
+                pause_checker()
+            if page.is_closed():
+                break
+            metrics = self._get_scroll_metrics(page)
+            sh = int(metrics.get("scrollHeight") or 0)
+            ch = int(metrics.get("innerHeight") or 0)
+            tw = int(metrics.get("tweets") or 0)
+            if (tw >= 2 and sh > ch + 120) or (sh > ch + 350):
+                break
+            time.sleep(0.4)
+        return metrics
+
+    def _scroll_timeline_step(self, page: Page, delta_y: int) -> tuple[int, int]:
+        """
+        人間らしいベジェ移動＋マウスホイールでタイムラインをスクロールし、
+        scrollYが動かなかった場合はJS smooth scrollBy / PageDownへ確実フォールバックする。
+        戻り値: (before_y, after_y)
+        """
+        metrics = self._get_scroll_metrics(page)
+        before_y = int(metrics.get("scrollY") or 0)
+        vp = page.viewport_size or {"width": 1280, "height": 900}
+        vp_w = max(320, int(vp.get("width") or 1280))
+        vp_h = max(320, int(vp.get("height") or 900))
+        col_box = metrics.get("colBox")
+
+        if isinstance(col_box, dict) and float(col_box.get("width") or 0) > 120:
+            x_min = max(40, int(float(col_box["left"]) + float(col_box["width"]) * 0.2))
+            x_max = min(vp_w - 40, int(float(col_box["left"]) + float(col_box["width"]) * 0.8))
+            y_min = max(80, int(vp_h * 0.28))
+            y_max = min(vp_h - 80, int(vp_h * 0.68))
+        else:
+            x_min, x_max = int(vp_w * 0.3), int(vp_w * 0.65)
+            y_min, y_max = int(vp_h * 0.28), int(vp_h * 0.68)
+
+        if x_max <= x_min:
+            x_min, x_max = max(20, vp_w // 3), max(40, (vp_w * 2) // 3)
+        if y_max <= y_min:
+            y_min, y_max = max(40, vp_h // 3), max(60, (vp_h * 2) // 3)
+
+        tx = random.randint(x_min, x_max)
+        ty = random.randint(y_min, y_max)
+        try:
+            self._move_mouse_bezier(page, tx, ty)
+        except Exception:
+            pass
+
+        try:
+            ticks = random.randint(2, 4)
+            step_y = delta_y / float(ticks)
+            for t_i in range(ticks):
+                cur_step = delta_y - int(round(step_y)) * (ticks - 1) if t_i == ticks - 1 else int(round(step_y))
+                if cur_step != 0:
+                    page.mouse.wheel(0, cur_step)
+                time.sleep(random.uniform(0.05, 0.11))
+            time.sleep(0.25)
+        except Exception:
+            pass
+
+        after_metrics = self._get_scroll_metrics(page)
+        after_y = int(after_metrics.get("scrollY") or 0)
+        moved_ok = (after_y > before_y + 10) if delta_y > 0 else (after_y < before_y - 10)
+
+        if not moved_ok:
+            try:
+                page.evaluate(
+                    """(dy) => {
+                        const doc = document.scrollingElement || document.documentElement || document.body;
+                        if (doc && typeof doc.scrollBy === 'function') {
+                            doc.scrollBy({ top: dy, behavior: 'smooth' });
+                        }
+                        if (typeof window.scrollBy === 'function') {
+                            window.scrollBy({ top: dy, behavior: 'smooth' });
+                        }
+                    }""",
+                    int(delta_y),
+                )
+                time.sleep(0.45)
+                after_metrics = self._get_scroll_metrics(page)
+                after_y = int(after_metrics.get("scrollY") or 0)
+                moved_ok = (after_y > before_y + 10) if delta_y > 0 else (after_y < before_y - 10)
+            except Exception:
+                pass
+
+        if not moved_ok:
+            try:
+                page.mouse.click(tx, ty)
+                time.sleep(0.08)
+                page.keyboard.press("PageDown" if delta_y > 0 else "PageUp")
+                time.sleep(0.35)
+                after_metrics = self._get_scroll_metrics(page)
+                after_y = int(after_metrics.get("scrollY") or 0)
+            except Exception:
+                pass
+
+        return before_y, after_y
+
+    def perform_startup_warmup(self, warmup_mode: str = "always", account_id: str = "", stop_checker=None, logger=None) -> bool:
+        """
+        アカウント起動時の慣らし運転（ウォームアップ）:
+        - ZIP取り込み/別PC環境変化直後 (.portable_needs_warmup あり): 10〜16秒かけてホームタイムラインを自然に閲覧・スクロールし、セッションを再保存してフラグ解除
+        - 通常起動時 (warmup_mode == "always" または "startup_only"): タイムライン読込完了後にホームタイムラインを閲覧・スクロールして人間らしい挙動を付与
+        - warmup_mode == "wait_only": 移行直後のみ起動時に実行（通常起動時は待機中ウォームアップのみ実施）
+        - warmup_mode == "off": 実行せずスキップ
+        """
+        def _log(msg: str):
+            if logger:
+                try:
+                    logger(msg)
+                    return
+                except Exception:
+                    pass
+            print(msg, flush=True)
+
+        raw_mode = str(warmup_mode or "always").strip().lower()
+        if raw_mode in ("0", "false", "no", "off", "無効"):
+            mode = "off"
+        elif raw_mode in ("1", "true", "yes", "on", "always", "毎回"):
+            mode = "always"
+        elif raw_mode in ("startup_only", "startup", "起動時のみ"):
+            mode = "startup_only"
+        elif raw_mode in ("wait_only", "wait", "待機中のみ"):
+            mode = "wait_only"
+        elif raw_mode in ("migration", "import", "rebind", "移行直後のみ"):
+            mode = "migration"
+        else:
+            mode = "always"
+
+        acc_label = normalize_screen_name(account_id or self.current_account_id or "") or "account"
+        warmup_flag_path = os.path.join(self.user_data_dir, PORTABLE_WARMUP_FLAG) if self.user_data_dir else ""
+        has_migration_flag = bool(warmup_flag_path and os.path.isfile(warmup_flag_path))
+
+        if mode == "off" or (not has_migration_flag and mode not in ("always", "startup_only")):
+            _log(f"ℹ️ [@{acc_label}] 起動時ウォームアップは現在OFF設定 (mode={mode}) のためスキップします。")
+            return False
+
+        page = self.ensure_page()
+        if page is None or page.is_closed():
+            return False
+
+        if has_migration_flag:
+            scroll_rounds = random.randint(4, 5)
+            step_min, step_max = 2.0, 3.4
+            _log(f"☕ [@{acc_label}] 【移行後・起動時ウォームアップ】別PC/VPS移行直後のため、ホームタイムラインを自然に閲覧・慣らし運転します（約10〜15秒）...")
+        else:
+            scroll_rounds = random.randint(3, 4)
+            step_min, step_max = 1.4, 2.5
+            _log(f"☕ [@{acc_label}] 【起動時ウォームアップ】ホームタイムラインの描画完了を待って自然スクロール閲覧を行います...")
+
+        try:
+            cur_url = (page.url or "").lower()
+            if "x.com/home" not in cur_url and "twitter.com/home" not in cur_url:
+                page.goto("https://x.com/home", timeout=25000, wait_until="domcontentloaded")
+                time.sleep(random.uniform(1.2, 2.0))
+
+            # ログイン直後はXタイムラインのツイート描画がまだ完了していないため、スクロール可能になるまで確実に待機
+            self._wait_for_timeline_scrollable(page, max_wait_sec=8.5, stop_checker=stop_checker)
+            time.sleep(random.uniform(0.8, 1.4))
+
+            actual_scroll_moves = 0
+            max_scroll_y = 0
+            for r_idx in range(scroll_rounds):
+                if stop_checker:
+                    stop_checker()
+                if page.is_closed():
+                    break
+
+                if r_idx >= 2 and random.random() < 0.18:
+                    delta_y = -random.randint(150, 280)
+                else:
+                    delta_y = random.randint(320, 620)
+
+                before_y, after_y = self._scroll_timeline_step(page, delta_y)
+                if after_y != before_y:
+                    actual_scroll_moves += 1
+                if after_y > max_scroll_y:
+                    max_scroll_y = after_y
+
+                pause = random.uniform(step_min, step_max)
+                slept = 0.0
+                while slept < pause:
+                    if stop_checker:
+                        stop_checker()
+                    chunk = min(0.4, pause - slept)
+                    time.sleep(chunk)
+                    slept += chunk
+
+            # ページ先頭付近へ自然に戻してからCookie・localStorageを更新保存
+            try:
+                page.evaluate("window.scrollTo({top: 0, behavior: 'smooth'})")
+                time.sleep(random.uniform(0.8, 1.3))
+            except Exception:
+                pass
+
+            self.save_portable_session(clear_rebind_flag=True)
+            if has_migration_flag and warmup_flag_path and os.path.isfile(warmup_flag_path):
+                try:
+                    os.remove(warmup_flag_path)
+                except Exception:
+                    pass
+            _log(f"   ✅ [@{acc_label}] 起動時ウォームアップ完了（スクロール実施: {actual_scroll_moves}/{scroll_rounds}回 / 最大到達Y={max_scroll_y}px・セッション最新化済み）")
+            return True
+        except Exception as e:
+            _log(f"   ℹ️ [@{acc_label}] 起動時ウォームアップ終了: {e}")
+            return False
+
+    def perform_wait_warmup(
+        self,
+        deadline_ts: float,
+        account_id: str = "",
+        stop_checker=None,
+        pause_checker=None,
+        logger=None,
+    ) -> bool:
+        """
+        ランダムインターバル等のターゲット間待機時間 (deadline_ts まで) を有効活用し、
+        ホームタイムライン閲覧・人間らしいスクロール・閲覧小休止を行ってウォームアップする。
+        ※ 追加の待ち時間は増やさず、本来の待機枠の中で完結する。
+        """
+        def _log(msg: str):
+            if logger:
+                try:
+                    logger(msg)
+                    return
+                except Exception:
+                    pass
+            print(msg, flush=True)
+
+        remaining = deadline_ts - time.time()
+        if remaining < 8.0:
+            return False
+
+        page = self.ensure_page()
+        if page is None or page.is_closed():
+            return False
+
+        acc_label = normalize_screen_name(account_id or self.current_account_id or "") or "account"
+        _log(f"☕ [@{acc_label}] 【待機中ウォームアップ】残り約{remaining:.0f}秒のインターバル待機中、タイムライン閲覧・自然スクロールを行います...")
+
+        def _sleep_until(target_ts: float):
+            while time.time() < target_ts and time.time() < deadline_ts - 1.5:
+                if stop_checker:
+                    stop_checker()
+                if pause_checker:
+                    pause_checker()
+                chunk = min(0.4, max(0.05, min(target_ts, deadline_ts - 1.5) - time.time()))
+                if chunk > 0:
+                    time.sleep(chunk)
+
+        try:
+            _sleep_until(time.time() + random.uniform(1.2, 2.2))
+            if time.time() >= deadline_ts - 5.0:
+                return False
+
+            browse_url = "https://x.com/explore" if (remaining >= 45.0 and random.random() < 0.2) else "https://x.com/home"
+            try:
+                page.goto(browse_url, timeout=20000, wait_until="domcontentloaded")
+            except Exception:
+                pass
+            wait_cap = max(1.5, min(6.5, (deadline_ts - 3.5) - time.time()))
+            if wait_cap > 1.5:
+                self._wait_for_timeline_scrollable(page, max_wait_sec=wait_cap, stop_checker=stop_checker, pause_checker=pause_checker)
+            _sleep_until(time.time() + random.uniform(1.0, 2.0))
+
+            scroll_cnt = 0
+            while time.time() < deadline_ts - 3.0:
+                if stop_checker:
+                    stop_checker()
+                if pause_checker:
+                    pause_checker()
+                if page.is_closed():
+                    break
+
+                if scroll_cnt >= 2 and random.random() < 0.15:
+                    delta_y = -random.randint(150, 320)
+                else:
+                    delta_y = random.randint(280, 580)
+
+                before_y, after_y = self._scroll_timeline_step(page, delta_y)
+                if after_y != before_y:
+                    scroll_cnt += 1
+
+                dwell = random.uniform(6.0, 11.0) if random.random() < 0.25 else random.uniform(3.2, 6.8)
+                _sleep_until(time.time() + dwell)
+
+            if time.time() < deadline_ts - 1.0:
+                try:
+                    page.evaluate("window.scrollTo({top: 0, behavior: 'smooth'})")
+                except Exception:
+                    pass
+                try:
+                    self.save_portable_session(clear_rebind_flag=True)
+                except Exception:
+                    pass
+
+            _log(f"   ✅ [@{acc_label}] 待機中ウォームアップ完了（スクロール{scroll_cnt}回・セッション保護保存済み）")
+            return True
+        except Exception as e:
+            _log(f"   ℹ️ [@{acc_label}] 待機中ウォームアップ終了: {e}")
+            return False
 
     def _on_new_page(self, new_page: Page):
         """別タブやポップアップが開こうとしたら閉じる"""
@@ -2443,6 +3032,106 @@ class XBrowserController:
             return self.extract_profile_info_from_current_page(clean_target)
         except Exception:
             return ""
+
+    def extract_profile_snapshot_from_current_page(self, expected_screen_name: str = "", max_recent_posts: int = 3) -> dict:
+        """現在開いているプロフィール画面から自己紹介・表示名・直近ポスト（最大N件）を一括抽出する"""
+        clean_target = normalize_screen_name(expected_screen_name)
+        key = clean_target.lower()
+        snap = {"profile_info": "", "recent_posts": [], "display_name": "", "unavailable_reason": ""}
+        try:
+            page = self.ensure_page()
+            cur_url = (page.url or "").split("?")[0].split("#")[0].rstrip("/")
+            if "/status/" in cur_url:
+                return snap
+            if key:
+                tail = cur_url.rsplit("/", 1)[-1].lstrip("@").lower()
+                if tail != key and page.locator('div[data-testid="UserDescription"]').count() == 0:
+                    return snap
+            snap["profile_info"] = self.extract_profile_info_from_current_page(clean_target)
+            snap["display_name"] = self.get_profile_display_name(clean_target)
+            if max_recent_posts > 0:
+                posts = page.evaluate("""(maxPosts) => {
+                    const col = document.querySelector('div[data-testid="primaryColumn"]') || document;
+                    const arts = Array.from(col.querySelectorAll('article[data-testid="tweet"]'));
+                    const out = [];
+                    const seen = new Set();
+                    for (const art of arts.slice(0, 8)) {
+                        try {
+                            const fullTxt = (art.innerText || '');
+                            const firstLines = fullTxt.split('\\n').slice(0, 3).join(' ');
+                            if (/(?:^|\\s)(プロモーション|Promoted|広告)(?:\\s|$)/i.test(firstLines)) continue;
+                            const sc = art.querySelector('[data-testid="socialContext"]');
+                            const scTxt = sc ? (sc.innerText || '').trim() : '';
+                            let tag = '[ポスト]';
+                            if (/固定|Pinned/i.test(scTxt)) tag = '[固定]';
+                            else if (/リポスト|リツイート|Reposted|Retweeted/i.test(scTxt)) tag = '[RT]';
+                            const tt = art.querySelector('div[data-testid="tweetText"]');
+                            const txt = tt ? (tt.innerText || '').trim().replace(/\\s+/g, ' ') : '';
+                            if (!txt) continue;
+                            const norm = txt.slice(0, 180);
+                            if (seen.has(norm)) continue;
+                            seen.add(norm);
+                            out.push(tag + ' ' + norm);
+                            if (out.length >= maxPosts) break;
+                        } catch (e) {}
+                    }
+                    return out;
+                }""", int(max_recent_posts))
+                if isinstance(posts, list):
+                    snap["recent_posts"] = [str(p).strip() for p in posts if str(p or "").strip()][:max_recent_posts]
+            if key and (snap["profile_info"] or snap["recent_posts"] or snap["display_name"]):
+                self._profile_snapshot_cache[key] = dict(snap)
+                if snap["profile_info"]:
+                    self._profile_info_cache[key] = snap["profile_info"]
+            return snap
+        except Exception:
+            return snap
+
+    def get_profile_snapshot(self, target_screen_name: str = "", allow_navigate: bool = False, max_recent_posts: int = 3) -> dict:
+        """
+        対象ユーザーのプロフィール情報＋直近ポスト（最大3件）をキャッシュまたはプロフィール画面から取得する。
+        返り値: {"profile_info": str, "recent_posts": list[str], "display_name": str, "unavailable_reason": str}
+        """
+        clean_target = normalize_screen_name(target_screen_name)
+        key = clean_target.lower()
+        empty = {"profile_info": "", "recent_posts": [], "display_name": "", "unavailable_reason": ""}
+        if not key:
+            return empty
+        cached = self._profile_snapshot_cache.get(key)
+        if cached and (cached.get("unavailable_reason") or cached.get("profile_info") or cached.get("recent_posts")):
+            return dict(cached)
+
+        cur_snap = self.extract_profile_snapshot_from_current_page(clean_target, max_recent_posts=max_recent_posts)
+        if cur_snap.get("profile_info") or cur_snap.get("recent_posts"):
+            return cur_snap
+
+        if not allow_navigate:
+            if not cur_snap.get("profile_info") and self._profile_info_cache.get(key):
+                cur_snap["profile_info"] = self._profile_info_cache[key]
+            return cur_snap
+
+        try:
+            self.wait_for_profile_ready(clean_target, timeout=12.0)
+            unavail = getattr(self, "last_unavailable_reason", "") or ""
+            if unavail:
+                res = {"profile_info": "", "recent_posts": [], "display_name": "", "unavailable_reason": unavail}
+                self._profile_snapshot_cache[key] = dict(res)
+                return res
+            page = self.ensure_page()
+            if max_recent_posts > 0:
+                t0 = time.time()
+                while time.time() - t0 < 2.0:
+                    try:
+                        if page.locator('div[data-testid="primaryColumn"] article[data-testid="tweet"]').count() > 0:
+                            break
+                        if page.locator('div[data-testid="emptyState"]').count() > 0:
+                            break
+                    except Exception:
+                        break
+                    time.sleep(0.35)
+            return self.extract_profile_snapshot_from_current_page(clean_target, max_recent_posts=max_recent_posts)
+        except Exception:
+            return cur_snap
 
     def send_direct_message(self, target_screen_name: str, message_text: str, passcode: str = "") -> tuple[str, str]:
         """
@@ -4643,7 +5332,7 @@ class XBrowserController:
         except Exception:
             pass
 
-    def collect_targets_from_search(self, keyword: str, search_type: str = "最新", scroll_limit: int = 5, max_targets: int = 0, should_skip_fn=None) -> list[dict]:
+    def collect_targets_from_search(self, keyword: str, search_type: str = "最新", scroll_limit: int = 5, max_targets: int = 0, should_skip_fn=None, pre_filter_fn=None) -> list[dict]:
         """
         1. 検索キーワードからターゲットをスクロール収集
         - 最新: https://x.com/search?q={keyword}&f=live
@@ -4706,6 +5395,7 @@ class XBrowserController:
         has_tried_top_fallback = False
         no_new_dom_scrolls = 0
         total_db_skipped = 0
+        total_ng_skipped = 0
 
         for scroll_idx in range(scroll_limit):
             # メインタイムライン (primaryColumn) 内のツイートのみを取得（サイドバーは完全除外）
@@ -4717,6 +5407,7 @@ class XBrowserController:
 
             skipped_filter_cnt = 0
             scroll_db_skipped = 0
+            scroll_ng_skipped = 0
             dom_before = len(seen_dom)
             for tweet in tweet_articles:
                 try:
@@ -4812,15 +5503,21 @@ class XBrowserController:
                         except Exception:
                             pass
 
-                    seen_users.add(clean_u.lower())
-                    discovered.append({
+                    cand_item = {
                         "screen_name": clean_u,
                         "tweet_url": tweet_url,
                         "display_name": disp_name,
                         "tweet_text": tweet_text,
                         "parent_tweet_text": "",
                         "is_reply": False
-                    })
+                    }
+                    if pre_filter_fn and pre_filter_fn(cand_item):
+                        scroll_ng_skipped += 1
+                        total_ng_skipped += 1
+                        continue
+
+                    seen_users.add(clean_u.lower())
+                    discovered.append(cand_item)
                     if max_targets > 0 and len(discovered) >= max_targets:
                         break
                 except Exception:
@@ -4831,6 +5528,8 @@ class XBrowserController:
                 skip_notes.append(f"リプライ/リポスト/広告 {skipped_filter_cnt}件除外")
             if scroll_db_skipped > 0:
                 skip_notes.append(f"DB登録済・不可 {scroll_db_skipped}件スキップ")
+            if scroll_ng_skipped > 0:
+                skip_notes.append(f"NGワード除外 {scroll_ng_skipped}件")
             skip_note = f" ({' / '.join(skip_notes)})" if skip_notes else ""
             print(f"   スクロール [{scroll_idx + 1}/{scroll_limit}]: 新規ターゲット {len(discovered)} 件抽出 (上から順){skip_note}")
             if max_targets > 0 and len(discovered) >= max_targets:
@@ -4938,6 +5637,7 @@ class XBrowserController:
         exclude_owner: bool = True,
         out_parent_candidates: list = None,
         include_reply_to_mentions: bool = False,
+        pre_filter_fn=None,
     ) -> list[dict]:
         """
         2. リプライURLからターゲットをスクロール収集 (例: https://x.com/tplt0rN3nM15069/with_replies)
@@ -5092,15 +5792,19 @@ class XBrowserController:
                                     scroll_db_skipped += 1
                                     total_db_skipped += 1
                                     continue
-                                seen_users.add(r_low)
-                                discovered.append({
+                                cand_item = {
                                     "screen_name": reply_u,
                                     "tweet_url": "",
                                     "display_name": "",
                                     "tweet_text": "",
                                     "parent_tweet_text": "",
                                     "is_reply": False
-                                })
+                                }
+                                if pre_filter_fn and pre_filter_fn(cand_item):
+                                    seen_db_users.add(r_low)
+                                    continue
+                                seen_users.add(r_low)
+                                discovered.append(cand_item)
                                 print(f"   💬 [返信先抽出] 元ポスト非表示/削除のため「返信先」からターゲット抽出: @{reply_u}")
                                 if max_targets > 0 and len(discovered) >= max_targets:
                                     break
@@ -5150,15 +5854,21 @@ class XBrowserController:
                     except Exception:
                         pass
 
-                    seen_users.add(clean_u.lower())
-                    discovered.append({
+                    cand_item = {
                         "screen_name": clean_u,
                         "tweet_url": tweet_url,
                         "display_name": disp_name,
                         "tweet_text": tweet_text,
                         "parent_tweet_text": root_post_text,
                         "is_reply": False if is_profile_replies else True
-                    })
+                    }
+                    if pre_filter_fn and pre_filter_fn(cand_item):
+                        seen_db_users.add(clean_u.lower())
+                        scroll_db_skipped += 1
+                        total_db_skipped += 1
+                        continue
+                    seen_users.add(clean_u.lower())
+                    discovered.append(cand_item)
                     if max_targets > 0 and len(discovered) >= max_targets:
                         break
                 except Exception:
@@ -5267,7 +5977,7 @@ class XBrowserController:
 
         return candidates
 
-    def collect_targets_from_follow(self, follow_url: str, scroll_limit: int = 5, max_targets: int = 0, should_skip_fn=None) -> list[dict]:
+    def collect_targets_from_follow(self, follow_url: str, scroll_limit: int = 5, max_targets: int = 0, should_skip_fn=None, pre_filter_fn=None) -> list[dict]:
         """
         3. フォロー・フォロワーURLからターゲットをスクロール収集 (例: https://x.com/dekasegood03/following)
         メインカラム上のユーザーセルのみを上から順に抽出
@@ -5331,23 +6041,36 @@ class XBrowserController:
                                 total_db_skipped += 1
                                 continue
                             disp_name = ""
+                            bio_snippet = ""
                             try:
                                 cell_parent = link.locator('xpath=ancestor::*[@data-testid="UserCell"]')
                                 if cell_parent.count() > 0:
                                     ctxt = cell_parent.first.inner_text().strip()
+                                    extra_lines = []
                                     for cl in ctxt.splitlines():
                                         cl = cl.strip()
-                                        if cl and not cl.startswith("@") and cl not in ["フォロー", "フォロー中", "Following", "Follow"]:
+                                        if not cl or cl.startswith("@") or cl in ["フォロー", "フォロー中", "Following", "Follow", "フォローされています", "Follows you", "Click to Follow", "Click to Unfollow"]:
+                                            continue
+                                        if not disp_name:
                                             disp_name = cl
-                                            break
+                                        else:
+                                            extra_lines.append(cl)
+                                    if extra_lines:
+                                        bio_snippet = " / ".join(extra_lines)[:240]
                             except Exception:
                                 pass
-                            seen_users.add(u_key)
-                            discovered.append({
+                            cand_item = {
                                 "screen_name": clean_u,
                                 "tweet_url": "",
-                                "display_name": disp_name
-                            })
+                                "display_name": disp_name,
+                                "profile_info": f"自己紹介: {bio_snippet}" if bio_snippet else "",
+                            }
+                            if pre_filter_fn and pre_filter_fn(cand_item):
+                                scroll_db_skipped += 1
+                                total_db_skipped += 1
+                                continue
+                            seen_users.add(u_key)
+                            discovered.append(cand_item)
                             if max_targets > 0 and len(discovered) >= max_targets:
                                 break
                     if max_targets > 0 and len(discovered) >= max_targets:
@@ -5386,7 +6109,8 @@ class XBrowserController:
         max_targets: int = 0,
         should_skip_fn=None,
         seen_dom: set = None,
-        skip_stats: dict = None
+        skip_stats: dict = None,
+        pre_filter_fn=None
     ) -> int:
         """現在表示中のメインタイムラインからツイート投稿者とツイートURLを順番に抽出して discovered に追加"""
         added_count = 0
@@ -5488,15 +6212,21 @@ class XBrowserController:
                     except Exception:
                         pass
 
-                seen.add(clean_u.lower())
-                discovered.append({
+                cand_item = {
                     "screen_name": clean_u,
                     "tweet_url": tweet_url,
                     "display_name": disp_name,
                     "tweet_text": tweet_text,
                     "parent_tweet_text": "",
                     "is_reply": False
-                })
+                }
+                if pre_filter_fn and pre_filter_fn(cand_item):
+                    if skip_stats is not None:
+                        skip_stats["ng_skipped"] = skip_stats.get("ng_skipped", 0) + 1
+                    continue
+
+                seen.add(clean_u.lower())
+                discovered.append(cand_item)
                 added_count += 1
                 if max_targets > 0 and len(discovered) >= max_targets:
                     break
@@ -5504,7 +6234,7 @@ class XBrowserController:
                 continue
         return added_count
 
-    def collect_targets_from_home(self, tab_type: str = "おすすめ", scroll_limit: int = 5, max_targets: int = 0, should_skip_fn=None) -> list[dict]:
+    def collect_targets_from_home(self, tab_type: str = "おすすめ", scroll_limit: int = 5, max_targets: int = 0, should_skip_fn=None, pre_filter_fn=None) -> list[dict]:
         """
         HOMEタイムライン (おすすめ / フォロー中) からターゲットをスクロール収集
         """
@@ -5543,7 +6273,7 @@ class XBrowserController:
         for scroll_idx in range(scroll_limit):
             dom_before = len(seen_dom)
             prev_db_skip = skip_stats["db_skipped"]
-            self._extract_tweets_from_current_timeline(page, seen, system_names, discovered, max_targets, should_skip_fn=should_skip_fn, seen_dom=seen_dom, skip_stats=skip_stats)
+            self._extract_tweets_from_current_timeline(page, seen, system_names, discovered, max_targets, should_skip_fn=should_skip_fn, seen_dom=seen_dom, skip_stats=skip_stats, pre_filter_fn=pre_filter_fn)
             scroll_db_skipped = skip_stats["db_skipped"] - prev_db_skip
             db_note = f" (DB登録済・不可 {scroll_db_skipped}件スキップ)" if scroll_db_skipped > 0 else ""
             print(f"   {tab_label}収集 [{scroll_idx + 1}/{scroll_limit}]: 新規ターゲット {len(discovered)} 件抽出{db_note}")
@@ -5569,6 +6299,7 @@ class XBrowserController:
         should_skip_fn=None,
         last_used_topic: str = "",
         out_used_topics: list = None,
+        pre_filter_fn=None,
     ) -> list[dict]:
         """
         話題・探索 (話題を検索 / ニュース / トレンド) からターゲットを収集
@@ -5798,7 +6529,7 @@ class XBrowserController:
                     for sub_scroll in range(eff_scroll_limit):
                         dom_before = len(seen_dom)
                         prev_db_skip = skip_stats.get("db_skipped", 0)
-                        self._extract_tweets_from_current_timeline(page, seen, system_names, discovered, max_targets, should_skip_fn=should_skip_fn, seen_dom=seen_dom, skip_stats=skip_stats)
+                        self._extract_tweets_from_current_timeline(page, seen, system_names, discovered, max_targets, should_skip_fn=should_skip_fn, seen_dom=seen_dom, skip_stats=skip_stats, pre_filter_fn=pre_filter_fn)
                         scroll_db_skip = skip_stats.get("db_skipped", 0) - prev_db_skip
                         db_note = f" (DB登録済・不可 {scroll_db_skip}件スキップ)" if scroll_db_skip > 0 else ""
                         print(f"   {tab_label}項目「{cand_lbl[:20]}」[{sub_scroll + 1}/{eff_scroll_limit}]: 新規 {len(discovered)}/{max_targets if max_targets > 0 else '無制限'}件{db_note}")
@@ -5854,7 +6585,7 @@ class XBrowserController:
             fb_scrolls = max(1, min(8, int(scroll_limit or 5)))
             for scroll_idx in range(fb_scrolls):
                 dom_before = len(seen_dom)
-                self._extract_tweets_from_current_timeline(page, seen, system_names, discovered, max_targets, should_skip_fn=should_skip_fn, seen_dom=seen_dom, skip_stats=skip_stats)
+                self._extract_tweets_from_current_timeline(page, seen, system_names, discovered, max_targets, should_skip_fn=should_skip_fn, seen_dom=seen_dom, skip_stats=skip_stats, pre_filter_fn=pre_filter_fn)
                 if max_targets > 0 and len(discovered) >= max_targets:
                     break
                 if page.locator('article[data-testid="tweet"]').count() == 0 and scroll_idx == 0:
@@ -5896,11 +6627,16 @@ class XBrowserController:
             self.browser = None
             self.playwright = None
             time.sleep(0.5)
-            if self.user_data_dir and self.auto_cache_cleanup:
+            if self.user_data_dir:
                 try:
-                    cleanup_profile_cache(self.user_data_dir)
+                    release_profile_session_lock(self.user_data_dir)
                 except Exception:
                     pass
+                if self.auto_cache_cleanup:
+                    try:
+                        cleanup_profile_cache(self.user_data_dir)
+                    except Exception:
+                        pass
 
     def restart_browser(self):
         """ブラウザウィンドウを一度安全に閉じて、再起動（Cookie/ログインセッション完全維持）"""

@@ -284,6 +284,9 @@ try:
         inspect_account_package,
         import_account_package,
         has_profile_active_locks,
+        normalize_target_filter_mode,
+        parse_ng_words_list,
+        _default_target_filter_settings,
     )
 except Exception:
     def is_within_active_hours(_spec: str, _now=None):
@@ -292,6 +295,24 @@ except Exception:
     inspect_account_package = None
     import_account_package = None
     has_profile_active_locks = None
+    def normalize_target_filter_mode(val: str) -> str:
+        s = str(val or "").strip().lower()
+        if "抽出" in s or s.startswith("2") or s == "extract_only":
+            return "extract_only"
+        if "判定" in s or s.startswith("1") or s == "filter_and_run":
+            return "filter_and_run"
+        return "off"
+    def parse_ng_words_list(raw: str) -> list:
+        return [w.strip() for w in re.split(r"[,、\r\n]+", str(raw or "")) if w.strip()]
+    def _default_target_filter_settings() -> dict:
+        return {
+            "mode": "off",
+            "target_condition": "",
+            "exclude_condition": "",
+            "ng_words": "",
+            "fetch_profile_and_posts": True,
+            "strict_no_fallback": True,
+        }
 
 class AppLauncherGUI:
     def get_db_dir(self) -> str:
@@ -570,7 +591,7 @@ class AppLauncherGUI:
 
         lbl_mig_hint = tk.Label(
             row3,
-            text="※ 別PC・VPS引っ越し用 (Cookie・localStorage自動復元・ログアウト防止対応)",
+            text="※ 別PC・VPS引っ越し用 (account_manifest.json ＋ profile のみ / Cookie・localStorage自動復元)",
             font=("Meiryo", 8),
             fg="#475569",
         )
@@ -601,9 +622,14 @@ class AppLauncherGUI:
         )
         self.btn_resume_inline.pack(side=tk.RIGHT, padx=4)
 
-        # 実行オプション設定行
+        # 実行オプション設定行 (2段構成で見切れゼロ)
         self.opt_box = tk.Frame(self.tab_run, padx=4, pady=2)
         self.opt_box.pack(fill=tk.X, padx=8)
+
+        opt_row1 = tk.Frame(self.opt_box)
+        opt_row1.pack(fill=tk.X, pady=(0, 2))
+        opt_row2 = tk.Frame(self.opt_box)
+        opt_row2.pack(fill=tk.X, pady=(0, 2))
 
         prefs = {}
         if load_launcher_prefs is not None:
@@ -613,20 +639,27 @@ class AppLauncherGUI:
                 prefs = {}
 
         self.var_concurrency = tk.IntVar(value=1)
-        lbl_mode = tk.Label(self.opt_box, text="🪟 窓数 (1~20窓):", font=("Meiryo", 8, "bold"), fg="#1E293B")
+        lbl_mode = tk.Label(opt_row1, text="🪟 窓数 (1~20窓):", font=("Meiryo", 8, "bold"), fg="#1E293B")
         lbl_mode.pack(side=tk.LEFT, padx=3)
-        self.cb_conc = ttk.Combobox(self.opt_box, textvariable=self.var_concurrency, values=list(range(1, 21)), width=4, state="readonly")
+        self.cb_conc = ttk.Combobox(opt_row1, textvariable=self.var_concurrency, values=list(range(1, 21)), width=4, state="readonly")
         self.cb_conc.pack(side=tk.LEFT, padx=2)
-        lbl_conc_sub = tk.Label(self.opt_box, text="窓 (1=安全ローテ, 2〜20=同時並列・待機時枠譲渡)", font=("Meiryo", 8), fg="#475569")
+        lbl_conc_sub = tk.Label(opt_row1, text="窓 (1=安全ローテ, 2〜20=同時並列・待機時枠譲渡)", font=("Meiryo", 8), fg="#475569")
         lbl_conc_sub.pack(side=tk.LEFT, padx=3)
 
-        self.var_headless = tk.BooleanVar(value=False)
-        chk_headless = tk.Checkbutton(self.opt_box, text="画面表示", variable=self.var_headless, font=("Meiryo", 8))
-        chk_headless.pack(side=tk.LEFT, padx=6)
+        self.var_show_browser = tk.BooleanVar(value=bool(prefs.get("show_browser", True)))
+        chk_show_browser = tk.Checkbutton(
+            opt_row1,
+            text="🖥️ 画面表示あり (推奨・OFFで非表示)",
+            variable=self.var_show_browser,
+            font=("Meiryo", 8, "bold"),
+            fg="#1E40AF",
+            command=self._on_toggle_show_browser,
+        )
+        chk_show_browser.pack(side=tk.LEFT, padx=6)
 
         self.var_low_spec = tk.BooleanVar(value=bool(prefs.get("low_spec_mode", False)))
         chk_low_spec = tk.Checkbutton(
-            self.opt_box,
+            opt_row1,
             text="🪶 低スペPC超軽量モード (1窓固定・省メモリ・キャッシュ自動掃除)",
             variable=self.var_low_spec,
             font=("Meiryo", 8, "bold"),
@@ -637,6 +670,56 @@ class AppLauncherGUI:
         if self.var_low_spec.get():
             self.var_concurrency.set(1)
             self.cb_conc.config(state="disabled")
+
+        # 2段目: 検知・ログアウト対策 ON/OFF 切り替え
+        lbl_guard_hdr = tk.Label(opt_row2, text="🛡️ 検知・ログアウト対策:", font=("Meiryo", 8, "bold"), fg="#334155")
+        lbl_guard_hdr.pack(side=tk.LEFT, padx=(3, 4))
+
+        self.var_simultaneous_guard = tk.BooleanVar(value=bool(prefs.get("simultaneous_guard", True)))
+        chk_sim_guard = tk.Checkbutton(
+            opt_row2,
+            text="🔒 同時稼働ガード (重複・別PC衝突防止)",
+            variable=self.var_simultaneous_guard,
+            font=("Meiryo", 8),
+            fg="#1E293B",
+            command=self._on_toggle_simultaneous_guard,
+        )
+        chk_sim_guard.pack(side=tk.LEFT, padx=4)
+
+        self.var_stealth_env_guard = tk.BooleanVar(value=bool(prefs.get("stealth_env_guard", True)))
+        chk_stealth = tk.Checkbutton(
+            opt_row2,
+            text="🕵️ ステルス/環境整合 (JST固定・画面分散・WebRTC/WebDriver保護)",
+            variable=self.var_stealth_env_guard,
+            font=("Meiryo", 8),
+            fg="#1E293B",
+            command=self._on_toggle_stealth_env_guard,
+        )
+        chk_stealth.pack(side=tk.LEFT, padx=4)
+
+        self._warmup_label_to_code = {
+            "起動時＋待機中 (推奨)": "always",
+            "起動時のみ (待機中OFF)": "startup_only",
+            "待機中のみ (＋移行直後)": "wait_only",
+            "移行直後のみ": "migration",
+            "OFF": "off",
+        }
+        self._warmup_code_to_label = {v: k for k, v in self._warmup_label_to_code.items()}
+        saved_warmup_code = str(prefs.get("startup_warmup_mode", "always") or "always").strip().lower()
+        if saved_warmup_code not in self._warmup_code_to_label:
+            saved_warmup_code = "always"
+        self.var_warmup_label = tk.StringVar(value=self._warmup_code_to_label[saved_warmup_code])
+        lbl_warmup = tk.Label(opt_row2, text="☕ ウォームアップ:", font=("Meiryo", 8, "bold"), fg="#7C2D12")
+        lbl_warmup.pack(side=tk.LEFT, padx=(8, 2))
+        self.cb_warmup = ttk.Combobox(
+            opt_row2,
+            textvariable=self.var_warmup_label,
+            values=list(self._warmup_label_to_code.keys()),
+            width=20,
+            state="readonly",
+        )
+        self.cb_warmup.pack(side=tk.LEFT, padx=2)
+        self.cb_warmup.bind("<<ComboboxSelected>>", self._on_change_warmup_mode)
 
         # リアルタイムログターミナル
         log_box = tk.LabelFrame(self.tab_run, text=" 📜 リアルタイム実行ログ (GUI表示上限自動管理・全ログはlogフォルダに保存) ", font=("Meiryo", 9, "bold"), padx=6, pady=4)
@@ -681,7 +764,7 @@ class AppLauncherGUI:
         mig_bar.pack(fill=tk.X, padx=8, pady=(0, 4))
         ttk.Button(mig_bar, text="📤 アカウント書き出し (.zip)", command=self._export_account_zip_dialog).pack(side=tk.LEFT, padx=3)
         ttk.Button(mig_bar, text="📥 アカウント取り込み (.zip)", command=self._import_account_zip_dialog).pack(side=tk.LEFT, padx=3)
-        tk.Label(mig_bar, text="※ 別PC・VPS引っ越し用 (Cookie・localStorage自動復元・ログアウト防止)", font=("Meiryo", 8), fg="#475569").pack(side=tk.LEFT, padx=6)
+        tk.Label(mig_bar, text="※ 別PC・VPS引っ越し用 (account_manifest.json ＋ profile のみ / Cookie・localStorage自動復元)", font=("Meiryo", 8), fg="#475569").pack(side=tk.LEFT, padx=6)
 
         cols = ("アカウントID", "アカウントPW", "auth_token状態", "DMパスコード", "動作設定Excel", "稼働時間帯", "稼働状態", "設定モード", "ターゲット件数", "DM実行", "いいね実行", "フォロー実行", "リプライ実行", "引用RT実行")
         self.tree_acc = ttk.Treeview(self.tab_accounts, columns=cols, show="headings", height=8)
@@ -704,6 +787,52 @@ class AppLauncherGUI:
         self.tree_acc.pack(fill=tk.BOTH, expand=True, padx=8, pady=4)
         self.tree_acc.bind("<Double-1>", lambda e: self._set_passcode_dialog())
 
+    def _on_toggle_show_browser(self):
+        enabled = bool(self.var_show_browser.get())
+        if enabled:
+            self.log("🖥️ 【画面表示 ON (推奨)】 通常ウィンドウで起動します（Bot検知回避に有効）。", tag="INFO")
+        else:
+            self.log("👻 【画面表示 OFF (ヘッドレス起動)】 画面非表示モードに切り替えました（※検知リスクが上がるため注意してください）。", tag="WARN")
+        if save_launcher_prefs is not None:
+            try:
+                save_launcher_prefs(self.base_dir, {"show_browser": enabled})
+            except Exception:
+                pass
+
+    def _on_toggle_simultaneous_guard(self):
+        enabled = bool(self.var_simultaneous_guard.get())
+        if enabled:
+            self.log("🔒 【同時稼働ガード ON】 同一アカウントの重複起動・別PC衝突を自動ブロックします。", tag="INFO")
+        else:
+            self.log("⚠️ 【同時稼働ガード OFF】 排他ロックチェックを無効化しました（複数環境での同時起動に注意してください）。", tag="WARN")
+        if save_launcher_prefs is not None:
+            try:
+                save_launcher_prefs(self.base_dir, {"simultaneous_guard": enabled})
+            except Exception:
+                pass
+
+    def _on_toggle_stealth_env_guard(self):
+        enabled = bool(self.var_stealth_env_guard.get())
+        if enabled:
+            self.log("🕵️ 【ステルス/環境整合 ON】 Asia/Tokyo固定・アカウント別画面サイズ分散・WebRTC漏洩防止・WebDriver隠蔽を有効化しました。", tag="INFO")
+        else:
+            self.log("ℹ️ 【ステルス/環境整合 OFF】 環境整合・JSステルス補強を無効化しました。", tag="INFO")
+        if save_launcher_prefs is not None:
+            try:
+                save_launcher_prefs(self.base_dir, {"stealth_env_guard": enabled})
+            except Exception:
+                pass
+
+    def _on_change_warmup_mode(self, _event=None):
+        lbl = self.var_warmup_label.get()
+        code = self._warmup_label_to_code.get(lbl, "always")
+        self.log(f"☕ 【ウォームアップ設定切替】 『{lbl}』に設定しました（ランダムインターバル待機中のタイムライン閲覧を含みます）。", tag="INFO")
+        if save_launcher_prefs is not None:
+            try:
+                save_launcher_prefs(self.base_dir, {"startup_warmup_mode": code})
+            except Exception:
+                pass
+
     def _on_toggle_low_spec(self):
         enabled = bool(self.var_low_spec.get())
         if enabled:
@@ -712,7 +841,7 @@ class AppLauncherGUI:
             self.log("🪶 【低スペPC超軽量モード ON】 1窓固定・軽量Chromiumフラグ・キャッシュ自動掃除・60秒以上待機時ブラウザ自動終了を有効化しました。", tag="INFO")
         else:
             self.cb_conc.config(state="readonly")
-            self.log("ℹ️ 【低スペPC超軽量モード OFF】 通常モードに戻しました。", tag="INFO")
+            self.log("ℹ️ 【低スペPC超軽量モード OFF】 通常Chrome環境に戻しました（重要アカウント・移行直後はOFF推奨）。", tag="INFO")
         if save_launcher_prefs is not None:
             try:
                 save_launcher_prefs(self.base_dir, {"low_spec_mode": enabled})
@@ -967,9 +1096,8 @@ class AppLauncherGUI:
                 if res["has_portable_session"]
                 else "⚠️ 未生成（別PCで再ログイン防止のため、1度ツール/編集ブラウザでログイン確認後の書き出しを推奨）"
             )
-            data_disp = ", ".join(res["data_files"]) if res["data_files"] else "なし"
             self.log(
-                f"📤 【アカウント書き出し完了】 @{res['clean_id']} -> {os.path.basename(dest_zip)} ({size_mb:.2f} MB / Cookie:{res['cookie_count']}件)",
+                f"📤 【アカウント書き出し完了】 @{res['clean_id']} -> {os.path.basename(dest_zip)} ({size_mb:.2f} MB / Cookie:{res['cookie_count']}件 / account_manifest.json + profile)",
                 tag="SUCCESS",
             )
             messagebox.showinfo(
@@ -977,9 +1105,9 @@ class AppLauncherGUI:
                 f"アカウント: @{res['clean_id']}\n"
                 f"保存先: {res['zip_path']}\n"
                 f"ZIPサイズ: {size_mb:.2f} MB\n\n"
+                f"書き出し内容: account_manifest.json ＋ profile のみ\n"
                 f"ポータブルセッション: {ps_msg}\n"
-                f"プロファイルファイル: {res['profile_file_count']}件（キャッシュ・ロック除外済み）\n"
-                f"同梱データ: {data_disp}",
+                f"プロファイルファイル: {res['profile_file_count']}件（キャッシュ・ロック除外済み）",
                 parent=self.root,
             )
         except Exception as e:
@@ -1030,24 +1158,19 @@ class AppLauncherGUI:
             if preview["has_portable_session"]
             else "⚠️ なし (portable_session.json 未同梱)"
         )
-        data_txt = ", ".join(preview["data_files"]) if preview["data_files"] else "なし"
         conflicts = preview.get("conflicts", {})
         conflict_list = []
         if conflicts.get("existing_profile"):
             conflict_list.append("ブラウザプロファイル")
         if conflicts.get("existing_account_row"):
             conflict_list.append("アカウント情報.xlsxの行")
-        if conflicts.get("existing_excel"):
-            conflict_list.append("個別Excelファイル")
-        if conflicts.get("existing_db"):
-            conflict_list.append("送信履歴DB")
 
         details = [
             f"アカウントID: @{preview['clean_id']}  (元設定: {preview['account_id']})",
             f"書き出し日時: {preview['exported_at'] or '不明'}  /  元環境: {preview['source_hostname'] or '不明'}",
+            "取り込み対象: account_manifest.json ＋ profile のみ",
             f"ポータブルセッション: {ps_txt}",
             f"プロファイル同梱数: {preview['profile_entries']} ファイル",
-            f"同梱データファイル: {data_txt}",
             f"設定行データ: {'あり (アカウント情報.xlsxへUpsert)' if preview['has_account_row'] else 'IDのみ追加'}  /  DMパスコード: {'あり' if preview['has_passcode'] else 'なし'}",
             "",
             "※ 取り込み時に旧PCのDPAPI Cookiesとロックファイルは自動除去され、",
@@ -1064,7 +1187,7 @@ class AppLauncherGUI:
         var_overwrite = tk.BooleanVar(value=True)
         tk.Checkbutton(
             dlg,
-            text="既存アカウントのプロファイル・Excel行・DBがある場合は上書き更新する（推奨）",
+            text="既存アカウントのプロファイル・アカウント情報.xlsxの行がある場合は上書き更新する（推奨）",
             variable=var_overwrite,
             font=("Meiryo", 9, "bold" if conflict_list else "normal"),
             fg="#B45309" if conflict_list else "#1E293B",
@@ -1110,26 +1233,26 @@ class AppLauncherGUI:
                 "no_data": "変更なし",
             }
             upsert_lbl = upsert_map.get(res["excel_upsert_status"], res["excel_upsert_status"])
-            data_disp = ", ".join(res["data_files_restored"]) if res["data_files_restored"] else "なし"
             ps_disp = (
                 f"✅ 復元待機 (Cookie {res['cookie_count']}件 / localStorage {res['origin_count']}サイト)"
                 if res["has_portable_session"]
                 else "⚠️ なし"
             )
             self.log(
-                f"📥 【アカウント取り込み完了】 @{res['clean_id']} (Excel:{upsert_lbl} / Profile:{res['profile_files_restored']}件 / 再バインド予約:{'ON' if res['rebind_scheduled'] else 'OFF'})",
+                f"📥 【アカウント取り込み完了】 @{res['clean_id']} (account_manifest.json + profile / Excel:{upsert_lbl} / Profile:{res['profile_files_restored']}件 / 再バインド予約:{'ON' if res['rebind_scheduled'] else 'OFF'})",
                 tag="SUCCESS",
             )
             messagebox.showinfo(
                 "📥 アカウント取り込み完了",
                 f"アカウント @{res['clean_id']} の取り込みが完了しました！\n\n"
+                f"・取り込み対象: account_manifest.json ＋ profile のみ\n"
                 f"・ポータブルセッション: {ps_disp}\n"
                 f"・自動再バインド予約: {'✅ 設定済み (.portable_needs_rebind)' if res['rebind_scheduled'] else '未設定'}\n"
+                f"・初回ウォームアップ予約: {'✅ 設定済み (.portable_needs_warmup)' if res.get('warmup_scheduled') else '未設定'}\n"
                 f"・プロファイル復元: {res['profile_files_restored']}件 (旧DPAPI削除: {res['dpapi_removed_count']}件)\n"
                 f"・アカウント情報.xlsx: {upsert_lbl}\n"
-                f"・復元データファイル: {data_disp}\n"
                 f"・DMパスコード復元: {'あり' if res['passcode_restored'] else 'なし'}\n\n"
-                "※ 次回このアカウントでブラウザを起動すると、新しいPC/VPS向けにCookieとlocalStorageが自動復元・再保存されます。",
+                "※ 次回このアカウントでブラウザを起動すると、新しいPC/VPS向けにCookieとlocalStorageが自動復元・再保存され、初回ウォームアップが実行されます。",
                 parent=self.root,
             )
         except Exception as e:
@@ -1218,6 +1341,54 @@ class AppLauncherGUI:
                 )
                 btn.pack(side=tk.LEFT, padx=1)
                 self._ft_mode_buttons[kind_key][m_key] = btn
+
+        tf_panel = tk.LabelFrame(
+            frame_msg,
+            text=" 🎯 ターゲット自動選別・AIフィルタ（ボタンで切替 → 即Excel保存） ",
+            font=("Meiryo", 8, "bold"),
+            padx=8,
+            pady=6,
+            bg="#EFF6FF",
+            fg="#1E3A8A",
+        )
+        tf_panel.pack(fill=tk.X, padx=6, pady=(0, 4))
+
+        tf_top = tk.Frame(tf_panel, bg="#EFF6FF")
+        tf_top.pack(fill=tk.X)
+
+        tf_btn_grp = tk.Frame(tf_top, bg="#FFFFFF", bd=1, relief=tk.SOLID, padx=6, pady=3)
+        tf_btn_grp.pack(side=tk.LEFT, padx=(0, 8))
+        tk.Label(tf_btn_grp, text="選別モード:", font=("Meiryo", 8, "bold"), bg="#FFFFFF", fg="#334155").pack(side=tk.LEFT, padx=(0, 4))
+        self._tf_mode_buttons = {}
+        for m_val, m_lbl in [("off", "0: OFF"), ("filter_and_run", "1: 判定して実行"), ("extract_only", "2: 合格者抽出のみ")]:
+            btn = tk.Button(
+                tf_btn_grp,
+                text=m_lbl,
+                font=("Meiryo", 8, "bold"),
+                padx=8,
+                pady=2,
+                relief=tk.FLAT,
+                cursor="hand2",
+                command=lambda mv=m_val: self._set_target_filter_mode_from_gui(mv),
+            )
+            btn.pack(side=tk.LEFT, padx=1)
+            self._tf_mode_buttons[m_val] = btn
+
+        ttk.Button(
+            tf_top,
+            text="✏️ 条件・NGワード編集",
+            command=self._open_target_filter_editor,
+        ).pack(side=tk.LEFT, padx=4)
+
+        self._lbl_tf_summary = tk.Label(
+            tf_panel,
+            text="選別状態: 読込中...",
+            font=("Meiryo", 8),
+            bg="#EFF6FF",
+            fg="#1E293B",
+            anchor="w",
+        )
+        self._lbl_tf_summary.pack(fill=tk.X, pady=(4, 0))
 
         self.txt_messages = scrolledtext.ScrolledText(frame_msg, wrap=tk.WORD, font=("Meiryo", 9))
         self.txt_messages.pack(fill=tk.BOTH, expand=True)
@@ -1664,9 +1835,19 @@ class AppLauncherGUI:
         p_eng = preview_acc_set.get("ai_engine", "gemini")
         p_mod = str(preview_acc_set.get("ai_model", "") or "").strip()
         p_fb = str(preview_acc_set.get("ai_fallback_models", "") or "").strip()
+        self.current_target_filter_cfg = preview_acc_set.get("target_filter") or _default_target_filter_settings()
+        tf_m = normalize_target_filter_mode(self.current_target_filter_cfg.get("mode", "off"))
+        tf_lbl_map = {"off": "0=OFF", "filter_and_run": "1=判定して実行", "extract_only": "2=合格者抽出のみ"}
+        tf_ng_cnt = len(parse_ng_words_list(self.current_target_filter_cfg.get("ng_words", "")))
         self.txt_messages.delete("1.0", tk.END)
         self.txt_messages.insert(tk.END, f"=== 🤖 AIプロンプト ({self.current_target_file_name}) ===\n")
-        self.txt_messages.insert(tk.END, f"AIエンジン: {p_eng} | 固定モデル: {p_mod or '(空欄: 既定自動)'} | 自動切替: {p_fb or '自動'}\n\n")
+        self.txt_messages.insert(tk.END, f"AIエンジン: {p_eng} | 固定モデル: {p_mod or '(空欄: 既定自動)'} | 自動切替: {p_fb or '自動'}\n")
+        self.txt_messages.insert(
+            tk.END,
+            f"🎯 ターゲット自動選別: {tf_lbl_map.get(tf_m, tf_m)} | NGワード: {tf_ng_cnt}個 | プロフ+直近3件: {'ON' if self.current_target_filter_cfg.get('fetch_profile_and_posts', True) else 'OFF'} | 誤爆防止(テンプレ非送信): {'ON' if self.current_target_filter_cfg.get('strict_no_fallback', True) else 'OFF'}\n"
+            f"   ・狙いたい条件: {self.current_target_filter_cfg.get('target_condition', '')}\n"
+            f"   ・除外したい条件: {self.current_target_filter_cfg.get('exclude_condition', '')}\n\n"
+        )
 
         def _render_gui_prompt_block(title: str, cfg: dict, mode_kind: str):
             self.txt_messages.insert(tk.END, f"--- {title} ---\n")
@@ -1712,6 +1893,7 @@ class AppLauncherGUI:
         _render_gui_prompt_block("💬 リプライ用プロンプト (AIプロンプト_リプライ)", self.ai_prompt_config, "reply")
         _render_gui_prompt_block("🔁 引用リツイート用プロンプト (AIプロンプト_引用リツイート)", self.quote_ai_prompt_config, "quote")
         self._refresh_fixed_text_buttons()
+        self._refresh_target_filter_controls()
         self.txt_messages.insert(tk.END, "\n=== ✉️ DM内容テンプレート ===\n")
         for i, dm in enumerate(self.dm_templates, 1):
             self.txt_messages.insert(tk.END, f"[{i}] {dm}\n")
@@ -1858,6 +2040,132 @@ class AppLauncherGUI:
             )
         except Exception as e:
             messagebox.showerror("保存エラー", f"固定文章モードの保存に失敗しました:\n{e}", parent=self.root)
+
+    def _refresh_target_filter_controls(self):
+        cfg = getattr(self, "current_target_filter_cfg", None) or _default_target_filter_settings()
+        cur_mode = normalize_target_filter_mode(cfg.get("mode", "off"))
+        if hasattr(self, "_tf_mode_buttons"):
+            for m_val, btn in self._tf_mode_buttons.items():
+                is_active = (m_val == cur_mode)
+                if is_active:
+                    bg = "#334155" if m_val == "off" else ("#0D9488" if m_val == "extract_only" else "#2563EB")
+                    fg = "#FFFFFF"
+                else:
+                    bg = "#F1F5F9"
+                    fg = "#475569"
+                btn.config(bg=bg, fg=fg, activebackground=bg, activeforeground=fg)
+        if hasattr(self, "_lbl_tf_summary"):
+            ng_cnt = len(parse_ng_words_list(cfg.get("ng_words", "")))
+            prof_lbl = "ON" if cfg.get("fetch_profile_and_posts", True) else "OFF"
+            strict_lbl = "ON" if cfg.get("strict_no_fallback", True) else "OFF"
+            tgt_snip = str(cfg.get("target_condition") or "").replace("\n", " ")[:36]
+            if len(str(cfg.get("target_condition") or "")) > 36:
+                tgt_snip += "..."
+            self._lbl_tf_summary.config(
+                text=f"狙い: 「{tgt_snip or '未設定'}」 | NGワード: {ng_cnt}個 | プロフ+直近3件: {prof_lbl} | 誤爆防止(テンプレ非送信): {strict_lbl}"
+            )
+
+    def _set_target_filter_mode_from_gui(self, mode_val: str):
+        target_path = getattr(self, "current_target_file", "")
+        if not target_path or not os.path.exists(target_path):
+            messagebox.showwarning("ファイル未検出", "対象の設定Excelファイルが見つかりませんでした。", parent=self.root)
+            return
+        excel_val_map = {
+            "off": "0=OFF",
+            "filter_and_run": "1=判定して実行",
+            "extract_only": "2=合格者抽出のみ",
+        }
+        norm_m = normalize_target_filter_mode(mode_val)
+        excel_val = excel_val_map.get(norm_m, "0=OFF")
+        try:
+            ok = self.config_mgr.save_target_filter_settings(target_path, {"mode": excel_val})
+            if not ok:
+                messagebox.showerror(
+                    "保存エラー",
+                    f"「{os.path.basename(target_path)}」がExcel等で開かれているため保存できませんでした。\nExcelを閉じてからもう一度お試しください。",
+                    parent=self.root,
+                )
+                return
+            self.log(f"🎯 【ターゲット自動選別 切替】 {os.path.basename(target_path)} → 「{excel_val}」に保存しました。", tag="SUCCESS")
+            self.reload_all_configs()
+        except Exception as e:
+            messagebox.showerror("保存エラー", f"ターゲット選別設定の保存に失敗しました:\n{e}", parent=self.root)
+
+    def _open_target_filter_editor(self):
+        target_path = getattr(self, "current_target_file", "")
+        if not target_path or not os.path.exists(target_path):
+            messagebox.showwarning("ファイル未検出", "対象の設定Excelファイルが見つかりませんでした。", parent=self.root)
+            return
+        cfg = dict(getattr(self, "current_target_filter_cfg", None) or _default_target_filter_settings())
+        dlg = tk.Toplevel(self.root)
+        dlg.title(f"🎯 ターゲット自動選別・AIフィルタ編集 ({os.path.basename(target_path)})")
+        dlg.geometry("680x540")
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        frm = tk.Frame(dlg, padx=14, pady=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(frm, text="選別モード:", font=("Meiryo", 9, "bold")).pack(anchor="w")
+        mode_var = tk.StringVar(value=normalize_target_filter_mode(cfg.get("mode", "off")))
+        mode_row = tk.Frame(frm)
+        mode_row.pack(fill=tk.X, pady=(2, 8))
+        for mv, ml in [
+            ("off", "0=OFF（選別なし）"),
+            ("filter_and_run", "1=判定して実行（合格者のみ送信・反応）"),
+            ("extract_only", "2=合格者抽出のみ（ターゲット履歴に未送信保存）"),
+        ]:
+            ttk.Radiobutton(mode_row, text=ml, value=mv, variable=mode_var).pack(anchor="w", pady=1)
+
+        tk.Label(frm, text="狙いたい人（合格条件）:", font=("Meiryo", 9, "bold")).pack(anchor="w", pady=(4, 2))
+        txt_tgt = scrolledtext.ScrolledText(frm, height=4, wrap=tk.WORD, font=("Meiryo", 9))
+        txt_tgt.pack(fill=tk.X)
+        txt_tgt.insert("1.0", str(cfg.get("target_condition") or ""))
+
+        tk.Label(frm, text="除外したい人（NG条件）:", font=("Meiryo", 9, "bold")).pack(anchor="w", pady=(8, 2))
+        txt_exc = scrolledtext.ScrolledText(frm, height=4, wrap=tk.WORD, font=("Meiryo", 9))
+        txt_exc.pack(fill=tk.X)
+        txt_exc.insert("1.0", str(cfg.get("exclude_condition") or ""))
+
+        tk.Label(frm, text="即除外NGワード（カンマ区切り / 0秒無料ブロック）:", font=("Meiryo", 9, "bold")).pack(anchor="w", pady=(8, 2))
+        txt_ng = scrolledtext.ScrolledText(frm, height=3, wrap=tk.WORD, font=("Meiryo", 9))
+        txt_ng.pack(fill=tk.X)
+        txt_ng.insert("1.0", str(cfg.get("ng_words") or ""))
+
+        chk_row = tk.Frame(frm)
+        chk_row.pack(fill=tk.X, pady=(10, 6))
+        var_prof = tk.BooleanVar(value=bool(cfg.get("fetch_profile_and_posts", True)))
+        var_strict = tk.BooleanVar(value=bool(cfg.get("strict_no_fallback", True)))
+        ttk.Checkbutton(chk_row, text="プロフィール欄＋直近ポスト3件を取得してAI判定する（推奨）", variable=var_prof).pack(anchor="w")
+        ttk.Checkbutton(chk_row, text="誤爆防止: AI失敗・判定不明時は定型テンプレート送信せず安全スキップ（推奨）", variable=var_strict).pack(anchor="w")
+
+        btn_row = tk.Frame(frm)
+        btn_row.pack(fill=tk.X, pady=(10, 0))
+
+        def _on_save():
+            excel_mode = {"off": "0=OFF", "filter_and_run": "1=判定して実行", "extract_only": "2=合格者抽出のみ"}.get(mode_var.get(), "0=OFF")
+            patch = {
+                "mode": excel_mode,
+                "target_condition": txt_tgt.get("1.0", tk.END).strip(),
+                "exclude_condition": txt_exc.get("1.0", tk.END).strip(),
+                "ng_words": txt_ng.get("1.0", tk.END).strip(),
+                "fetch_profile_and_posts": bool(var_prof.get()),
+                "strict_no_fallback": bool(var_strict.get()),
+            }
+            ok = self.config_mgr.save_target_filter_settings(target_path, patch)
+            if not ok:
+                messagebox.showerror(
+                    "保存エラー",
+                    f"「{os.path.basename(target_path)}」が開かれているため保存できませんでした。Excelを閉じてから再実行してください。",
+                    parent=dlg,
+                )
+                return
+            dlg.destroy()
+            self.log(f"🎯 【ターゲット自動選別 条件更新】 {os.path.basename(target_path)} ({excel_mode}) を保存しました。", tag="SUCCESS")
+            self.reload_all_configs()
+
+        ttk.Button(btn_row, text="💾 Excelに保存", command=_on_save).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(btn_row, text="キャンセル", command=dlg.destroy).pack(side=tk.RIGHT, padx=4)
 
     def _reload_db(self):
         for item in self.tree_db.get_children():
@@ -2059,12 +2367,21 @@ class AppLauncherGUI:
                         pass
 
                 low_spec_enabled = bool(getattr(self, "var_low_spec", tk.BooleanVar(value=False)).get())
+                show_browser = bool(getattr(self, "var_show_browser", tk.BooleanVar(value=True)).get())
+                simultaneous_guard = bool(getattr(self, "var_simultaneous_guard", tk.BooleanVar(value=True)).get())
+                stealth_env_guard = bool(getattr(self, "var_stealth_env_guard", tk.BooleanVar(value=True)).get())
+                warmup_lbl = getattr(self, "var_warmup_label", tk.StringVar(value="起動時＋待機中 (推奨)")).get()
+                warmup_code = getattr(self, "_warmup_label_to_code", {}).get(warmup_lbl, "always")
                 env = os.environ.copy()
                 env["PYTHONIOENCODING"] = "utf-8"
                 env["PYTHONUTF8"] = "1"
                 env["LAUNCHER_PID"] = str(os.getpid())
                 env["X_AUTO_DM_BASE_DIR"] = self.base_dir
                 env["TOOL_LOW_SPEC_MODE"] = "1" if low_spec_enabled else "0"
+                env["TOOL_HEADLESS"] = "0" if show_browser else "1"
+                env["TOOL_SIMULTANEOUS_GUARD"] = "1" if simultaneous_guard else "0"
+                env["TOOL_STEALTH_ENV_GUARD"] = "1" if stealth_env_guard else "0"
+                env["TOOL_STARTUP_WARMUP_MODE"] = warmup_code
                 env["TOOL_MAX_CONCURRENT"] = "1" if low_spec_enabled else str(getattr(self, "var_concurrency", tk.IntVar(value=1)).get())
                 
                 # 他PC実行（PyInstaller EXE化環境）自動判定

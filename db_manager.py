@@ -1094,10 +1094,17 @@ class DatabaseManager:
 
 
 def load_launcher_prefs(base_dir: str) -> dict:
-    """GUIランチャーのユーザー設定（低スペPC超軽量モード等）を読込"""
+    """GUIランチャーのユーザー設定（低スペPC超軽量モード・検知対策トグル等）を読込"""
     db_dir = get_db_dir(base_dir)
     pref_file = os.path.join(db_dir, "launcher_prefs.json")
-    defaults = {"low_spec_mode": False, "max_concurrent": 1}
+    defaults = {
+        "low_spec_mode": False,
+        "max_concurrent": 1,
+        "show_browser": True,
+        "simultaneous_guard": True,
+        "startup_warmup_mode": "always",
+        "stealth_env_guard": True,
+    }
     if os.path.exists(pref_file):
         try:
             with open(pref_file, "r", encoding="utf-8") as f:

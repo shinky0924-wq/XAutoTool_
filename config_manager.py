@@ -76,7 +76,7 @@ def is_placeholder_target(val: str) -> bool:
     return bool(re.match(r'^(?:sample_user|sample_account|dummy_user|example_user|test_user)(?:_\d+|\d+)?$', clean))
 
 
-_FULLWIDTH_TRANS = str.maketrans("０１２３４５６７８９：；〜～−‐—－、／", "0123456789:;------,/")
+_FULLWIDTH_TRANS = str.maketrans("０１２３４５６７８９：；〜～−‐—－、／．", "0123456789:;------,/.")
 
 
 def parse_active_hours_spec(spec: str) -> list[tuple[int, int]]:
@@ -207,6 +207,145 @@ def _default_auto_delete_settings() -> dict:
         "reply": {"enabled": False, "min_delay": 120.0, "max_delay": 360.0, "unit": "分", "min_seconds": 7200.0, "max_seconds": 21600.0, "max_per_run": 10},
         "quote": {"enabled": False, "min_delay": 120.0, "max_delay": 360.0, "unit": "分", "min_seconds": 7200.0, "max_seconds": 21600.0, "max_per_run": 10},
     }
+
+
+def _default_target_filter_settings() -> dict:
+    return {
+        "mode": "off",
+        "target_condition": "現在、夜職・風俗・出稼ぎ・移籍などの仕事先や在籍先を探している、または働くことを検討・相談している女性本人のアカウント",
+        "exclude_condition": "店舗公式アカウント、出勤・待機・写メ日記の宣伝、在籍紹介・スカウト・求人仲介・紹介業者、男性客・体験談レポ・口コミアカウント、業者Bot、仕事探しと無関係な雑談、女性本人か判断できないアカウント",
+        "ng_words": "本日出勤,出勤情報,写メ日記,ご予約,満枠,無料案内所,案内所,在籍嬢,女の子募集,ボーイ募集,スタッフ募集,スカウト,紹介できます,体験談,客レポ,店レポ,風俗レポ,裏垢男子",
+        "fetch_profile_and_posts": True,
+        "strict_no_fallback": True,
+    }
+
+
+def _default_anti_detection_settings() -> dict:
+    return {
+        "show_browser": None,        # None=GUI連動 / True=1=ON(表示) / False=0=OFF(非表示)
+        "simultaneous_guard": None,  # None=GUI連動 / True=1=ON / False=0=OFF
+        "stealth_env_guard": None,   # None=GUI連動 / True=1=ON / False=0=OFF
+        "startup_warmup": None,      # None=未指定 / True=1=ON(起動時ウォームアップ) / False=0=OFF
+        "wait_warmup": None,         # None=未指定 / True=1=ON(待機中ウォームアップ) / False=0=OFF
+        "warmup_mode": "",           # ""=GUI連動 / "always" / "startup_only" / "wait_only" / "migration" / "off"
+    }
+
+
+def _default_ai_output_ng_words() -> list[dict]:
+    return [
+        {"phrase": "この投稿者に向けて", "enabled": True, "note": "AI作成拒否の定型前置き"},
+        {"phrase": "作成することはできません", "enabled": True, "note": "AI作成拒否文"},
+        {"phrase": "できかねます", "enabled": True, "note": "AI拒否表現"},
+        {"phrase": "成人確認を徹底し", "enabled": True, "note": "AI倫理ガイドライン定型文"},
+        {"phrase": "法令順守について事実だけを明示", "enabled": True, "note": "AI倫理ガイドライン定型文"},
+        {"phrase": "お応えできません", "enabled": True, "note": "AIリクエスト拒否"},
+        {"phrase": "控えさせていただきます", "enabled": True, "note": "AI作成拒否表現"},
+        {"phrase": "ポリシーに反する", "enabled": True, "note": "AIポリシー違反警告"},
+        {"phrase": "ガイドラインに違反", "enabled": True, "note": "AIガイドライン警告"},
+        {"phrase": "I cannot create", "enabled": True, "note": "英語AI作成拒否"},
+        {"phrase": "I'm sorry, but", "enabled": True, "note": "英語AI拒否前置き"},
+    ]
+
+
+def _default_skip_behavior_settings() -> dict:
+    return {
+        "retry_same_ai_enabled": True,       # 生成不可時・同一AI再試行 (True=1=ON / False=0=OFF)
+        "retry_same_ai_count": 3,            # 同一AI再試行回数(回)
+        "skip_wait_min_minutes": 0.0,        # スキップ時待機時間最小(分)
+        "skip_wait_max_minutes": 0.0,        # スキップ時待機時間最大(分)
+        "record_db_on_skip": False,          # スキップ時DB登録 (False=0=OFF / True=1=ON)
+        "ai_output_ng_check_enabled": True,  # AI出力NG語句チェック (True=1=ON / False=0=OFF)
+    }
+
+
+def _parse_float_minutes(val_raw, default_val: float = 0.0) -> float:
+    raw = str(val_raw if val_raw is not None else "").translate(_FULLWIDTH_TRANS).strip()
+    if not raw:
+        return max(0.0, float(default_val))
+    low = raw.lower()
+    if low in ("off", "none", "なし", "待機なし", "無効"):
+        return 0.0
+    m = re.search(r'(\d+(?:\.\d+)?)', raw)
+    if not m:
+        return max(0.0, float(default_val))
+    try:
+        num = float(m.group(1))
+    except Exception:
+        return max(0.0, float(default_val))
+    if "秒" in low or re.search(r'(?:sec|s)\b', low):
+        return max(0.0, num / 60.0)
+    if "時間" in low or re.search(r'(?:hour|hrs|hr|h)\b', low):
+        return max(0.0, num * 60.0)
+    return max(0.0, num)
+
+
+def normalize_tri_state_bool(val, invert: bool = False):
+    """GUI連動(None) / 有効(True) / 無効(False) を柔軟にパース"""
+    if val is None:
+        return None
+    s = str(val).translate(_FULLWIDTH_TRANS).strip()
+    if not s:
+        return None
+    sc = s.replace(" ", "").replace("　", "").replace("_", "").lower()
+    if sc in ("gui連動", "gui", "auto", "連動", "既定", "デフォルト", "default", "-"):
+        return None
+    res_b = None
+    if sc.startswith("0") or sc in ("off", "false", "no", "n", "無効", "非表示", "なし", "ヘッドレス", "headless", "×"):
+        res_b = False
+    elif sc.startswith("1") or sc in ("on", "true", "yes", "y", "有効", "表示", "実行", "あり", "○", "〇", "o"):
+        res_b = True
+    if res_b is None:
+        return None
+    return (not res_b) if invert else res_b
+
+
+def normalize_warmup_mode_excel(val) -> str:
+    """ウォームアップ設定値を正規化 (""=GUI連動 / "always" / "startup_only" / "wait_only" / "migration" / "off")"""
+    if val is None:
+        return ""
+    s = str(val).translate(_FULLWIDTH_TRANS).strip()
+    if not s:
+        return ""
+    sc = s.replace(" ", "").replace("　", "").replace("_", "").lower()
+    if sc in ("gui連動", "gui", "auto", "連動", "既定", "デフォルト", "default", "-"):
+        return ""
+    if sc.startswith("0") or sc in ("off", "false", "no", "無効", "なし", "しない"):
+        return "off"
+    if any(k in sc for k in ("起動時のみ", "startuponly", "startup_only")) or sc == "startup":
+        return "startup_only"
+    if any(k in sc for k in ("待機中のみ", "waitonly", "wait_only")) or sc in ("wait", "待機中", "2"):
+        return "wait_only"
+    if any(k in sc for k in ("移行直後", "移行時", "migration", "rebind")) or sc == "3":
+        return "migration"
+    if any(k in sc for k in ("起動時", "毎回", "always")) or sc.startswith("1") or sc in ("on", "true", "yes", "有効"):
+        return "always"
+    return ""
+
+
+def normalize_target_filter_mode(val: str) -> str:
+    s = str(val if val is not None else "").translate(_FULLWIDTH_TRANS).strip().lower()
+    sc = s.replace(" ", "").replace("　", "").replace("_", "")
+    if not sc or sc.startswith("0") or sc in ("off", "none", "false", "なし", "無効", "通常"):
+        return "off"
+    if sc.startswith("2") or any(k in sc for k in ("抽出", "保存のみ", "リスト化", "extract")):
+        return "extract_only"
+    if sc.startswith("1") or any(k in sc for k in ("判定して実行", "選別", "フィルタ", "on", "true", "yes", "有効", "実行", "filter")):
+        return "filter_and_run"
+    return "off"
+
+
+def parse_ng_words_list(raw_words: str) -> list[str]:
+    raw = str(raw_words or "").strip()
+    if not raw or raw.lower() in ("off", "none", "false", "0", "なし", "無効"):
+        return []
+    seen = set()
+    out = []
+    for tok in re.split(r"[,、\r\n]+", raw):
+        w = tok.strip()
+        if w and w.lower() not in seen:
+            seen.add(w.lower())
+            out.append(w)
+    return out
 
 
 class ConfigManager:
@@ -455,7 +594,7 @@ class ConfigManager:
             "target_count": 15,
             "reply_url_loop_limit": 0,
             "reply_parent_hop_limit": 15,
-            "ai_engine": "gemini",
+            "ai_engine": "duckai",
             "ai_model": "",
             "ai_fallback_models": "",
             "ai_dedicated_window": True,
@@ -474,6 +613,10 @@ class ConfigManager:
                 "quote_ai": {"enabled": False, "mode": "ニュース,トレンド", "min_interval": 300.0, "max_interval": 900.0, "min_batch": 1, "max_batch": 3, "ai_gen": True, "like_enabled": False, "follow_enabled": False},
             },
             "auto_delete": _default_auto_delete_settings(),
+            "target_filter": _default_target_filter_settings(),
+            "anti_detection": _default_anti_detection_settings(),
+            "skip_behavior": _default_skip_behavior_settings(),
+            "ai_output_ng_words": [],
         }
 
         # 1. fallback_acc から初期ロード (互換性)
@@ -520,6 +663,17 @@ class ConfigManager:
 
         # 2. アカウント専用Excel (例: wqwq1320.xlsx) の「動作設定」シートから優先読込
         found_auto_delete_section = False
+        found_target_filter_section = False
+        found_anti_detection_section = False
+        found_startup_warmup_row = False
+        found_wait_warmup_row = False
+        found_skip_behavior_section = False
+        found_skip_retry_enabled_row = False
+        found_skip_retry_count_row = False
+        found_skip_wait_min_row = False
+        found_skip_wait_max_row = False
+        found_skip_db_row = False
+        found_skip_ng_check_row = False
         if target_path and os.path.exists(target_path):
             try:
                 wb = self._safe_load_workbook(target_path, read_only=True)
@@ -539,6 +693,12 @@ class ConfigManager:
 
                         if "自動削除" in col0 or "自動解除" in col0:
                             found_auto_delete_section = True
+                        if "ターゲット選別" in col0 or "狙いたいターゲット" in col0 or "高速ngワード" in col0:
+                            found_target_filter_section = True
+                        if any(m in col0 for m in ["検知・ログアウト対策", "検知対策項目", "同時稼働ガード", "ウォームアップ"]):
+                            found_anti_detection_section = True
+                        if any(m in col0_clean for m in ["スキップ時動作設定", "スキップ・再試行項目", "同一ai再試行", "スキップ時待機", "スキップ時db", "ai出力ng語句チェック", "ai出力ngチェック"]):
+                            found_skip_behavior_section = True
 
                         # 注記・セクション見出し行はアクション誤認を防ぐためスキップ
                         if col0.startswith("※") or col0.startswith("【"):
@@ -631,6 +791,143 @@ class ConfigManager:
                                 res["block_media"] = val1.lower() not in ["0", "false", "off", "無効"]
                             elif any(m in col0_clean for m in ["稼働時間帯", "稼働時間", "営業時間", "実行時間帯", "activehours", "activehour"]):
                                 res["active_hours"] = val1
+                            elif "ターゲット選別モード" in col0_clean or col0_clean == "ターゲット選別":
+                                found_target_filter_section = True
+                                res["target_filter"]["mode"] = normalize_target_filter_mode(val1)
+                            elif "狙いたいターゲット条件" in col0_clean or "ターゲット条件" in col0_clean:
+                                found_target_filter_section = True
+                                res["target_filter"]["target_condition"] = "" if val1.lower() in ("off", "none", "なし", "無効") else val1
+                            elif "除外したい対象" in col0_clean or "除外条件" in col0_clean or "判定ng条件" in col0_clean:
+                                found_target_filter_section = True
+                                res["target_filter"]["exclude_condition"] = "" if val1.lower() in ("off", "none", "なし", "無効") else val1
+                            elif "高速ngワード" in col0_clean or "ngワード除外" in col0_clean:
+                                found_target_filter_section = True
+                                res["target_filter"]["ng_words"] = "" if val1.lower() in ("off", "none", "なし", "無効") else val1
+                            elif "プロフ＆直近ポスト" in col0_clean or "プロフ&直近ポスト" in col0_clean or "直近ポスト追加取得" in col0_clean:
+                                found_target_filter_section = True
+                                res["target_filter"]["fetch_profile_and_posts"] = val1.lower() not in ["0", "false", "off", "無効", "なし"]
+                            elif "ai判定失敗時" in col0_clean or "送信せずスキップ" in col0_clean:
+                                found_target_filter_section = True
+                                res["target_filter"]["strict_no_fallback"] = val1.lower() not in ["0", "false", "off", "無効", "なし"]
+                            elif "画面表示" in col0_clean or "showbrowser" in col0_clean:
+                                found_anti_detection_section = True
+                                parsed_sb = normalize_tri_state_bool(val1)
+                                if parsed_sb is not None:
+                                    res["anti_detection"]["show_browser"] = parsed_sb
+                            elif "ヘッドレス" in col0_clean or "headless" in col0_clean:
+                                found_anti_detection_section = True
+                                parsed_hl = normalize_tri_state_bool(val1, invert=True)
+                                if parsed_hl is not None:
+                                    res["anti_detection"]["show_browser"] = parsed_hl
+                            elif any(m in col0_clean for m in ["同時稼働ガード", "同時起動ガード", "重複ガード", "simultaneousguard"]):
+                                found_anti_detection_section = True
+                                parsed_sg = normalize_tri_state_bool(val1)
+                                if parsed_sg is not None:
+                                    res["anti_detection"]["simultaneous_guard"] = parsed_sg
+                            elif any(m in col0_clean for m in ["ステルス", "環境整合", "stealthenv", "stealth"]):
+                                found_anti_detection_section = True
+                                parsed_st = normalize_tri_state_bool(val1)
+                                if parsed_st is not None:
+                                    res["anti_detection"]["stealth_env_guard"] = parsed_st
+                            elif any(m in col0_clean for m in ["起動時ウォームアップ", "アプリ起動時ウォームアップ", "初回起動時ウォームアップ", "startupwarmup"]):
+                                found_anti_detection_section = True
+                                found_startup_warmup_row = True
+                                parsed_su = normalize_tri_state_bool(val1)
+                                if parsed_su is not None:
+                                    res["anti_detection"]["startup_warmup"] = parsed_su
+                            elif any(m in col0_clean for m in ["待機中ウォームアップ", "待機ウォームアップ", "waitwarmup"]):
+                                found_anti_detection_section = True
+                                found_wait_warmup_row = True
+                                parsed_wu_wait = normalize_tri_state_bool(val1)
+                                if parsed_wu_wait is not None:
+                                    res["anti_detection"]["wait_warmup"] = parsed_wu_wait
+                            elif any(m in col0_clean for m in ["ウォームアップ", "warmup", "慣らし運転"]):
+                                found_anti_detection_section = True
+                                parsed_wu = normalize_warmup_mode_excel(val1)
+                                if parsed_wu:
+                                    res["anti_detection"]["warmup_mode"] = parsed_wu
+                            elif any(m in col0_clean for m in ["生成不可時", "同一ai再試行回数", "同一ai再試行", "retrysameai"]):
+                                found_skip_behavior_section = True
+                                if "回数" in col0_clean or "count" in col0_clean:
+                                    found_skip_retry_count_row = True
+                                    m_cnt = re.search(r'(\d+)', val1.translate(_FULLWIDTH_TRANS))
+                                    if m_cnt:
+                                        try:
+                                            res["skip_behavior"]["retry_same_ai_count"] = max(1, int(m_cnt.group(1)))
+                                        except Exception:
+                                            pass
+                                else:
+                                    found_skip_retry_enabled_row = True
+                                    parsed_sr = normalize_tri_state_bool(val1)
+                                    if parsed_sr is not None:
+                                        res["skip_behavior"]["retry_same_ai_enabled"] = parsed_sr
+                            elif any(m in col0_clean for m in ["スキップ時待機時間最小", "スキップ時待機最小", "スキップ待機最小", "skipwaitmin"]):
+                                found_skip_behavior_section = True
+                                found_skip_wait_min_row = True
+                                res["skip_behavior"]["skip_wait_min_minutes"] = _parse_float_minutes(val1, 0.0)
+                            elif any(m in col0_clean for m in ["スキップ時待機時間最大", "スキップ時待機最大", "スキップ待機最大", "skipwaitmax"]):
+                                found_skip_behavior_section = True
+                                found_skip_wait_max_row = True
+                                res["skip_behavior"]["skip_wait_max_minutes"] = _parse_float_minutes(val1, 0.0)
+                            elif "スキップ時待機" in col0_clean or "スキップ待機" in col0_clean:
+                                found_skip_behavior_section = True
+                                norm_range = val1.translate(_FULLWIDTH_TRANS).replace("〜", "-").replace("~", "-")
+                                m_rng = re.search(r'(\d+(?:\.\d+)?)\s*[-]\s*(\d+(?:\.\d+)?)', norm_range)
+                                if m_rng:
+                                    res["skip_behavior"]["skip_wait_min_minutes"] = _parse_float_minutes(m_rng.group(1), 0.0)
+                                    res["skip_behavior"]["skip_wait_max_minutes"] = _parse_float_minutes(m_rng.group(2), 0.0)
+                                else:
+                                    v_single = _parse_float_minutes(val1, 0.0)
+                                    res["skip_behavior"]["skip_wait_min_minutes"] = v_single
+                                    res["skip_behavior"]["skip_wait_max_minutes"] = v_single
+                            elif any(m in col0_clean for m in ["スキップ時db登録", "スキップ時データベース登録", "スキップdb登録", "recorddbonskip"]):
+                                found_skip_behavior_section = True
+                                found_skip_db_row = True
+                                parsed_sdb = normalize_tri_state_bool(val1)
+                                if parsed_sdb is not None:
+                                    res["skip_behavior"]["record_db_on_skip"] = parsed_sdb
+                            elif any(m in col0_clean for m in ["ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
+                                found_skip_behavior_section = True
+                                found_skip_ng_check_row = True
+                                parsed_ngc = normalize_tri_state_bool(val1)
+                                if parsed_ngc is not None:
+                                    res["skip_behavior"]["ai_output_ng_check_enabled"] = parsed_ngc
+
+                        is_target_filter_row = any(m in col0_clean for m in [
+                            "ターゲット選別", "狙いたいターゲット", "除外したい対象", "除外条件", "高速ngワード", "ngワード除外", "プロフ＆直近ポスト", "プロフ&直近ポスト", "ai判定失敗時"
+                        ])
+                        if is_target_filter_row:
+                            found_target_filter_section = True
+                            if len(r) <= 1 or r[1] is None or str(r[1]).strip() == "":
+                                if "高速ngワード" in col0_clean or "ngワード除外" in col0_clean:
+                                    res["target_filter"]["ng_words"] = ""
+                                elif "除外したい対象" in col0_clean or "除外条件" in col0_clean:
+                                    res["target_filter"]["exclude_condition"] = ""
+                            continue
+
+                        if any(m in col0_clean for m in ["画面表示", "showbrowser", "ヘッドレス", "headless", "同時稼働ガード", "同時起動ガード", "重複ガード", "ステルス", "環境整合", "起動時ウォームアップ", "待機中ウォームアップ", "ウォームアップ", "warmup", "検知対策項目"]):
+                            found_anti_detection_section = True
+                            if any(m in col0_clean for m in ["起動時ウォームアップ", "アプリ起動時ウォームアップ", "初回起動時ウォームアップ", "startupwarmup"]):
+                                found_startup_warmup_row = True
+                            if any(m in col0_clean for m in ["待機中ウォームアップ", "待機ウォームアップ", "waitwarmup"]):
+                                found_wait_warmup_row = True
+                            continue
+
+                        if any(m in col0_clean for m in ["スキップ・再試行項目", "生成不可時", "同一ai再試行", "スキップ時待機", "スキップ待機", "スキップ時db登録", "スキップ時データベース", "スキップdb登録", "ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
+                            found_skip_behavior_section = True
+                            if "回数" in col0_clean or "count" in col0_clean:
+                                found_skip_retry_count_row = True
+                            elif any(m in col0_clean for m in ["生成不可時", "同一ai再試行", "retrysameai"]):
+                                found_skip_retry_enabled_row = True
+                            if any(m in col0_clean for m in ["最小", "skipwaitmin"]):
+                                found_skip_wait_min_row = True
+                            if any(m in col0_clean for m in ["最大", "skipwaitmax"]):
+                                found_skip_wait_max_row = True
+                            if any(m in col0_clean for m in ["db登録", "データベース", "recorddbonskip"]):
+                                found_skip_db_row = True
+                            if any(m in col0_clean for m in ["ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
+                                found_skip_ng_check_row = True
+                            continue
 
                         def _parse_row_cell(idx, def_val):
                             if idx is not None and len(r) > idx and r[idx] is not None and str(r[idx]).strip() != "":
@@ -766,11 +1063,91 @@ class ConfigManager:
             except Exception:
                 pass
 
+            # 起動時ウォームアップ / 待機中ウォームアップ 個別設定を warmup_mode へ統合
+            ad_res = res["anti_detection"]
+            su_b = ad_res.get("startup_warmup")
+            wu_b = ad_res.get("wait_warmup")
+            if su_b is not None or wu_b is not None:
+                cur_wm = str(ad_res.get("warmup_mode") or "always").strip().lower()
+                eff_su = su_b if su_b is not None else (cur_wm in ("always", "startup_only", ""))
+                eff_wu = wu_b if wu_b is not None else (cur_wm in ("always", "wait_only", ""))
+                if eff_su and eff_wu:
+                    ad_res["warmup_mode"] = "always"
+                elif eff_su and not eff_wu:
+                    ad_res["warmup_mode"] = "startup_only"
+                elif not eff_su and eff_wu:
+                    ad_res["warmup_mode"] = "wait_only"
+                else:
+                    ad_res["warmup_mode"] = "off"
+                ad_res["startup_warmup"] = eff_su
+                ad_res["wait_warmup"] = eff_wu
+            elif ad_res.get("warmup_mode"):
+                wm = ad_res["warmup_mode"]
+                if wm == "always":
+                    ad_res["startup_warmup"] = True
+                    ad_res["wait_warmup"] = True
+                elif wm == "startup_only":
+                    ad_res["startup_warmup"] = True
+                    ad_res["wait_warmup"] = False
+                elif wm == "wait_only":
+                    ad_res["startup_warmup"] = False
+                    ad_res["wait_warmup"] = True
+                elif wm == "off":
+                    ad_res["startup_warmup"] = False
+                    ad_res["wait_warmup"] = False
+            else:
+                ad_res["startup_warmup"] = True
+                ad_res["wait_warmup"] = True
+                ad_res["warmup_mode"] = "always"
+
+            sb_res = res["skip_behavior"]
+            sb_res["retry_same_ai_count"] = max(1, int(sb_res.get("retry_same_ai_count", 3) or 1))
+            sb_res["skip_wait_min_minutes"] = max(0.0, float(sb_res.get("skip_wait_min_minutes", 0.0) or 0.0))
+            sb_res["skip_wait_max_minutes"] = max(0.0, float(sb_res.get("skip_wait_max_minutes", 0.0) or 0.0))
+            if sb_res["skip_wait_min_minutes"] > sb_res["skip_wait_max_minutes"]:
+                sb_res["skip_wait_min_minutes"], sb_res["skip_wait_max_minutes"] = (
+                    sb_res["skip_wait_max_minutes"],
+                    sb_res["skip_wait_min_minutes"],
+                )
+
             if not found_auto_delete_section:
                 try:
                     self.ensure_auto_delete_section(target_path)
                 except Exception:
                     pass
+            if not found_target_filter_section:
+                try:
+                    self.ensure_target_filter_section(target_path)
+                except Exception:
+                    pass
+            if (not found_anti_detection_section) or (not found_startup_warmup_row) or (not found_wait_warmup_row):
+                try:
+                    self.ensure_anti_detection_section(target_path)
+                except Exception:
+                    pass
+            if (
+                (not found_skip_behavior_section)
+                or (not found_skip_retry_enabled_row)
+                or (not found_skip_retry_count_row)
+                or (not found_skip_wait_min_row)
+                or (not found_skip_wait_max_row)
+                or (not found_skip_db_row)
+                or (not found_skip_ng_check_row)
+            ):
+                try:
+                    self.ensure_skip_behavior_section(target_path)
+                except Exception:
+                    pass
+
+            try:
+                res["ai_output_ng_words"] = self.load_ai_output_ng_words(target_path_override=target_path)
+            except Exception:
+                res["ai_output_ng_words"] = [d["phrase"] for d in _default_ai_output_ng_words() if d["enabled"]]
+
+            try:
+                self.ensure_ai_engine_notes(target_path)
+            except Exception:
+                pass
 
         return res
 
@@ -886,6 +1263,869 @@ class ConfigManager:
             return False
         except Exception:
             return False
+
+    def ensure_target_filter_section(self, target_path: str) -> bool:
+        """
+        既存の「<アカウント名>.xlsx」の「動作設定」シートに
+        【ターゲット自動選別・AIフィルタ設定】セクションが無い場合のみ、初期値(選別モード=0=OFF)で安全追記する。
+        """
+        if not target_path or not os.path.exists(target_path):
+            return False
+        try:
+            from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+
+            wb = openpyxl.load_workbook(target_path)
+            op_sheet = None
+            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
+                if sname in wb.sheetnames:
+                    op_sheet = wb[sname]
+                    break
+            if op_sheet is None:
+                wb.close()
+                return False
+
+            for r_idx in range(1, op_sheet.max_row + 1):
+                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                if "ターゲット選別" in c0 or "狙いたいターゲット" in c0 or "高速NGワード" in c0:
+                    wb.close()
+                    return False
+
+            last_row = 0
+            for r_idx in range(1, op_sheet.max_row + 1):
+                if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
+                    last_row = r_idx
+
+            spacer_row = last_row + 1
+            sec_row = spacer_row + 1
+            hdr_row = sec_row + 1
+            data_start = hdr_row + 1
+
+            thin = Side(style="thin", color="94A3B8")
+            border_std = Border(top=thin, left=thin, bottom=thin, right=thin)
+            teal_side = Side(style="thin", color="0F766E")
+            border_sec = Border(top=teal_side, left=teal_side, bottom=teal_side, right=teal_side)
+
+            op_sheet.row_dimensions[spacer_row].height = 12
+            op_sheet.row_dimensions[sec_row].height = 26
+            op_sheet.cell(row=sec_row, column=1, value="【ターゲット自動選別・AIフィルタ設定（検索ノイズ除去＆誤爆防止）】")
+            for c_idx in range(1, 12):
+                cell = op_sheet.cell(row=sec_row, column=c_idx)
+                cell.fill = PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid")
+                cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
+                cell.alignment = Alignment(horizontal="left", vertical="center")
+                cell.border = border_sec
+
+            hdr_defs = [
+                (1, "ターゲット選別項目", "134E4A", "left"),
+                (2, "設定値", "0F766E", "left"),
+                (3, "説明・動作仕様", "475569", "left"),
+            ]
+            op_sheet.row_dimensions[hdr_row].height = 26
+            for col_i, h_lbl, h_fill, h_align in hdr_defs:
+                cell = op_sheet.cell(row=hdr_row, column=col_i, value=h_lbl)
+                cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
+                cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                cell.alignment = Alignment(horizontal=h_align, vertical="center")
+                cell.border = border_std
+
+            d_tf = _default_target_filter_settings()
+            rows_def = [
+                ("ターゲット選別モード", "0=OFF", "0=OFF(通常) / 1=判定して実行(合格者のみ送信＆スキップ分を自動補充) / 2=合格者抽出のみ(ターゲット履歴シートへ保存)", "right", "CCFBF1"),
+                ("狙いたいターゲット条件", d_tf["target_condition"], "AIが「合格(PASS)」と判定する対象像（例: 大阪の在籍・出稼ぎ先を探している女性本人）", "left", "F0FDFA"),
+                ("除外したい対象（AI判定NG条件）", d_tf["exclude_condition"], "AIが「対象外(SKIP)」として除外する条件（店舗・スカウト・男性客・判断不能など）", "left", "FFF1F2"),
+                ("高速NGワード除外(,区切り)", d_tf["ng_words"], "投稿文・表示名・自己紹介に含まれるとAI送信前に0秒で即除外する単語（選別ON時のみ有効）", "left", "FEF3C7"),
+                ("プロフ＆直近ポスト追加取得(1=ON/0=OFF)", 1, "1=NGワード通過後にプロフィール自己紹介＋直近ポスト最大3件も取得してAI判定精度を上げる", "right", "F0FDFA"),
+                ("AI判定失敗時は送信せずスキップ(1=安全スキップ/0=定型文フォールバック)", 1, "1=選別ON時にAIエラー・判定不能が起きても定型テンプレートを誤送信せず安全にスキップする（推奨）", "right", "FEF2F2"),
+            ]
+            for r_off, (k_lbl, v_val, d_val, v_align, v_fill) in enumerate(rows_def):
+                r_num = data_start + r_off
+                op_sheet.row_dimensions[r_num].height = 42 if len(str(v_val)) > 30 else 28
+                c1 = op_sheet.cell(row=r_num, column=1, value=k_lbl)
+                c1.fill = PatternFill(start_color="CCFBF1", end_color="CCFBF1", fill_type="solid")
+                c1.font = Font(name="Meiryo UI", size=10, bold=True, color="134E4A")
+                c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                c1.border = border_std
+
+                c2 = op_sheet.cell(row=r_num, column=2, value=v_val)
+                c2.fill = PatternFill(start_color=v_fill, end_color=v_fill, fill_type="solid")
+                c2.font = Font(name="Meiryo UI", size=10, bold=(v_align == "right"), color="0F172A")
+                c2.alignment = Alignment(horizontal=v_align, vertical="center", wrap_text=True)
+                c2.border = border_std
+
+                c3 = op_sheet.cell(row=r_num, column=3, value=d_val)
+                c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                c3.font = Font(name="Meiryo UI", size=10, bold=False, color="475569")
+                c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                c3.border = border_std
+
+            wb.save(target_path)
+            wb.close()
+            return True
+        except PermissionError:
+            return False
+        except Exception:
+            return False
+
+    def save_target_filter_settings(self, target_path: str, patch: dict) -> bool:
+        """<アカウント名>.xlsx の「動作設定」シート内のターゲット自動選別設定を安全に保存する"""
+        if not target_path or not os.path.exists(target_path) or not isinstance(patch, dict):
+            return False
+        self.ensure_target_filter_section(target_path)
+        wb = openpyxl.load_workbook(target_path)
+        try:
+            op_sheet = None
+            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
+                if sname in wb.sheetnames:
+                    op_sheet = wb[sname]
+                    break
+            if op_sheet is None:
+                return False
+
+            mode_label_map = {
+                "off": "0=OFF",
+                "filter_and_run": "1=判定して実行",
+                "extract_only": "2=合格者抽出のみ",
+            }
+            for r_idx in range(1, op_sheet.max_row + 1):
+                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
+                if "ターゲット選別モード" in c0_clean or c0_clean == "ターゲット選別":
+                    if "mode" in patch:
+                        norm_m = normalize_target_filter_mode(patch["mode"])
+                        op_sheet.cell(row=r_idx, column=2, value=mode_label_map.get(norm_m, "0=OFF"))
+                elif "狙いたいターゲット条件" in c0_clean or "ターゲット条件" in c0_clean:
+                    if "target_condition" in patch:
+                        op_sheet.cell(row=r_idx, column=2, value=str(patch.get("target_condition") or "").strip())
+                elif "除外したい対象" in c0_clean or "除外条件" in c0_clean or "判定ng条件" in c0_clean:
+                    if "exclude_condition" in patch:
+                        op_sheet.cell(row=r_idx, column=2, value=str(patch.get("exclude_condition") or "").strip())
+                elif "高速ngワード" in c0_clean or "ngワード除外" in c0_clean:
+                    if "ng_words" in patch:
+                        op_sheet.cell(row=r_idx, column=2, value=str(patch.get("ng_words") or "").strip())
+                elif "プロフ＆直近ポスト" in c0_clean or "プロフ&直近ポスト" in c0_clean or "直近ポスト追加取得" in c0_clean:
+                    if "fetch_profile_and_posts" in patch:
+                        op_sheet.cell(row=r_idx, column=2, value=(1 if patch.get("fetch_profile_and_posts") else 0))
+                elif "ai判定失敗時" in c0_clean or "送信せずスキップ" in c0_clean:
+                    if "strict_no_fallback" in patch:
+                        op_sheet.cell(row=r_idx, column=2, value=(1 if patch.get("strict_no_fallback") else 0))
+
+            wb.save(target_path)
+            return True
+        finally:
+            try:
+                wb.close()
+            except Exception:
+                pass
+
+    def ensure_anti_detection_section(self, target_path: str) -> bool:
+        """
+        既存の「<アカウント名>.xlsx」の「動作設定」シートに
+        【検知・ログアウト対策設定（ブラウザ環境＆ウォームアップ）】セクションが無い場合、
+        または旧形式（GUI連動 / ウォームアップ統合1行）が入っている場合は、
+        5項目（画面表示・同時稼働ガード・ステルス環境整合・起動時ウォームアップ・待機中ウォームアップ）の
+        「1=ON / 0=OFF」＋わかりやすい説明付きフォーマットへ安全に自動追記・アップグレードする。
+        """
+        if not target_path or not os.path.exists(target_path):
+            return False
+        try:
+            from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+            from openpyxl.worksheet.datavalidation import DataValidation
+
+            wb = openpyxl.load_workbook(target_path)
+            op_sheet = None
+            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
+                if sname in wb.sheetnames:
+                    op_sheet = wb[sname]
+                    break
+            if op_sheet is None:
+                wb.close()
+                return False
+
+            existing_rows = {}
+            sec_row_found = None
+            hdr_row_found = None
+            has_legacy_gui_sync = False
+            for r_idx in range(1, op_sheet.max_row + 1):
+                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                c1 = str(op_sheet.cell(row=r_idx, column=2).value or "").strip()
+                c2 = str(op_sheet.cell(row=r_idx, column=3).value or "").strip()
+                c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
+                if "GUI連動" in c0 or "GUI連動" in c1 or "GUI連動" in c2 or "個別上書き可" in c0:
+                    has_legacy_gui_sync = True
+                if "検知・ログアウト対策" in c0:
+                    sec_row_found = r_idx
+                elif "検知対策項目" in c0:
+                    hdr_row_found = r_idx
+                elif "画面表示" in c0_clean or "showbrowser" in c0_clean:
+                    existing_rows["show_browser"] = r_idx
+                elif any(m in c0_clean for m in ["同時稼働ガード", "同時起動ガード", "重複ガード"]):
+                    existing_rows["simultaneous_guard"] = r_idx
+                elif any(m in c0_clean for m in ["ステルス", "環境整合"]):
+                    existing_rows["stealth_env_guard"] = r_idx
+                elif any(m in c0_clean for m in ["起動時ウォームアップ", "アプリ起動時ウォームアップ", "初回起動時ウォームアップ", "startupwarmup"]):
+                    existing_rows["startup_warmup"] = r_idx
+                elif any(m in c0_clean for m in ["待機中ウォームアップ", "待機ウォームアップ", "waitwarmup"]):
+                    existing_rows["wait_warmup"] = r_idx
+                elif any(m in c0_clean for m in ["ウォームアップ", "慣らし運転", "warmup"]):
+                    existing_rows["warmup_mode"] = r_idx
+
+            required_keys = ("show_browser", "simultaneous_guard", "stealth_env_guard", "startup_warmup", "wait_warmup")
+            if not has_legacy_gui_sync and all(k in existing_rows for k in required_keys):
+                wb.close()
+                return False
+
+            thin = Side(style="thin", color="94A3B8")
+            border_std = Border(top=thin, left=thin, bottom=thin, right=thin)
+            indigo_side = Side(style="thin", color="312E81")
+            border_sec = Border(top=indigo_side, left=indigo_side, bottom=indigo_side, right=indigo_side)
+
+            rows_def = [
+                (
+                    "show_browser",
+                    "画面表示(1=ON/0=OFF)",
+                    "ブラウザ画面を表示して操作する設定です。1=ON: 通常のChrome画面を表示（人間らしい操作に見え、Bot検知・再ログイン要求対策に推奨） / 0=OFF: 画面を出さず裏で動作（軽量ですが検知リスクが上がります）",
+                    "EEF2FF",
+                ),
+                (
+                    "simultaneous_guard",
+                    "同時稼働ガード(1=ON/0=OFF)",
+                    "同じアカウントの二重起動・他PCとの同時稼働を防ぐ機能です。1=ON: 同一PCでの重複起動や共有フォルダ経由の別PC同時ログインを自動ブロックし、強制ログアウトやロックを防止 / 0=OFF: 競合チェックを行わず起動",
+                    "EEF2FF",
+                ),
+                (
+                    "stealth_env_guard",
+                    "ステルス・環境整合(1=ON/0=OFF)",
+                    "X側の自動化検知・環境不一致ログアウトを防ぐ保護機能です。1=ON: タイムゾーンを日本(Asia/Tokyo)に固定し、WebDriver痕跡隠し・WebRTCのIP漏れ防止・アカウントごとの自然な画面サイズ維持を実施 / 0=OFF: 標準ブラウザのまま動作",
+                    "EEF2FF",
+                ),
+                (
+                    "startup_warmup",
+                    "起動時ウォームアップ(1=ON/0=OFF)",
+                    "アプリ（ブラウザ）起動・アカウント切替直後にホームタイムラインを人間のように閲覧・スクロールする慣らし運転機能です（通常約5〜8秒／別PC移行ZIP直後は約10〜15秒）。1=ON: 起動直後に自動でタイムライン閲覧し、いきなりDM/リプを連発することによる検知・再ログイン要求を防止（推奨） / 0=OFF: 起動時の閲覧をスキップ",
+                    "FFFBEB",
+                ),
+                (
+                    "wait_warmup",
+                    "待機中ウォームアップ(1=ON/0=OFF)",
+                    "ターゲット間のランダム待機中（8秒以上の待機時）にホームタイムラインを自然に閲覧・スクロールする慣らし運転機能です。1=ON: 待機時間を増やさず本来の待機枠の中でタイムラインを閲覧し、人間らしい操作リズムを維持（推奨） / 0=OFF: 待機中は画面を動かさず待機のみ実施",
+                    "FFFBEB",
+                ),
+            ]
+
+            def _to_on_off(raw_v) -> str:
+                b = normalize_tri_state_bool(raw_v)
+                return "0=OFF" if b is False else "1=ON"
+
+            def _write_anti_detection_block(sec_row: int, hdr_row: int, data_start: int, val_map: dict):
+                op_sheet.row_dimensions[sec_row].height = 26
+                op_sheet.cell(row=sec_row, column=1, value="【検知・ログアウト対策設定（ブラウザ環境＆ウォームアップ）】")
+                for c_idx in range(1, 12):
+                    cell = op_sheet.cell(row=sec_row, column=c_idx)
+                    cell.fill = PatternFill(start_color="312E81", end_color="312E81", fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                    cell.border = border_sec
+
+                hdr_defs = [
+                    (1, "検知対策項目", "1E1B4B", "left"),
+                    (2, "設定値 (1=ON/0=OFF)", "3730A3", "right"),
+                    (3, "機能の説明・動作仕様", "475569", "left"),
+                ]
+                op_sheet.row_dimensions[hdr_row].height = 26
+                op_sheet.merge_cells(start_row=hdr_row, start_column=3, end_row=hdr_row, end_column=11)
+                for col_i, h_lbl, h_fill, h_align in hdr_defs:
+                    cell = op_sheet.cell(row=hdr_row, column=col_i, value=h_lbl)
+                    cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                    cell.alignment = Alignment(horizontal=h_align, vertical="center")
+                    cell.border = border_std
+                for c_idx in range(4, 12):
+                    cell = op_sheet.cell(row=hdr_row, column=c_idx)
+                    cell.value = None
+                    cell.fill = PatternFill(start_color="475569", end_color="475569", fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                    cell.border = border_std
+
+                dv = DataValidation(type="list", formula1='"1=ON,0=OFF"', allow_blank=False)
+                op_sheet.add_data_validation(dv)
+                for r_off, (key, k_lbl, d_val, v_fill) in enumerate(rows_def):
+                    r_num = data_start + r_off
+                    op_sheet.row_dimensions[r_num].height = 50
+                    op_sheet.merge_cells(start_row=r_num, start_column=3, end_row=r_num, end_column=11)
+                    c1 = op_sheet.cell(row=r_num, column=1, value=k_lbl)
+                    c1.fill = PatternFill(start_color="E0E7FF", end_color="E0E7FF", fill_type="solid")
+                    c1.font = Font(name="Meiryo UI", size=10, bold=True, color="1E1B4B")
+                    c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                    c1.border = border_std
+
+                    c2 = op_sheet.cell(row=r_num, column=2, value=val_map.get(key, "1=ON"))
+                    c2.fill = PatternFill(start_color=v_fill, end_color=v_fill, fill_type="solid")
+                    c2.font = Font(name="Meiryo UI", size=10, bold=True, color="0F172A")
+                    c2.alignment = Alignment(horizontal="right", vertical="center")
+                    c2.border = border_std
+                    dv.add(c2)
+
+                    c3 = op_sheet.cell(row=r_num, column=3, value=d_val)
+                    c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                    c3.font = Font(name="Meiryo UI", size=10, bold=False, color="475569")
+                    c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                    c3.border = border_std
+                    for c_idx in range(4, 12):
+                        cc = op_sheet.cell(row=r_num, column=c_idx)
+                        cc.value = None
+                        cc.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                        cc.border = border_std
+
+            if existing_rows or sec_row_found or hdr_row_found:
+                # 既存のSection 1-D（GUI連動形式または統合1行ウォームアップ形式）を5項目へ安全アップグレード
+                val_map = {}
+                for k in ("show_browser", "simultaneous_guard", "stealth_env_guard"):
+                    if k in existing_rows:
+                        val_map[k] = _to_on_off(op_sheet.cell(row=existing_rows[k], column=2).value)
+                    else:
+                        val_map[k] = "1=ON"
+
+                legacy_wu = ""
+                if "warmup_mode" in existing_rows:
+                    legacy_wu = normalize_warmup_mode_excel(op_sheet.cell(row=existing_rows["warmup_mode"], column=2).value)
+
+                if "startup_warmup" in existing_rows:
+                    val_map["startup_warmup"] = _to_on_off(op_sheet.cell(row=existing_rows["startup_warmup"], column=2).value)
+                elif legacy_wu in ("off", "wait_only", "migration"):
+                    val_map["startup_warmup"] = "0=OFF"
+                else:
+                    val_map["startup_warmup"] = "1=ON"
+
+                if "wait_warmup" in existing_rows:
+                    val_map["wait_warmup"] = _to_on_off(op_sheet.cell(row=existing_rows["wait_warmup"], column=2).value)
+                elif legacy_wu in ("off", "startup_only", "migration"):
+                    val_map["wait_warmup"] = "0=OFF"
+                else:
+                    val_map["wait_warmup"] = "1=ON"
+
+                ad_row_candidates = [r for r in ([sec_row_found, hdr_row_found] + list(existing_rows.values())) if r]
+                old_min_row = min(ad_row_candidates)
+                old_max_row = max(ad_row_candidates)
+
+                if sec_row_found:
+                    sec_row = sec_row_found
+                elif hdr_row_found:
+                    sec_row = max(1, hdr_row_found - 1)
+                else:
+                    sec_row = max(1, old_min_row - 2)
+                hdr_row = sec_row + 1
+                data_start = hdr_row + 1
+                new_max_row = data_start + len(rows_def) - 1
+
+                # 対象セクション内の既存セル結合を一旦解除してから再構築
+                for m_range in list(op_sheet.merged_cells.ranges):
+                    if not (m_range.max_row < sec_row or m_range.min_row > max(old_max_row, new_max_row)):
+                        try:
+                            op_sheet.unmerge_cells(str(m_range))
+                        except Exception:
+                            pass
+
+                # もし下に別データ行がある場合のみ必要行数を挿入
+                has_rows_below = any(
+                    any(op_sheet.cell(row=r_i, column=c_i).value not in (None, "") for c_i in range(1, 12))
+                    for r_i in range(old_max_row + 1, op_sheet.max_row + 1)
+                )
+                if has_rows_below and new_max_row > old_max_row:
+                    op_sheet.insert_rows(old_max_row + 1, amount=(new_max_row - old_max_row))
+
+                _write_anti_detection_block(sec_row, hdr_row, data_start, val_map)
+                wb.save(target_path)
+                wb.close()
+                return True
+
+            last_row = 0
+            for r_idx in range(1, op_sheet.max_row + 1):
+                if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
+                    last_row = r_idx
+
+            spacer_row = last_row + 1
+            sec_row = spacer_row + 1
+            hdr_row = sec_row + 1
+            data_start = hdr_row + 1
+
+            op_sheet.row_dimensions[spacer_row].height = 12
+            _write_anti_detection_block(sec_row, hdr_row, data_start, {})
+
+            wb.save(target_path)
+            wb.close()
+            return True
+        except PermissionError:
+            return False
+        except Exception:
+            return False
+
+    def ensure_skip_behavior_section(self, target_path: str) -> bool:
+        """
+        既存の「<アカウント名>.xlsx」の「動作設定」シートに
+        【AI生成・スキップ時動作設定】セクション（5項目）が無い・不足している場合に安全追記/更新する。
+        Excel編集中(PermissionError)の場合は安全にスキップする。
+        """
+        if not target_path or not os.path.exists(target_path):
+            return False
+        try:
+            from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+            from openpyxl.worksheet.datavalidation import DataValidation
+
+            wb = self._safe_load_workbook(target_path, read_only=False)
+            op_sheet = None
+            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
+                if sname in wb.sheetnames:
+                    op_sheet = wb[sname]
+                    break
+            if not op_sheet:
+                wb.close()
+                return False
+
+            existing_rows = {}
+            sec_row_found = None
+            hdr_row_found = None
+            for r_idx in range(1, op_sheet.max_row + 1):
+                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
+                if c0.startswith("【") and ("スキップ時動作設定" in c0 or "再試行回数" in c0):
+                    sec_row_found = r_idx
+                elif c0_clean in ("スキップ・再試行項目",):
+                    hdr_row_found = r_idx
+                elif any(m in col0 for m in ["生成不可時", "同一ai再試行回数", "同一ai再試行", "retrysameai"] for col0 in [c0_clean]):
+                    if "回数" in c0_clean or "count" in c0_clean:
+                        existing_rows["retry_same_ai_count"] = r_idx
+                    else:
+                        existing_rows["retry_same_ai_enabled"] = r_idx
+                elif any(m in c0_clean for m in ["スキップ時待機時間最小", "スキップ時待機最小", "スキップ待機最小", "skipwaitmin"]):
+                    existing_rows["skip_wait_min_minutes"] = r_idx
+                elif any(m in c0_clean for m in ["スキップ時待機時間最大", "スキップ時待機最大", "スキップ待機最大", "skipwaitmax"]):
+                    existing_rows["skip_wait_max_minutes"] = r_idx
+                elif any(m in c0_clean for m in ["スキップ時db登録", "スキップ時データベース登録", "スキップdb登録", "recorddbonskip"]):
+                    existing_rows["record_db_on_skip"] = r_idx
+                elif any(m in c0_clean for m in ["ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
+                    existing_rows["ai_output_ng_check_enabled"] = r_idx
+
+            required_keys = (
+                "retry_same_ai_enabled",
+                "retry_same_ai_count",
+                "skip_wait_min_minutes",
+                "skip_wait_max_minutes",
+                "record_db_on_skip",
+                "ai_output_ng_check_enabled",
+            )
+            if all(k in existing_rows for k in required_keys):
+                wb.close()
+                return True
+
+            thin_std = Side(border_style="thin", color="94A3B8")
+            border_std = Border(left=thin_std, right=thin_std, top=thin_std, bottom=thin_std)
+            thin_sec = Side(border_style="thin", color="92400E")
+            border_sec = Border(left=thin_sec, right=thin_sec, top=thin_sec, bottom=thin_sec)
+
+            d_sb = _default_skip_behavior_settings()
+            rows_def = [
+                (
+                    "retry_same_ai_enabled",
+                    "生成不可時・同一AI再試行(1=ON/0=OFF)",
+                    "AIが生成拒否・空欄・エラーを返した際、スキップ前に同じAIへ再送信するか設定します。1=ON: 下の「同一AI再試行回数」まで再試行して不可ならスキップ（推奨） / 0=OFF: 再試行せず1回で即スキップ",
+                    "FEF3C7",
+                    True,
+                ),
+                (
+                    "retry_same_ai_count",
+                    "同一AI再試行回数(回)",
+                    "上の「同一AI再試行」が1=ONの時、同じAIへ最大何回まで文章を投げて生成できなければスキップするか指定します（初期値: 3回 / 3回連続で生成不可の場合のみスキップ）",
+                    "FFFBEB",
+                    False,
+                ),
+                (
+                    "skip_wait_min_minutes",
+                    "スキップ時待機時間最小(分)",
+                    "ターゲットをスキップした後に次のターゲットへ進むまでの最短待機時間（分単位）です。0=待機なしで即次へ（例: 1〜3分なら「1」を入力 / 小数0.5分=30秒も指定可）",
+                    "FFFBEB",
+                    False,
+                ),
+                (
+                    "skip_wait_max_minutes",
+                    "スキップ時待機時間最大(分)",
+                    "ターゲットをスキップした後に次のターゲットへ進むまでの最長待機時間（分単位）です。最小〜最大の間でランダム待機します（最小・最大とも0なら待機なしで即次へ）",
+                    "FFFBEB",
+                    False,
+                ),
+                (
+                    "record_db_on_skip",
+                    "スキップ時DB登録(1=ON/0=OFF)",
+                    "ターゲットをスキップした際、重複防止DBへ履歴登録するか指定します。0=OFF: DB登録しない（初期値・次回以降も対象として再試行可） / 1=ON: スキップ対象もDB登録して以後の巡回から除外",
+                    "FEF3C7",
+                    True,
+                ),
+                (
+                    "ai_output_ng_check_enabled",
+                    "AI出力NG語句チェック(1=ON/0=OFF)",
+                    "AIが生成した文章に「AI出力NG語句」シートで有効(1=ON)になっている語句が含まれていた場合、送信せずスキップします（同一AI再試行ON時は指定回数再試行後にスキップ）。",
+                    "FEE2E2",
+                    True,
+                ),
+            ]
+
+            val_map = {
+                "retry_same_ai_enabled": "1=ON" if d_sb["retry_same_ai_enabled"] else "0=OFF",
+                "retry_same_ai_count": int(d_sb["retry_same_ai_count"]),
+                "skip_wait_min_minutes": float(d_sb["skip_wait_min_minutes"]),
+                "skip_wait_max_minutes": float(d_sb["skip_wait_max_minutes"]),
+                "record_db_on_skip": "1=ON" if d_sb["record_db_on_skip"] else "0=OFF",
+                "ai_output_ng_check_enabled": "1=ON" if d_sb.get("ai_output_ng_check_enabled", True) else "0=OFF",
+            }
+            if "retry_same_ai_enabled" in existing_rows:
+                b_sr = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["retry_same_ai_enabled"], column=2).value)
+                if b_sr is not None:
+                    val_map["retry_same_ai_enabled"] = "1=ON" if b_sr else "0=OFF"
+            if "retry_same_ai_count" in existing_rows:
+                raw_c = str(op_sheet.cell(row=existing_rows["retry_same_ai_count"], column=2).value or "").translate(_FULLWIDTH_TRANS)
+                m_c = re.search(r'(\d+)', raw_c)
+                if m_c:
+                    val_map["retry_same_ai_count"] = max(1, int(m_c.group(1)))
+            if "skip_wait_min_minutes" in existing_rows:
+                val_map["skip_wait_min_minutes"] = _parse_float_minutes(op_sheet.cell(row=existing_rows["skip_wait_min_minutes"], column=2).value, 0.0)
+            if "skip_wait_max_minutes" in existing_rows:
+                val_map["skip_wait_max_minutes"] = _parse_float_minutes(op_sheet.cell(row=existing_rows["skip_wait_max_minutes"], column=2).value, 0.0)
+            if "record_db_on_skip" in existing_rows:
+                b_db = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["record_db_on_skip"], column=2).value)
+                if b_db is not None:
+                    val_map["record_db_on_skip"] = "1=ON" if b_db else "0=OFF"
+            if "ai_output_ng_check_enabled" in existing_rows:
+                b_ngc = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["ai_output_ng_check_enabled"], column=2).value)
+                if b_ngc is not None:
+                    val_map["ai_output_ng_check_enabled"] = "1=ON" if b_ngc else "0=OFF"
+
+            def _write_skip_behavior_block(sec_row: int, hdr_row: int, data_start: int):
+                op_sheet.row_dimensions[sec_row].height = 26
+                op_sheet.cell(row=sec_row, column=1, value="【AI生成・スキップ時動作設定（再試行回数・スキップ時待機時間・DB登録）】")
+                for c_idx in range(1, 12):
+                    cell = op_sheet.cell(row=sec_row, column=c_idx)
+                    cell.fill = PatternFill(start_color="92400E", end_color="92400E", fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                    cell.border = border_sec
+
+                hdr_defs = [
+                    (1, "スキップ・再試行項目", "78350F", "left"),
+                    (2, "設定値", "B45309", "right"),
+                    (3, "機能の説明・動作仕様", "475569", "left"),
+                ]
+                op_sheet.row_dimensions[hdr_row].height = 26
+                op_sheet.merge_cells(start_row=hdr_row, start_column=3, end_row=hdr_row, end_column=11)
+                for col_i, h_lbl, h_fill, h_align in hdr_defs:
+                    cell = op_sheet.cell(row=hdr_row, column=col_i, value=h_lbl)
+                    cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                    cell.alignment = Alignment(horizontal=h_align, vertical="center")
+                    cell.border = border_std
+                for c_idx in range(4, 12):
+                    cell = op_sheet.cell(row=hdr_row, column=c_idx)
+                    cell.value = None
+                    cell.fill = PatternFill(start_color="475569", end_color="475569", fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                    cell.border = border_std
+
+                dv = DataValidation(type="list", formula1='"1=ON,0=OFF"', allow_blank=False)
+                op_sheet.add_data_validation(dv)
+                for r_off, (key, k_lbl, d_val, v_fill, is_onoff) in enumerate(rows_def):
+                    r_num = data_start + r_off
+                    op_sheet.row_dimensions[r_num].height = 38
+                    op_sheet.merge_cells(start_row=r_num, start_column=3, end_row=r_num, end_column=11)
+                    c1 = op_sheet.cell(row=r_num, column=1, value=k_lbl)
+                    c1.fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+                    c1.font = Font(name="Meiryo UI", size=10, bold=True, color="78350F")
+                    c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                    c1.border = border_std
+
+                    c2 = op_sheet.cell(row=r_num, column=2, value=val_map.get(key))
+                    c2.fill = PatternFill(start_color=v_fill, end_color=v_fill, fill_type="solid")
+                    c2.font = Font(name="Meiryo UI", size=10, bold=True, color="0F172A")
+                    c2.alignment = Alignment(horizontal="right", vertical="center")
+                    c2.border = border_std
+                    if is_onoff:
+                        dv.add(c2)
+
+                    c3 = op_sheet.cell(row=r_num, column=3, value=d_val)
+                    c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                    c3.font = Font(name="Meiryo UI", size=10, bold=False, color="475569")
+                    c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                    c3.border = border_std
+                    for c_idx in range(4, 12):
+                        cc = op_sheet.cell(row=r_num, column=c_idx)
+                        cc.value = None
+                        cc.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                        cc.border = border_std
+
+            if existing_rows or sec_row_found or hdr_row_found:
+                candidates = [r for r in ([sec_row_found, hdr_row_found] + list(existing_rows.values())) if r]
+                old_min_row = min(candidates)
+                old_max_row = max(candidates)
+                if sec_row_found:
+                    sec_row = sec_row_found
+                elif hdr_row_found:
+                    sec_row = max(1, hdr_row_found - 1)
+                else:
+                    sec_row = max(1, old_min_row - 2)
+                hdr_row = sec_row + 1
+                data_start = hdr_row + 1
+                new_max_row = data_start + len(rows_def) - 1
+
+                for m_range in list(op_sheet.merged_cells.ranges):
+                    if not (m_range.max_row < sec_row or m_range.min_row > max(old_max_row, new_max_row)):
+                        try:
+                            op_sheet.unmerge_cells(str(m_range))
+                        except Exception:
+                            pass
+
+                has_rows_below = any(
+                    any(op_sheet.cell(row=r_i, column=c_i).value not in (None, "") for c_i in range(1, 12))
+                    for r_i in range(old_max_row + 1, op_sheet.max_row + 1)
+                )
+                if has_rows_below and new_max_row > old_max_row:
+                    op_sheet.insert_rows(old_max_row + 1, amount=(new_max_row - old_max_row))
+
+                _write_skip_behavior_block(sec_row, hdr_row, data_start)
+                wb.save(target_path)
+                wb.close()
+                return True
+
+            last_row = 0
+            for r_idx in range(1, op_sheet.max_row + 1):
+                if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
+                    last_row = r_idx
+
+            spacer_row = last_row + 1
+            sec_row = spacer_row + 1
+            hdr_row = sec_row + 1
+            data_start = hdr_row + 1
+
+            op_sheet.row_dimensions[spacer_row].height = 12
+            _write_skip_behavior_block(sec_row, hdr_row, data_start)
+
+            wb.save(target_path)
+            wb.close()
+            return True
+        except PermissionError:
+            return False
+        except Exception:
+            return False
+
+    def ensure_ai_engine_notes(self, target_path: str) -> bool:
+        """
+        既存の「<アカウント名>.xlsx」の「動作設定」シートにあるAIエンジン関連のラベル・説明欄に
+        旧表記（talkai 等）が残っている場合のみ、①/②グループ説明文へ安全更新する（B列のユーザー設定値は変更しない）。
+        """
+        if not target_path or not os.path.exists(target_path):
+            return False
+        try:
+            wb = self._safe_load_workbook(target_path, read_only=False)
+            op_sheet = None
+            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
+                if sname in wb.sheetnames:
+                    op_sheet = wb[sname]
+                    break
+            if not op_sheet:
+                wb.close()
+                return False
+
+            updated = False
+            for r_idx in range(1, min(op_sheet.max_row + 1, 40)):
+                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                c2 = str(op_sheet.cell(row=r_idx, column=3).value or "").strip()
+                c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
+                if "aiエンジン" in c0_clean and ("talkai" in c0.lower() or "talkai" in c2.lower() or "①不要" not in c0):
+                    op_sheet.cell(row=r_idx, column=1).value = (
+                        "AIエンジン(①不要:duckai/gemini/venice/plai/deepai/copilot/pollinations"
+                        " | ②他:groq/chatgpt/grok/claude/perplexity/deepseek/qwen/mistral/openrouter/ollama/lmstudio/chrome_builtin)"
+                    )
+                    op_sheet.cell(row=r_idx, column=3).value = (
+                        "①ログイン・API不要(7種): duckai→gemini→venice→plai→deepai→copilot→pollinations / "
+                        "②その他(13種・API設定済/ローカル起動中/開いているタブのみ対象): "
+                        "groq→gemini→chatgpt→grok→claude→perplexity→deepseek→qwen→mistral→openrouter→ollama→lmstudio→chrome_builtin"
+                    )
+                    updated = True
+                elif any(m in c0_clean for m in ["aiフォールバック", "フォールバック", "切替ai"]) and (
+                    "talkai" in c2.lower() or "①→②" not in c0
+                ):
+                    op_sheet.cell(row=r_idx, column=1).value = "AIフォールバック候補(空欄=①→②自動切替/off=切替なし)"
+                    op_sheet.cell(row=r_idx, column=3).value = (
+                        "空欄=①(duckai→gemini→venice→plai→deepai→copilot→pollinations)のあと"
+                        "②(APIキー設定済/ローカル起動中/開いているタブのみ)へ自動移行 / カンマ区切りでカスタム指定可 / off=切替なし"
+                    )
+                    updated = True
+
+            if updated:
+                wb.save(target_path)
+            wb.close()
+            return updated
+        except PermissionError:
+            return False
+        except Exception:
+            return False
+
+    def ensure_ai_output_ng_words_sheet(self, target_path: str) -> bool:
+        """
+        既存の「<アカウント名>.xlsx」に「AI出力NG語句」シートが無い場合のみ、
+        初期リスト付きで自動作成する（既にシートが存在する場合は編集・削除内容を保持し上書きしない）。
+        """
+        if not target_path or not os.path.exists(target_path):
+            return False
+        try:
+            from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+            from openpyxl.worksheet.datavalidation import DataValidation
+
+            wb = self._safe_load_workbook(target_path, read_only=False)
+            ng_sheet_aliases = {"ai出力ng語句", "ai出力ngワード", "出力ng語句", "出力ngワード", "ng語句", "aing語句"}
+            for sname in wb.sheetnames:
+                sn_clean = sname.replace(" ", "").replace("　", "").replace("_", "").lower()
+                if sn_clean in ng_sheet_aliases:
+                    wb.close()
+                    return False
+
+            insert_idx = min(4, len(wb.sheetnames))
+            ws = wb.create_sheet(title="AI出力NG語句", index=insert_idx)
+            ws.sheet_properties.tabColor = "DC2626"
+            ws.freeze_panes = "A2"
+
+            ws.column_dimensions["A"].width = 52
+            ws.column_dimensions["B"].width = 20
+            ws.column_dimensions["C"].width = 42
+
+            thin_hdr = Side(border_style="thin", color="94A3B8")
+            border_hdr = Border(left=thin_hdr, right=thin_hdr, top=thin_hdr, bottom=thin_hdr)
+            thin_cell = Side(border_style="thin", color="CBD5E1")
+            border_cell = Border(left=thin_cell, right=thin_cell, top=thin_cell, bottom=thin_cell)
+
+            headers = [
+                ("NG語句 (AI出力に含まれたらスキップ)", "left"),
+                ("有効(1=ON/0=OFF)", "right"),
+                ("メモ・備考", "left"),
+            ]
+            ws.row_dimensions[1].height = 26
+            for col_i, (h_text, h_align) in enumerate(headers, start=1):
+                c = ws.cell(row=1, column=col_i, value=h_text)
+                c.fill = PatternFill(start_color="991B1B", end_color="991B1B", fill_type="solid")
+                c.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                c.alignment = Alignment(horizontal=h_align, vertical="center", wrap_text=True)
+                c.border = border_hdr
+
+            dv = DataValidation(type="list", formula1='"1=ON,0=OFF"', allow_blank=True)
+            ws.add_data_validation(dv)
+
+            defaults = _default_ai_output_ng_words()
+            total_rows = max(300, len(defaults) + 50)
+            for idx_row in range(2, total_rows + 1):
+                item = defaults[idx_row - 2] if (idx_row - 2) < len(defaults) else None
+                ws.row_dimensions[idx_row].height = 24
+                c1 = ws.cell(row=idx_row, column=1, value=item["phrase"] if item else None)
+                c1.fill = PatternFill(start_color="FFF1F2", end_color="FFF1F2", fill_type="solid")
+                c1.font = Font(name="Meiryo UI", size=10, bold=True, color="1E293B")
+                c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                c1.border = border_cell
+
+                c2 = ws.cell(row=idx_row, column=2, value=("1=ON" if item["enabled"] else "0=OFF") if item else None)
+                c2.fill = PatternFill(start_color="FEF2F2", end_color="FEF2F2", fill_type="solid")
+                c2.font = Font(name="Meiryo UI", size=10, bold=True, color="1E293B")
+                c2.alignment = Alignment(horizontal="right", vertical="center")
+                c2.border = border_cell
+                dv.add(c2)
+
+                c3 = ws.cell(row=idx_row, column=3, value=item["note"] if item else None)
+                c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                c3.font = Font(name="Meiryo UI", size=10, bold=False, color="1E293B")
+                c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                c3.border = border_cell
+
+            wb.save(target_path)
+            wb.close()
+            return True
+        except PermissionError:
+            return False
+        except Exception:
+            return False
+
+    def load_ai_output_ng_words(self, target_path_override: str = None) -> list[str]:
+        """「アカウント名.xlsx」の「AI出力NG語句」シートから有効なNG語句一覧を読込"""
+        ng_sheet_aliases = {"ai出力ng語句", "ai出力ngワード", "出力ng語句", "出力ngワード", "ng語句", "aing語句"}
+        target_file = target_path_override or self.target_list_path
+        paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
+        seen_paths = set()
+        found_any_sheet = False
+
+        for path in paths:
+            if path in seen_paths:
+                continue
+            seen_paths.add(path)
+            if not os.path.exists(path):
+                continue
+            try:
+                wb = self._safe_load_workbook(path, read_only=True)
+                matched_sheet = None
+                for sname in wb.sheetnames:
+                    sn_clean = sname.replace(" ", "").replace("　", "").replace("_", "").lower()
+                    if sn_clean in ng_sheet_aliases:
+                        matched_sheet = wb[sname]
+                        break
+                if matched_sheet is not None:
+                    found_any_sheet = True
+                    rows = list(matched_sheet.iter_rows(values_only=True))
+                    wb.close()
+
+                    phrase_col = 0
+                    enabled_col = 1
+                    start_row_idx = 0
+                    if rows:
+                        hdr_cells = [str(c or "").replace(" ", "").replace("　", "").replace("_", "").lower() for c in rows[0]]
+                        is_header = any(
+                            any(k in h for k in ("ng語句", "ngワード", "語句", "ワード", "phrase", "word", "禁止語句", "有効", "enabled"))
+                            for h in hdr_cells
+                        )
+                        if is_header:
+                            start_row_idx = 1
+                            for ci, h in enumerate(hdr_cells):
+                                if any(k in h for k in ("有効", "enabled", "on/off", "onoff")):
+                                    enabled_col = ci
+                                elif any(k in h for k in ("ng語句", "ngワード", "語句", "ワード", "phrase", "word", "禁止語句")):
+                                    phrase_col = ci
+
+                    out: list[str] = []
+                    seen_phrases = set()
+                    for r in rows[start_row_idx:]:
+                        if not r or len(r) <= phrase_col or r[phrase_col] is None:
+                            continue
+                        phrase = str(r[phrase_col]).strip()
+                        if not phrase:
+                            continue
+                        if enabled_col is not None and len(r) > enabled_col and r[enabled_col] is not None:
+                            en_raw = str(r[enabled_col]).strip()
+                            if en_raw:
+                                en_bool = normalize_tri_state_bool(en_raw)
+                                if en_bool is False:
+                                    continue
+                        low_p = phrase.lower()
+                        if low_p not in seen_phrases:
+                            seen_phrases.add(low_p)
+                            out.append(phrase)
+                    return out
+                wb.close()
+                if path == target_file and os.path.exists(target_file):
+                    try:
+                        if self.ensure_ai_output_ng_words_sheet(target_file):
+                            return [d["phrase"] for d in _default_ai_output_ng_words() if d["enabled"]]
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        if not found_any_sheet and target_file and os.path.exists(target_file):
+            try:
+                self.ensure_ai_output_ng_words_sheet(target_file)
+            except Exception:
+                pass
+        return [d["phrase"] for d in _default_ai_output_ng_words() if d["enabled"]]
 
     def _extract_sheet_messages(self, sheet) -> list[str]:
         """シートから登録文章（全文）を確実に抽出。列順（タイトル先頭等）や空行に柔軟対応"""
@@ -1641,6 +2881,93 @@ class ConfigManager:
                 print(f"⚠️ 新規ターゲット追記エラー: {e}")
                 break
 
+    def append_filtered_target(
+        self,
+        screen_name: str,
+        target_url: str = "",
+        source_label: str = "",
+        reason: str = "",
+        profile_info: str = "",
+        target_path_override: str = None,
+        display_name: str = "",
+    ) -> tuple[bool, str]:
+        """
+        ターゲット選別(抽出のみ等)で合格したターゲットを「ターゲット履歴」シートに追記保存する。
+        シートが未作成の場合は見やすい見出し付きで自動作成し、既存行との重複は安全にスキップする。
+        戻り値: (新規追記したか, 状態メッセージ)
+        """
+        clean_name = normalize_screen_name(screen_name)
+        if not clean_name:
+            return False, "INVALID_NAME"
+
+        target_file = target_path_override or self.target_list_path
+        if not target_file or not os.path.exists(target_file):
+            return False, "FILE_NOT_FOUND"
+
+        for _attempt in range(5):
+            try:
+                from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+
+                wb = openpyxl.load_workbook(target_file)
+                sheet = self._get_target_sheet(wb)
+                if sheet is None:
+                    sheet = wb.create_sheet(title="ターゲット履歴")
+                    headers = ["アカウント名", "ターゲットURL", "個別メッセージ", "ステータス", "判定メモ", "抽出元"]
+                    thin = Side(style="thin", color="94A3B8")
+                    hdr_border = Border(top=thin, left=thin, bottom=thin, right=thin)
+                    sheet.row_dimensions[1].height = 26
+                    col_widths = [22, 42, 34, 14, 42, 36]
+                    for c_idx, (h_txt, w_val) in enumerate(zip(headers, col_widths), start=1):
+                        col_letter = openpyxl.utils.get_column_letter(c_idx)
+                        sheet.column_dimensions[col_letter].width = w_val
+                        cell = sheet.cell(row=1, column=c_idx, value=h_txt)
+                        cell.fill = PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid")
+                        cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                        cell.alignment = Alignment(horizontal="left", vertical="center")
+                        cell.border = hdr_border
+
+                name_col = 1
+                url_col = 2
+                for c_idx, cell in enumerate(sheet[1], start=1):
+                    val = str(cell.value or "").strip().lower()
+                    if any(k in val for k in ("アカウント名", "ユーザー名", "screen_name")):
+                        name_col = c_idx
+                    elif "url" in val:
+                        url_col = c_idx
+
+                dest_url = str(target_url or "").strip() or f"https://x.com/{clean_name}"
+                exists = False
+                for row_idx in range(2, sheet.max_row + 1):
+                    r_u = normalize_screen_name(str(sheet.cell(row=row_idx, column=name_col).value or "")).lower()
+                    r_url = str(sheet.cell(row=row_idx, column=url_col).value or "").strip().lower()
+                    if r_u == clean_name.lower() or (dest_url and "/status/" in dest_url and r_url == dest_url.lower()):
+                        exists = True
+                        break
+
+                if exists:
+                    wb.close()
+                    return False, "ALREADY_IN_SHEET"
+
+                memo_parts = []
+                if display_name:
+                    memo_parts.append(f"名前:{display_name}")
+                if reason:
+                    memo_parts.append(f"判定:{reason}")
+                if profile_info:
+                    memo_parts.append(profile_info[:140])
+                memo_str = " / ".join(memo_parts)
+                src_str = f"AI選別抽出: {source_label or datetime.now().strftime('%Y-%m-%d %H:%M')}"
+
+                sheet.append([f"@{clean_name}", dest_url, "", "未送信", memo_str, src_str])
+                wb.save(target_file)
+                wb.close()
+                return True, "ADDED"
+            except PermissionError:
+                time.sleep(1.0)
+            except Exception as e:
+                return False, f"ERROR:{e}"
+        return False, "PERMISSION_ERROR"
+
     def load_targets(self, limit: int = 0, target_path_override: str = None) -> list[dict]:
         """「アカウント名.xlsx」のターゲットシートが存在する場合のみ未処理ターゲット一覧を読込"""
         target_file = target_path_override or self.target_list_path
@@ -1881,7 +3208,7 @@ def _should_skip_profile_relpath(rel_parts: tuple[str, ...], is_dir: bool = Fals
             return True
         return False
 
-    if fname_low in _MIGRATION_LOCK_FILE_NAMES or fname_low == ".portable_needs_rebind":
+    if fname_low in _MIGRATION_LOCK_FILE_NAMES or fname_low in (".portable_needs_rebind", ".portable_needs_warmup", ".active_session.lock"):
         return True
     if fname_low.endswith(".tmp") or fname_low.endswith(".lock"):
         return True
@@ -2111,8 +3438,8 @@ def _normalize_excel_paths_after_import(excel_path: str, base_dir: str, clean_id
 
 def export_account_package(base_dir: str, account_id: str, dest_zip_path: str, account_row: dict = None) -> dict:
     """
-    1アカウント分のプロファイル（portable_session.json含む・キャッシュ/ロック除外）と
-    関連データ（アカウント設定行・個別Excel・DB・画像フォルダ・DMパスコード）を .zip に書き出す。
+    1アカウント分のプロファイル（profile/・portable_session.json含む・キャッシュ/ロック除外）と
+    account_manifest.json だけを .zip に書き出す。
     """
     if not account_id or not str(account_id).strip():
         raise ValueError("書き出し対象のアカウントIDが指定されていません。")
@@ -2217,10 +3544,7 @@ def export_account_package(base_dir: str, account_id: str, dest_zip_path: str, a
     tmp_zip = dest_zip_path + ".tmp"
 
     profile_files_written = 0
-    data_files_manifest = []
     skipped_files = []
-    asset_dirs_manifest = []
-    from_shared_template = False
 
     try:
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -2245,47 +3569,9 @@ def export_account_package(base_dir: str, account_id: str, dest_zip_path: str, a
                         except (PermissionError, FileNotFoundError, OSError) as err:
                             skipped_files.append(f"{arc_name} ({err.__class__.__name__})")
 
-            # 2. data/excel/
-            excel_path, is_shared_tmpl = _find_dedicated_excel_for_account(base_dir, raw_account_id)
-            from_shared_template = is_shared_tmpl
-            if excel_path and os.path.isfile(excel_path):
-                excel_arc_name = f"{clean_id}.xlsx" if is_shared_tmpl else os.path.basename(excel_path)
-                arc_path = f"data/excel/{excel_arc_name}"
-                try:
-                    zf.write(excel_path, arc_path)
-                    data_files_manifest.append(f"excel/{excel_arc_name}")
-                except (PermissionError, FileNotFoundError, OSError) as err:
-                    skipped_files.append(f"{arc_path} ({err.__class__.__name__})")
-
-            # 3. data/db/
-            db_path = _find_account_db_file(base_dir, raw_account_id)
-            if db_path and os.path.isfile(db_path):
-                db_arc = f"data/db/{os.path.basename(db_path)}"
-                try:
-                    zf.write(db_path, db_arc)
-                    data_files_manifest.append(f"db/{os.path.basename(db_path)}")
-                except (PermissionError, FileNotFoundError, OSError) as err:
-                    skipped_files.append(f"{db_arc} ({err.__class__.__name__})")
-
-            # 4. data/assets/ (アカウント専用画像フォルダ等があれば同梱)
-            for abs_asset_dir, rel_asset_dir in _find_account_asset_dirs(base_dir, raw_account_id):
-                asset_dirs_manifest.append(rel_asset_dir)
-                for w_root, _, a_files in os.walk(abs_asset_dir):
-                    for af in sorted(a_files):
-                        if af.startswith("~$") or af.lower().endswith(".tmp"):
-                            continue
-                        abs_af = os.path.join(w_root, af)
-                        rel_sub = os.path.relpath(abs_af, base_dir).replace("\\", "/")
-                        arc_af = f"data/assets/{rel_sub}"
-                        try:
-                            zf.write(abs_af, arc_af)
-                            data_files_manifest.append(f"assets/{rel_sub}")
-                        except (PermissionError, FileNotFoundError, OSError) as err:
-                            skipped_files.append(f"{arc_af} ({err.__class__.__name__})")
-
-            # 5. account_manifest.json
+            # 2. account_manifest.json
             manifest = {
-                "format_version": 1,
+                "format_version": 2,
                 "tool": "XAutoTool",
                 "account_id": raw_account_id,
                 "clean_id": clean_id,
@@ -2301,9 +3587,6 @@ def export_account_package(base_dir: str, account_id: str, dest_zip_path: str, a
                 "host_fingerprint": host_fp,
                 "account_row": serialized_row,
                 "passcode": passcode_val,
-                "data_files": data_files_manifest,
-                "asset_dirs": asset_dirs_manifest,
-                "from_shared_template": from_shared_template,
                 "skipped_files": skipped_files,
             }
             zf.writestr("account_manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
@@ -2326,7 +3609,6 @@ def export_account_package(base_dir: str, account_id: str, dest_zip_path: str, a
         "origin_count": origin_count,
         "has_profile": has_profile,
         "profile_file_count": profile_files_written,
-        "data_files": data_files_manifest,
         "skipped_files": skipped_files,
         "zip_size_bytes": os.path.getsize(dest_zip_path) if os.path.isfile(dest_zip_path) else 0,
     }
@@ -2344,10 +3626,9 @@ def inspect_account_package(zip_path: str, base_dir: str = "") -> dict:
         if not infos:
             raise ValueError("ZIPファイルが空です。")
 
-        # 全エントリに対して Zip Slip / 不正パス検証
+        # 全エントリに対して Zip Slip / 不正パス検証（対象は account_manifest.json と profile/ のみ）
         dummy_root = os.path.abspath(base_dir or tempfile.gettempdir())
         profile_entries = 0
-        data_entries = 0
         has_manifest = False
         has_portable_in_zip = False
         for info in infos:
@@ -2364,8 +3645,6 @@ def inspect_account_package(zip_path: str, base_dir: str = "") -> dict:
                 profile_entries += 1
                 if norm == "profile/portable_session.json":
                     has_portable_in_zip = True
-            elif norm.startswith("data/"):
-                data_entries += 1
 
         if not has_manifest:
             raise ValueError("account_manifest.json が見つかりません。このツールで書き出したアカウントZIPファイルを選択してください。")
@@ -2397,15 +3676,10 @@ def inspect_account_package(zip_path: str, base_dir: str = "") -> dict:
 
     conflicts = {
         "existing_profile": False,
-        "existing_excel": False,
-        "existing_db": False,
         "existing_account_row": False,
     }
     if base_dir and os.path.isdir(base_dir):
         conflicts["existing_profile"] = os.path.isdir(os.path.join(base_dir, "browser_profiles", clean_id))
-        ex_path, ex_shared = _find_dedicated_excel_for_account(base_dir, clean_id)
-        conflicts["existing_excel"] = bool(ex_path and not ex_shared and os.path.isfile(ex_path))
-        conflicts["existing_db"] = bool(_find_account_db_file(base_dir, clean_id))
         try:
             acc_cfg = os.path.join(base_dir, "アカウント情報.xlsx")
             if os.path.isfile(acc_cfg):
@@ -2425,7 +3699,7 @@ def inspect_account_package(zip_path: str, base_dir: str = "") -> dict:
 
     return {
         "manifest": manifest,
-        "format_version": manifest.get("format_version", 1),
+        "format_version": manifest.get("format_version", 2),
         "account_id": str(manifest.get("account_id") or clean_id),
         "clean_id": clean_id,
         "exported_at": str(manifest.get("exported_at") or ""),
@@ -2434,8 +3708,6 @@ def inspect_account_package(zip_path: str, base_dir: str = "") -> dict:
         "cookie_count": cookie_count,
         "origin_count": origin_count,
         "profile_entries": profile_entries,
-        "data_entries": data_entries,
-        "data_files": list(manifest.get("data_files") or []),
         "has_account_row": bool(manifest.get("account_row")),
         "has_passcode": bool(manifest.get("passcode")),
         "conflicts": conflicts,
@@ -2612,11 +3884,11 @@ def upsert_account_excel_row(
 
 def import_account_package(base_dir: str, zip_path: str, overwrite_existing: bool = True) -> dict:
     """
-    アカウント書き出し .zip を検証・展開し、以下を安全に復元する：
+    アカウント書き出し .zip (account_manifest.json + profile/) を検証・展開し、以下を安全に復元する：
       - Zip Slip 完全防止
       - browser_profiles/<id>/ 復元（旧DPAPI Cookies* とロックファイルをスキップ/除去し .portable_needs_rebind を配置）
-      - アカウント別 Excel / DB / 画像フォルダ復元（プロファイルパス等の環境補正付き）
-      - アカウント情報.xlsx への Upsert（他アカウント行・既存列を保持）
+      - account_manifest.json の設定行（アカウント情報.xlsx への Upsert）および DMパスコード復元
+      （※ 個別Excel / DB / 画像フォルダ等は触らず、account_manifest.json と profile のみを取り込みます）
     """
     preview = inspect_account_package(zip_path, base_dir=base_dir)
     manifest = preview["manifest"]
@@ -2630,8 +3902,6 @@ def import_account_package(base_dir: str, zip_path: str, overwrite_existing: boo
     removed_dpapi = _cleanup_target_dpapi_cookies_and_locks(profile_dir)
 
     profile_restored_cnt = 0
-    data_restored_files = []
-    restored_excel_paths = []
     skipped_existing_items = []
     rebind_scheduled = False
 
@@ -2643,7 +3913,7 @@ def import_account_package(base_dir: str, zip_path: str, overwrite_existing: boo
             if norm == "account_manifest.json":
                 continue
 
-            # 1. profile/
+            # profile/ のみ復元（旧ZIPに data/ 等が含まれていても無視）
             if norm.startswith("profile/"):
                 rel_sub = norm[len("profile/"):]
                 if not rel_sub:
@@ -2653,7 +3923,7 @@ def import_account_package(base_dir: str, zip_path: str, overwrite_existing: boo
                     continue
                 if any(p.lower() in _MIGRATION_LOCK_FILE_NAMES for p in rel_parts):
                     continue
-                if rel_parts[-1].lower() == ".portable_needs_rebind":
+                if rel_parts[-1].lower() in (".portable_needs_rebind", ".portable_needs_warmup", ".active_session.lock"):
                     continue
 
                 dest_path = _safe_zip_resolve(profile_dir, rel_sub, zip_info=info)
@@ -2666,52 +3936,6 @@ def import_account_package(base_dir: str, zip_path: str, overwrite_existing: boo
                 with zf.open(info, "r") as src, open(dest_path, "wb") as dst:
                     shutil.copyfileobj(src, dst)
                 profile_restored_cnt += 1
-                continue
-
-            # 2. data/
-            if norm.startswith("data/"):
-                sub = norm[len("data/"):]
-                if sub.startswith("excel/"):
-                    fname = os.path.basename(sub[len("excel/"):])
-                    if not fname or fname.startswith("~$"):
-                        continue
-                    if fname in ("アカウント情報.xlsx", "アカウント名.xlsx", "アカウント名情報.xlsx"):
-                        fname = f"{clean_id}.xlsx"
-                    dest_excel = _safe_zip_resolve(base_dir, fname, zip_info=info)
-                    if not overwrite_existing and os.path.exists(dest_excel):
-                        skipped_existing_items.append(norm)
-                        continue
-                    os.makedirs(os.path.dirname(dest_excel), exist_ok=True)
-                    with zf.open(info, "r") as src, open(dest_excel, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    restored_excel_paths.append(dest_excel)
-                    data_restored_files.append(fname)
-                elif sub.startswith("db/"):
-                    fname = os.path.basename(sub[len("db/"):])
-                    if not fname:
-                        continue
-                    from db_manager import get_db_dir
-                    db_dir = get_db_dir(base_dir)
-                    dest_db = _safe_zip_resolve(db_dir, fname, zip_info=info)
-                    if not overwrite_existing and os.path.exists(dest_db):
-                        skipped_existing_items.append(norm)
-                        continue
-                    os.makedirs(os.path.dirname(dest_db), exist_ok=True)
-                    with zf.open(info, "r") as src, open(dest_db, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    data_restored_files.append(f"db/{fname}")
-                elif sub.startswith("assets/"):
-                    rel_asset = sub[len("assets/"):]
-                    if not rel_asset:
-                        continue
-                    dest_asset = _safe_zip_resolve(base_dir, rel_asset, zip_info=info)
-                    if not overwrite_existing and os.path.exists(dest_asset):
-                        skipped_existing_items.append(norm)
-                        continue
-                    os.makedirs(os.path.dirname(dest_asset), exist_ok=True)
-                    with zf.open(info, "r") as src, open(dest_asset, "wb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    data_restored_files.append(rel_asset)
 
     # 復元後のプロファイルから再度 DPAPI Cookies / ロックを除去し、再バインド予約フラグを作成
     removed_dpapi.extend(_cleanup_target_dpapi_cookies_and_locks(profile_dir))
@@ -2734,10 +3958,25 @@ def import_account_package(base_dir: str, zip_path: str, overwrite_existing: boo
     except Exception:
         rebind_scheduled = False
 
-    # 復元されたExcelファイル内の旧環境プロファイルパスを現環境向けに補正
-    normalized_path_count = 0
-    for ep in restored_excel_paths:
-        normalized_path_count += _normalize_excel_paths_after_import(ep, base_dir, clean_id)
+    warmup_flag_path = os.path.join(profile_dir, ".portable_needs_warmup")
+    warmup_scheduled = False
+    try:
+        with open(warmup_flag_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "reason": "zip_import",
+                    "account_id": raw_account_id,
+                    "clean_id": clean_id,
+                    "source_hostname": preview.get("source_hostname", ""),
+                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                },
+                f,
+                ensure_ascii=False,
+                indent=2,
+            )
+        warmup_scheduled = True
+    except Exception:
+        warmup_scheduled = False
 
     # DMパスコード復元
     passcode_restored = False
@@ -2770,14 +4009,13 @@ def import_account_package(base_dir: str, zip_path: str, overwrite_existing: boo
         "clean_id": clean_id,
         "profile_dir": profile_dir,
         "profile_files_restored": profile_restored_cnt,
-        "data_files_restored": data_restored_files,
         "has_portable_session": preview["has_portable_session"],
         "cookie_count": preview["cookie_count"],
         "origin_count": preview["origin_count"],
         "dpapi_removed_count": len(removed_dpapi),
         "rebind_scheduled": rebind_scheduled,
+        "warmup_scheduled": warmup_scheduled,
         "excel_upsert_status": excel_upsert_status,
         "passcode_restored": passcode_restored,
-        "normalized_path_count": normalized_path_count,
         "skipped_existing_items": skipped_existing_items,
     }
