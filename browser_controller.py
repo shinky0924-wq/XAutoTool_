@@ -3571,7 +3571,7 @@ class XBrowserController:
                 pass
             return "DM_REJECTED", "入力エリア非活性 (DM拒否またはタイムアウト)"
 
-        # 8. 入力エリアをクリック＆安全・確実な全文章入力 (insert_text)
+        # 8. 入力エリアをクリック＆人間らしい1文字ずつのタイピング入力
         c_box = composer.first.bounding_box()
         if c_box:
             self.bezier_mouse_move(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
@@ -3583,8 +3583,8 @@ class XBrowserController:
             p_name = self.get_profile_display_name(clean_target)
             message_text = format_template_message(message_text, p_name, clean_target, preserve_unresolved=False)
 
-        print("   ⌨️ 登録文章の安全入力（複数行・全角文字・絵文字100%完全入力）を実行中...")
-        self.input_message_safely(composer.first, message_text)
+        print("   ⌨️ 人間らしいタイピングでDM本文を1文字ずつ入力中...")
+        self.human_type(composer.first, message_text)
         time.sleep(random.uniform(1.0, 1.8))
 
         # 9. 送信ボタン (data-testid="dmComposerSendButton") の検出＆クリック
@@ -4538,20 +4538,42 @@ class XBrowserController:
                         quote_menu = page.locator('div[role="menuitem"]').filter(has_text="Quote")
 
                     if quote_menu.count() > 0:
-                        quote_menu.first.click()
-                        time.sleep(1.5)
+                        q_box = quote_menu.first.bounding_box()
+                        if q_box:
+                            self.bezier_mouse_move(q_box["x"] + q_box["width"] / 2, q_box["y"] + q_box["height"] / 2)
+                            time.sleep(random.uniform(0.2, 0.45))
+                            page.mouse.click(q_box["x"] + q_box["width"] / 2, q_box["y"] + q_box["height"] / 2)
+                        else:
+                            quote_menu.first.click()
+                        time.sleep(random.uniform(1.2, 2.0))
                         composer = page.locator('div[data-testid="tweetTextarea_0"]')
+                        try:
+                            composer.first.wait_for(timeout=6000)
+                        except Exception:
+                            pass
                         if composer.count() > 0:
+                            c_box = composer.first.bounding_box()
+                            if c_box:
+                                self.bezier_mouse_move(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
+                                page.mouse.click(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
+                                time.sleep(0.4)
+                            print("   ⌨️ 人間らしいタイピングで取得ツイートへの引用文面を1文字ずつ入力中...")
                             self.human_type(composer.first, quote_text)
-                            time.sleep(1.0)
+                            time.sleep(random.uniform(1.0, 2.0))
                             send_btn = page.locator('button[data-testid="tweetButton"]')
                             if send_btn.count() > 0:
-                                send_btn.first.click()
+                                s_box = send_btn.first.bounding_box()
+                                if s_box:
+                                    self.bezier_mouse_move(s_box["x"] + s_box["width"] / 2, s_box["y"] + s_box["height"] / 2)
+                                    time.sleep(random.uniform(0.4, 0.8))
+                                    page.mouse.click(s_box["x"] + s_box["width"] / 2, s_box["y"] + s_box["height"] / 2)
+                                else:
+                                    send_btn.first.click()
                                 self._capture_created_post_url_after_submit(
                                     page,
                                     target_url=self.last_acted_tweet_url or tweet_url,
                                     sent_text=quote_text,
-                                    wait_sec=3.2,
+                                    wait_sec=random.uniform(2.8, 3.8),
                                 )
                                 return "SUCCESS", "取得ツイートに引用RT完了"
                 else:
@@ -4611,20 +4633,42 @@ class XBrowserController:
             quote_menu = page.locator('div[role="menuitem"]').filter(has_text="Quote")
 
         if quote_menu.count() > 0:
-            quote_menu.first.click()
-            time.sleep(1.5)
+            q_box = quote_menu.first.bounding_box()
+            if q_box:
+                self.bezier_mouse_move(q_box["x"] + q_box["width"] / 2, q_box["y"] + q_box["height"] / 2)
+                time.sleep(random.uniform(0.2, 0.45))
+                page.mouse.click(q_box["x"] + q_box["width"] / 2, q_box["y"] + q_box["height"] / 2)
+            else:
+                quote_menu.first.click()
+            time.sleep(random.uniform(1.2, 2.0))
             composer = page.locator('div[data-testid="tweetTextarea_0"]')
+            try:
+                composer.first.wait_for(timeout=6000)
+            except Exception:
+                pass
             if composer.count() > 0:
+                c_box = composer.first.bounding_box()
+                if c_box:
+                    self.bezier_mouse_move(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
+                    page.mouse.click(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
+                    time.sleep(0.4)
+                print("   ⌨️ 人間らしいタイピングで引用文面を1文字ずつ入力中...")
                 self.human_type(composer.first, quote_text)
-                time.sleep(1.0)
+                time.sleep(random.uniform(1.0, 2.0))
                 send_btn = page.locator('button[data-testid="tweetButton"]')
                 if send_btn.count() > 0:
-                    send_btn.first.click()
+                    s_box = send_btn.first.bounding_box()
+                    if s_box:
+                        self.bezier_mouse_move(s_box["x"] + s_box["width"] / 2, s_box["y"] + s_box["height"] / 2)
+                        time.sleep(random.uniform(0.4, 0.8))
+                        page.mouse.click(s_box["x"] + s_box["width"] / 2, s_box["y"] + s_box["height"] / 2)
+                    else:
+                        send_btn.first.click()
                     self._capture_created_post_url_after_submit(
                         page,
                         target_url=self.last_acted_tweet_url,
                         sent_text=quote_text,
-                        wait_sec=3.2,
+                        wait_sec=random.uniform(2.8, 3.8),
                     )
                     return "SUCCESS", "引用RT完了"
         return "FAILED", "引用RT失敗"
@@ -5072,98 +5116,123 @@ class XBrowserController:
 
     def input_message_safely(self, composer_locator, text: str):
         """
-        Twitter(X)のcontenteditable入力欄 (Draft.js / Lexical) への安全・確実なテキスト入力
-        - 全文（複数行・改行・絵文字・記号含む）を確実に100%欠落なく入力
+        Twitter(X)のcontenteditable入力欄 (Draft.js / Lexical) への人間らしいタイピング入力
+        - コピペ（ClipboardEvent / 一括insert_text）を使わず、human_type で1文字ずつ入力
         - 途中送信（誤Enter）を完全防止（改行はShift+Enterで安全に挿入）
-        - 全角文字・絵文字・長文も完全に反映（「一部しか送信されない」不具合を完全解消）
         """
-        page = self.ensure_page()
-        try:
-            composer_locator.click()
-            time.sleep(0.4)
-        except Exception:
-            pass
-
-        lines = [l for l in str(text or "").splitlines()]
-        clean_text = "\n".join(lines).strip()
+        clean_text = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
         if not clean_text:
             return
-
-        # 1. まず全行（複数行・改行・絵文字含む）をクリップボード貼付イベントで一括挿入
-        pasted = False
-        try:
-            pasted = page.evaluate('''(data) => {
-                const el = document.activeElement;
-                if (!el) return false;
-                const dt = new DataTransfer();
-                dt.setData('text/plain', data.text);
-                const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
-                el.dispatchEvent(ev);
-                return true;
-            }''', {"text": clean_text})
-            time.sleep(0.5)
-            cur_val = page.evaluate("() => { const el = document.activeElement; if (!el) return ''; return (typeof el.value === 'string') ? el.value : (el.innerText || el.textContent || ''); }")
-            if len(str(cur_val).strip()) >= len(clean_text) * 0.7:
-                pasted = True
-            else:
-                pasted = False
-        except Exception:
-            pasted = False
-
-        # 2. クリップボード貼付が無効または不完全な場合：行単位の安全入力 (Shift+Enter 改行)
-        if not pasted:
-            try:
-                page.keyboard.press("Control+A")
-                time.sleep(0.05)
-                page.keyboard.press("Backspace")
-                time.sleep(0.1)
-            except Exception:
-                pass
-
-            for i, line in enumerate(lines):
-                if line:
-                    try:
-                        page.keyboard.insert_text(line)
-                    except Exception:
-                        page.keyboard.type(line)
-                    time.sleep(random.uniform(0.05, 0.12))
-                if i < len(lines) - 1:
-                    # Twitter DM では Enter は送信になってしまうため、必ず Shift+Enter で改行する
-                    page.keyboard.press("Shift+Enter")
-                    time.sleep(random.uniform(0.08, 0.18))
-
-        time.sleep(random.uniform(0.6, 1.2))
+        self.human_type(composer_locator, clean_text)
+        time.sleep(random.uniform(0.4, 0.9))
 
     def human_type(self, locator, text: str):
         """
         人間らしいタイピング:
-        - ターゲット要素のクリック＆フォーカス
-        - 1文字ごとの打鍵間隔ゆらぎ (40ms〜120ms)
-        - 句読点（、。！？）や改行での小休止
-        - React controlled input イベントの発火
+        - ターゲット要素の自然なクリック＆フォーカス
+        - 1文字ごとの打鍵間隔ゆらぎ + たまに入る呼吸/思考の間
+        - 句読点（、。！？）やスペース・改行（Shift+Enter）での自然な小休止
+        - 全角文字/絵文字/特殊記号もコピペせず1文字ずつフォールバック入力
+        - 入力後の文字欠落チェック（欠落時のみ1文字ずつ再入力、コピペ不使用）
         """
+        clean_text = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not clean_text:
+            return
+
         page = self.ensure_page()
         if locator is not None:
+            focused = False
             try:
-                locator.click(force=True, timeout=3000)
+                box = locator.bounding_box()
+                if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
+                    tx = box["x"] + min(28.0, box["width"] * 0.35) + random.uniform(-4.0, 4.0)
+                    ty = box["y"] + box["height"] / 2 + random.uniform(-3.0, 3.0)
+                    self.bezier_mouse_move(tx, ty)
+                    time.sleep(random.uniform(0.08, 0.2))
+                    page.mouse.click(tx, ty)
+                    focused = True
+            except Exception:
+                focused = False
+            try:
+                if not focused:
+                    locator.click(force=True, timeout=3000)
                 locator.focus()
-                time.sleep(0.1)
+                time.sleep(random.uniform(0.12, 0.28))
             except Exception:
                 pass
-        for char in text:
-            if char == "\n":
-                page.keyboard.press("Shift+Enter")
-            else:
-                try:
-                    page.keyboard.type(char)
-                except Exception:
-                    pass
-            if char in ["、", ",", "，"]:
-                time.sleep(random.uniform(0.2, 0.4))
-            elif char in ["。", ".", "!", "?", "！", "？", "\n"]:
-                time.sleep(random.uniform(0.35, 0.7))
-            else:
-                time.sleep(random.uniform(0.04, 0.11))
+
+        def _type_chars_humanly(chars: str, use_insert_text: bool = False):
+            burst_speed = random.uniform(0.85, 1.2)
+            chars_since_pause = 0
+            next_pause_at = random.randint(12, 26)
+
+            for ch in chars:
+                if ch == "\n":
+                    # DM欄などで単なるEnterは途中送信になるため、必ずShift+Enterで改行
+                    page.keyboard.press("Shift+Enter")
+                    time.sleep(random.uniform(0.32, 0.65))
+                    chars_since_pause = 0
+                    continue
+
+                typed_ok = False
+                if use_insert_text:
+                    try:
+                        page.keyboard.insert_text(ch)
+                        typed_ok = True
+                    except Exception:
+                        typed_ok = False
+                if not typed_ok:
+                    try:
+                        page.keyboard.type(ch)
+                        typed_ok = True
+                    except Exception:
+                        typed_ok = False
+                if not typed_ok:
+                    try:
+                        page.keyboard.insert_text(ch)
+                    except Exception:
+                        pass
+
+                chars_since_pause += 1
+                if ch in ["、", ",", "，"]:
+                    time.sleep(random.uniform(0.20, 0.42))
+                elif ch in ["。", ".", "!", "?", "！", "？"]:
+                    time.sleep(random.uniform(0.35, 0.72))
+                    chars_since_pause = 0
+                elif ch in [" ", "　"]:
+                    time.sleep(random.uniform(0.09, 0.20))
+                else:
+                    delay = random.uniform(0.04, 0.115) * burst_speed
+                    if chars_since_pause >= next_pause_at:
+                        delay += random.uniform(0.18, 0.44)
+                        chars_since_pause = 0
+                        next_pause_at = random.randint(12, 28)
+                        burst_speed = random.uniform(0.82, 1.25)
+                    time.sleep(delay)
+
+        _type_chars_humanly(clean_text, use_insert_text=False)
+
+        # Draft.js / Lexical 等で1文字打ちが欠落した場合の救済（コピペではなく1文字ずつ再入力）
+        expected_non_nl = len(clean_text.replace("\n", ""))
+        if expected_non_nl >= 4:
+            try:
+                cur_val = page.evaluate(
+                    "() => { const el = document.activeElement; if (!el) return ''; "
+                    "return (typeof el.value === 'string') ? el.value : (el.innerText || el.textContent || ''); }"
+                )
+            except Exception:
+                cur_val = None
+            if isinstance(cur_val, str):
+                cur_non_nl = len(cur_val.replace("\n", "").replace("\r", "").strip())
+                if cur_non_nl < expected_non_nl * 0.7:
+                    try:
+                        page.keyboard.press("Control+A")
+                        time.sleep(0.08)
+                        page.keyboard.press("Backspace")
+                        time.sleep(0.15)
+                    except Exception:
+                        pass
+                    _type_chars_humanly(clean_text, use_insert_text=True)
 
     def _wait_for_page_render_or_reload(
         self,
