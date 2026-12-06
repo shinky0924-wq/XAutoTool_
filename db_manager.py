@@ -459,6 +459,20 @@ class DatabaseManager:
                 ON auto_delete_queue(action_type, status)
             """)
 
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS recent_sent_texts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    account_id TEXT NOT NULL DEFAULT '' COLLATE NOCASE,
+                    action_type TEXT NOT NULL,
+                    sent_text TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_recent_sent_lookup
+                ON recent_sent_texts(account_id, action_type, id DESC)
+            """)
+
             conn.commit()
 
     def is_user_unavailable(self, target_screen_name: str) -> bool:
@@ -606,6 +620,47 @@ class DatabaseManager:
                 """, (clean_name.lower(), f"{status}: {snip_str}"[:120]))
 
             conn.commit()
+
+    def record_sent_message_text(self, account_id: str, action_type: str, sent_text: str, keep_limit: int = 50):
+        """直近送信文面の重複チェック用に、実際に送信成功した本文を記録（最新 keep_limit 件保持）"""
+        body = str(sent_text or "").strip()
+        if not body:
+            return
+        act = normalize_action_type(action_type or "DM")
+        acc_key = (normalize_screen_name(account_id) or str(account_id or "").strip().lstrip("@")).lower()
+        limit_n = max(10, int(keep_limit or 50))
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO recent_sent_texts (account_id, action_type, sent_text, created_at)
+                VALUES (?, ?, ?, datetime('now', 'localtime'))
+            """, (acc_key, act, body))
+            cursor.execute("""
+                DELETE FROM recent_sent_texts
+                WHERE account_id = ? AND action_type = ?
+                  AND id NOT IN (
+                      SELECT id FROM recent_sent_texts
+                      WHERE account_id = ? AND action_type = ?
+                      ORDER BY id DESC
+                      LIMIT ?
+                  )
+            """, (acc_key, act, acc_key, act, limit_n))
+            conn.commit()
+
+    def get_recent_sent_messages(self, account_id: str, action_type: str, limit: int = 20) -> list[str]:
+        """指定アカウント・アクションの直近送信済み本文一覧（新しい順）を取得"""
+        act = normalize_action_type(action_type or "DM")
+        acc_key = (normalize_screen_name(account_id) or str(account_id or "").strip().lstrip("@")).lower()
+        lim = max(1, int(limit or 20))
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                SELECT sent_text FROM recent_sent_texts
+                WHERE account_id = ? AND action_type = ?
+                ORDER BY id DESC
+                LIMIT ?
+            """, (acc_key, act, lim))
+            return [str(row[0]).strip() for row in cursor.fetchall() if row and str(row[0] or "").strip()]
 
     def fetch_history(self, action_filter: str = "ALL", limit: int = 300) -> list[dict]:
         """GUI・管理用に履歴レコード一覧を取得（アクション絞込対応）"""

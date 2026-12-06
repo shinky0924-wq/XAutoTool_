@@ -832,6 +832,8 @@ class AIGenerator:
         raw_media: str,
         raw_profile: str,
         safe_my_acc: str,
+        raw_recent_posts: str = "",
+        safe_quoted: str = "",
     ) -> str:
         raw_pattern = str(pattern or "").strip()
         had_tag = any(
@@ -839,13 +841,16 @@ class AIGenerator:
             for t in (
                 "{投稿情報}", "{投稿者}", "{投稿者ID}", "{投稿URL}",
                 "{投稿本文}", "{元ポスト}", "{添付情報}", "{画像情報}",
-                "{プロフィール情報}", "{自分のアカウント}"
+                "{プロフィール情報}", "{直近ポスト}", "{過去ポスト}", "{直近ツイート}",
+                "{引用元ポスト}", "{引用ポスト}", "{自分のアカウント}"
             )
         )
         rendered = apply_tags_fn(raw_pattern)
         filled_untagged = False
         has_body_data = ("{投稿情報}" in raw_pattern) or ("{投稿本文}" in raw_pattern)
         has_parent_data = ("{投稿情報}" in raw_pattern) or ("{元ポスト}" in raw_pattern)
+        has_recent_data = any(t in raw_pattern for t in ("{投稿情報}", "{直近ポスト}", "{過去ポスト}", "{直近ツイート}", "{過去ツイート}"))
+        has_quoted_data = any(t in raw_pattern for t in ("{投稿情報}", "{引用元ポスト}", "{引用ポスト}", "{引用元}"))
 
         display_author = (
             f"@{safe_author_id}"
@@ -854,6 +859,8 @@ class AIGenerator:
         )
         eff_media_val = raw_media.strip() if raw_media and raw_media.strip() else "なし（または取得不可）"
         eff_profile_val = raw_profile.strip() if raw_profile and raw_profile.strip() else "不明（取得不可）"
+        eff_recent_val = raw_recent_posts.strip() if raw_recent_posts and raw_recent_posts.strip() else "なし（または取得不可）"
+        eff_quoted_val = safe_quoted.strip() if safe_quoted and safe_quoted.strip() else "なし"
 
         out_lines = []
         for line in rendered.splitlines():
@@ -921,6 +928,17 @@ class AIGenerator:
                 "相手プロフィール", "アカウントプロフィール", "bio"
             ):
                 matched_val = eff_profile_val
+            elif label_key_nono in (
+                "直近ポスト", "過去ポスト", "直近ツイート", "過去ツイート", "直近投稿", "過去投稿",
+                "相手直近ポスト", "対象者直近ポスト", "投稿者直近ポスト", "タイムライン"
+            ):
+                has_recent_data = True
+                matched_val = f'\n"""\n{eff_recent_val}\n"""' if raw_recent_posts.strip() else eff_recent_val
+                is_block_val = bool(raw_recent_posts.strip())
+            elif label_key_nono in ("引用元ポスト", "引用元ツイート", "引用ポスト", "引用ツイート", "引用元"):
+                has_quoted_data = True
+                matched_val = f'\n"""\n{eff_quoted_val}\n"""' if safe_quoted.strip() else eff_quoted_val
+                is_block_val = bool(safe_quoted.strip())
             elif label_key_nono in ("自分アカウント", "送信元アカウント", "使用アカウント", "自アカウント"):
                 matched_val = f"@{safe_my_acc}"
 
@@ -937,6 +955,10 @@ class AIGenerator:
         result = "\n".join(out_lines)
         if safe_parent and not has_parent_data:
             result += f'\n\n【元ポスト（会話の前提）】\n"""\n{safe_parent}\n"""'
+        if safe_quoted and not has_quoted_data:
+            result += f'\n\n【引用元ポスト】\n"""\n{safe_quoted}\n"""'
+        if raw_recent_posts.strip() and not has_recent_data:
+            result += f'\n\n【対象者の直近ポスト（プロフィール閲覧取得）】\n"""\n{raw_recent_posts.strip()}\n"""'
 
         if not had_tag:
             if not filled_untagged:
@@ -958,7 +980,9 @@ class AIGenerator:
         media_info: str = "",
         author_id: str = "",
         my_account_id: str = "",
-        profile_info: str = ""
+        profile_info: str = "",
+        recent_posts: Optional[list[str]] = None,
+        quoted_text: str = "",
     ) -> str:
         if isinstance(prompt_config, dict) and prompt_config.get("_raw_prompt_override"):
             return str(prompt_config.get("_raw_prompt_override") or "")
@@ -981,11 +1005,20 @@ class AIGenerator:
                 author_id = str(prompt_config.get("_runtime_author_id", "") or "").strip()
             if not my_account_id:
                 my_account_id = str(prompt_config.get("_runtime_my_account_id", "") or "").strip()
+            if recent_posts is None and prompt_config.get("_runtime_recent_posts") is not None:
+                recent_posts = list(prompt_config.get("_runtime_recent_posts") or [])
+            if not quoted_text:
+                quoted_text = str(prompt_config.get("_runtime_quoted_text", "") or "").strip()
 
         raw_media_str = media_info.strip() if media_info else ""
         raw_profile_str = profile_info.strip() if profile_info else ""
+        raw_quoted_str = quoted_text.strip() if quoted_text else ""
+        recent_posts_clean = [str(rp or "").strip() for rp in (recent_posts or []) if str(rp or "").strip()]
+        raw_recent_block = "\n".join(f"{i}. {rp}" for i, rp in enumerate(recent_posts_clean, 1)) if recent_posts_clean else ""
         safe_media = raw_media_str if raw_media_str else "なし"
         safe_profile = raw_profile_str if raw_profile_str else "なし"
+        safe_quoted = raw_quoted_str if raw_quoted_str else "なし"
+        safe_recent = raw_recent_block if raw_recent_block else "なし"
         safe_author_id = (author_id or safe_name).lstrip("@").strip() or "ユーザー"
         safe_my_acc = my_account_id.lstrip("@").strip() or "未設定"
 
@@ -994,6 +1027,9 @@ class AIGenerator:
             extra_ctx_lines += f"\n・投稿画像・添付情報: {raw_media_str}"
         if raw_profile_str:
             extra_ctx_lines += f"\n・プロフィール情報: {raw_profile_str}"
+
+        quoted_ctx_block = f'\n\n【引用元ポスト】\n"""\n{raw_quoted_str}\n"""' if raw_quoted_str else ""
+        recent_ctx_block = f'\n\n【対象者の直近ポスト（プロフィール閲覧取得 {len(recent_posts_clean)}件）】\n"""\n{raw_recent_block}\n"""' if raw_recent_block else ""
 
         if has_parent:
             safe_post_body = post_text.strip() if post_text and post_text.strip() else "（返信本文取得不可・元ポストや対象者に合わせて自然な共感メッセージを作成）"
@@ -1009,7 +1045,7 @@ class AIGenerator:
 【対象者の返信内容】
 \"\"\"
 {safe_post_body}
-\"\"\""""
+\"\"\"{quoted_ctx_block}{recent_ctx_block}"""
             context_note = f"\n※【元ポスト（会話の前提）】と【対象者の返信内容】の両方の文脈を踏まえ、対象者（@{safe_name}）の返信内容に沿った自然な{action_label}を作成してください。"
         else:
             safe_post_body = post_text.strip() if post_text and post_text.strip() else "（投稿本文取得不可・投稿者名や文脈に合わせて自然な応援/共感メッセージを作成）"
@@ -1019,7 +1055,7 @@ class AIGenerator:
 ・投稿本文:
 \"\"\"
 {safe_post_body}
-\"\"\""""
+\"\"\"{quoted_ctx_block}{recent_ctx_block}"""
             context_note = ""
 
         def _apply_tags(tmpl: str) -> str:
@@ -1032,6 +1068,13 @@ class AIGenerator:
             out = out.replace("{添付情報}", safe_media)
             out = out.replace("{画像情報}", safe_media)
             out = out.replace("{プロフィール情報}", safe_profile)
+            out = out.replace("{直近ポスト}", safe_recent)
+            out = out.replace("{過去ポスト}", safe_recent)
+            out = out.replace("{直近ツイート}", safe_recent)
+            out = out.replace("{過去ツイート}", safe_recent)
+            out = out.replace("{引用元ポスト}", safe_quoted)
+            out = out.replace("{引用ポスト}", safe_quoted)
+            out = out.replace("{引用元}", safe_quoted)
             out = out.replace("{自分のアカウント}", safe_my_acc)
             out = out.replace("{元ポスト}", safe_parent if safe_parent else "なし")
             return out
@@ -1140,6 +1183,8 @@ class AIGenerator:
                     raw_media=raw_media_str,
                     raw_profile=raw_profile_str,
                     safe_my_acc=safe_my_acc,
+                    raw_recent_posts=raw_recent_block,
+                    safe_quoted=raw_quoted_str,
                 )
                 if rendered_post.lstrip().startswith(("【対象の投稿情報", "【投稿情報", "【対象投稿", "【取得情報", "【相手の投稿")) or "\n【対象の投稿情報" in rendered_post:
                     parts.append(rendered_post)
@@ -1705,6 +1750,8 @@ class AIGenerator:
         profile_info: str = "",
         max_same_ai_attempts: int = 3,
         output_ng_words: Optional[list[str]] = None,
+        recent_posts: Optional[list[str]] = None,
+        quoted_text: str = "",
     ) -> Tuple[bool, str, str]:
         """
         プライマリAI生成を実行し、生成不可/拒否応答時は同じAIへ最大3回まで再試行してからスキップする。
@@ -1721,12 +1768,16 @@ class AIGenerator:
                     pass
             print(msg)
 
-        eff_prompt_cfg = dict(prompt_config) if isinstance(prompt_config, dict) else prompt_config
+        eff_prompt_cfg = dict(prompt_config) if isinstance(prompt_config, dict) else ({} if (recent_posts or quoted_text or media_info or profile_info or author_id or my_account_id) else prompt_config)
         if isinstance(eff_prompt_cfg, dict):
             eff_prompt_cfg["_runtime_media_info"] = media_info or eff_prompt_cfg.get("_runtime_media_info", "")
             eff_prompt_cfg["_runtime_profile_info"] = profile_info or eff_prompt_cfg.get("_runtime_profile_info", "")
             eff_prompt_cfg["_runtime_author_id"] = author_id or eff_prompt_cfg.get("_runtime_author_id", "")
             eff_prompt_cfg["_runtime_my_account_id"] = my_account_id or eff_prompt_cfg.get("_runtime_my_account_id", "")
+            if recent_posts is not None:
+                eff_prompt_cfg["_runtime_recent_posts"] = [str(p or "").strip() for p in recent_posts if str(p or "").strip()]
+            if quoted_text:
+                eff_prompt_cfg["_runtime_quoted_text"] = quoted_text
             if "_resolved_post_format" not in eff_prompt_cfg:
                 raw_pf = str(eff_prompt_cfg.get("post_format", "__AUTO__") if "post_format" in eff_prompt_cfg else "__AUTO__").strip()
                 eff_prompt_cfg["_resolved_post_format"] = cls._resolve_post_format_pattern(raw_pf)
@@ -1752,6 +1803,8 @@ class AIGenerator:
             author_id=author_id,
             my_account_id=my_account_id,
             profile_info=profile_info,
+            recent_posts=recent_posts,
+            quoted_text=quoted_text,
         )
         est_prompt_tok = cls.estimate_tokens(preview_prompt)
         if not is_screening:
@@ -3793,22 +3846,62 @@ class AIDedicatedWindowManager:
         """Google Gemini Web UI (https://gemini.google.com/app) 連携"""
         try:
             target = custom_url or "https://gemini.google.com/app"
+            cur_url = (ai_page.url or "").lower()
+            is_login_screen = any(m in cur_url for m in ["accounts.google.com", "signin"])
+
+            # 未ログイン状態での "New chat" クリックによる「Clear current chat & create new one?」モーダルや
+            # 過去会話の混入を防ぐため、既にGemini画面を開いている場合はページリロードで新規チャット化する
+            if "gemini.google.com" in cur_url and not is_login_screen:
+                print("🔄 [AI専用ウィンドウ] Gemini画面をリロードして新しいチャットを開きます...")
+                try:
+                    ai_page.goto(target, timeout=35000, wait_until="domcontentloaded")
+                    time.sleep(2.2)
+                except Exception as ge:
+                    print(f"   ⚠️ Geminiページリロード通知: {ge}")
+
+            input_selectors = [
+                'div.ql-editor[contenteditable="true"]',
+                'rich-textarea div[contenteditable="true"]',
+                'div[role="textbox"][contenteditable="true"]',
+                'textarea[placeholder*="Gemini"]',
+                'textarea',
+            ]
             input_el = cls._wait_for_input_or_login(
                 ai_page,
-                input_selectors=[
-                    'div.ql-editor[contenteditable="true"]',
-                    'rich-textarea div[contenteditable="true"]',
-                    'div[role="textbox"][contenteditable="true"]',
-                    'textarea[placeholder*="Gemini"]',
-                    'textarea',
-                ],
+                input_selectors=input_selectors,
                 service_label="Google Gemini",
                 target_url=target,
                 login_markers=["accounts.google.com", "signin"],
-                new_chat_selectors=['a[href="/app"]', 'button[aria-label*="新しいチャット"]', 'button[aria-label*="New chat"]']
+                new_chat_selectors=None,
             )
             if input_el is None:
                 return False, "Geminiの入力欄が検出できませんでした（Googleログイン未完了またはUI変更）"
+
+            # 万一リロード直後に確認モーダル("Clear current chat & create new one?")等が残っていた場合は再度リロード
+            try:
+                has_clear_dialog = bool(ai_page.evaluate("""() => {
+                    const txt = (document.body && document.body.innerText) || '';
+                    if (txt.includes('Clear current chat') || txt.includes('現在のチャットを消去')) return true;
+                    const dlg = document.querySelector('[role="dialog"], mat-dialog-container');
+                    if (dlg && (dlg.innerText || '').match(/Clear current chat|New chat|現在のチャットを消去/i)) return true;
+                    return false;
+                }"""))
+                if has_clear_dialog:
+                    print("🔄 [AI専用ウィンドウ] Gemini確認モーダルを検知したため再リロードして回避します...")
+                    ai_page.goto(target, timeout=35000, wait_until="domcontentloaded")
+                    time.sleep(2.5)
+                    input_el = cls._wait_for_input_or_login(
+                        ai_page,
+                        input_selectors=input_selectors,
+                        service_label="Google Gemini",
+                        target_url=target,
+                        login_markers=["accounts.google.com", "signin"],
+                        new_chat_selectors=None,
+                    )
+                    if input_el is None:
+                        return False, "Geminiの再リロード後に入力欄が検出できませんでした"
+            except Exception:
+                pass
 
             return cls._submit_and_stream_response(
                 ai_page,

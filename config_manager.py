@@ -258,6 +258,36 @@ def _default_skip_behavior_settings() -> dict:
     }
 
 
+def _default_safety_guard_settings() -> dict:
+    return {
+        "rate_limit_immediate_stop": True,    # 制限・HTTP 429検知時・即座停止 (True=1=ON / False=0=OFF)
+        "rate_limit_cooldown_hours": 12.0,    # 制限検知時の待機時間 (時間 / 0=当日停止)
+        "organic_browsing_enabled": True,     # 人間らしい閲覧・寄り道行動 (True=1=ON / False=0=OFF)
+        "duplicate_text_guard_enabled": True, # 送信文面重複チェック・自動変化 (True=1=ON / False=0=OFF)
+    }
+
+
+def _parse_float_hours(val_raw, default_val: float = 12.0) -> float:
+    raw = str(val_raw if val_raw is not None else "").translate(_FULLWIDTH_TRANS).strip()
+    if not raw:
+        return max(0.0, float(default_val))
+    low = raw.lower()
+    if any(k in low for k in ("当日停止", "今日停止", "本日停止", "endofday", "today")):
+        return 0.0
+    m = re.search(r'(\d+(?:\.\d+)?)', raw)
+    if not m:
+        return max(0.0, float(default_val))
+    try:
+        num = float(m.group(1))
+    except Exception:
+        return max(0.0, float(default_val))
+    if "分" in low or re.search(r'(?:min|m)\b', low):
+        return max(0.0, num / 60.0)
+    if "日" in low or re.search(r'(?:day|d)\b', low):
+        return max(0.0, num * 24.0)
+    return max(0.0, num)
+
+
 def _parse_float_minutes(val_raw, default_val: float = 0.0) -> float:
     raw = str(val_raw if val_raw is not None else "").translate(_FULLWIDTH_TRANS).strip()
     if not raw:
@@ -297,6 +327,48 @@ def normalize_tri_state_bool(val, invert: bool = False):
     if res_b is None:
         return None
     return (not res_b) if invert else res_b
+
+
+def normalize_media_block_mode(val, default: str = "2") -> str:
+    """
+    通信軽量化・メディアブロック方式を正規化:
+      '2' = 安全軽量（推奨初期値: タイムラインの画像・動画のみ遮断 / Webフォント・UIアイコンは通常読込）
+      '1' = 全遮断（画像・動画・フォント等をすべて遮断）
+      '0' = 通常読込（遮断なし）
+    """
+    eff_def = str(default or "2").strip()
+    if eff_def not in ("0", "1", "2"):
+        eff_def = "2"
+    if val is None:
+        return eff_def
+    if isinstance(val, bool):
+        return "2" if val else "0"
+    if isinstance(val, (int, float)):
+        try:
+            iv = int(val)
+            if iv in (0, 1, 2):
+                return str(iv)
+        except Exception:
+            pass
+    raw = str(val).translate(_FULLWIDTH_TRANS).strip()
+    if not raw:
+        return eff_def
+    low = raw.replace(" ", "").replace("　", "").replace("_", "").lower()
+    if "安全軽量" in low or low in ("2", "2.0", "safe", "safelight", "light"):
+        return "2"
+    if "全遮断" in low or low in ("1", "1.0", "all", "full", "blockall"):
+        return "1"
+    if any(k in low for k in ("通常読込", "通常", "normal")) or low in ("0", "0.0", "false", "off", "no", "無効", "なし"):
+        return "0"
+    if low.startswith("2"):
+        return "2"
+    if low.startswith("1"):
+        return "1"
+    if low.startswith("0"):
+        return "0"
+    if low in ("true", "yes", "on", "有効"):
+        return "2"
+    return eff_def
 
 
 def normalize_warmup_mode_excel(val) -> str:
@@ -600,7 +672,7 @@ class ConfigManager:
             "ai_dedicated_window": True,
             "ai_api_key": "",
             "ai_prompt": "",
-            "block_media": True,
+            "block_media": "2",
             "dm_passcode": "",
             "active_hours": "",
             "actions": {
@@ -616,6 +688,7 @@ class ConfigManager:
             "target_filter": _default_target_filter_settings(),
             "anti_detection": _default_anti_detection_settings(),
             "skip_behavior": _default_skip_behavior_settings(),
+            "safety_guard": _default_safety_guard_settings(),
             "ai_output_ng_words": [],
         }
 
@@ -648,8 +721,8 @@ class ConfigManager:
                     res["ai_model"] = str(v).strip()
                 elif any(m in kc for m in ["aiフォールバック", "フォールバック", "予備ai", "予備モデル", "切替ai", "aifallback", "fallback"]):
                     res["ai_fallback_models"] = str(v).strip()
-                elif "メディア" in kc:
-                    res["block_media"] = str(v).strip().lower() not in ["0", "false", "off", "無効"]
+                elif any(m in kc for m in ["メディア", "通信軽量化", "ブロック方式"]):
+                    res["block_media"] = normalize_media_block_mode(v, default="2")
                 elif any(m in kc for m in ["稼働時間帯", "稼働時間", "営業時間", "実行時間帯", "activehours", "activehour"]):
                     res["active_hours"] = str(v).strip()
                 s_on = str(v).strip().lower() in ["1", "1.0", "true", "yes", "on", "実行", "有効", "○", "〇", "o"]
@@ -674,6 +747,11 @@ class ConfigManager:
         found_skip_wait_max_row = False
         found_skip_db_row = False
         found_skip_ng_check_row = False
+        found_safety_guard_section = False
+        found_sg_rate_stop_row = False
+        found_sg_cooldown_row = False
+        found_sg_organic_row = False
+        found_sg_dup_row = False
         if target_path and os.path.exists(target_path):
             try:
                 wb = self._safe_load_workbook(target_path, read_only=True)
@@ -699,6 +777,8 @@ class ConfigManager:
                             found_anti_detection_section = True
                         if any(m in col0_clean for m in ["スキップ時動作設定", "スキップ・再試行項目", "同一ai再試行", "スキップ時待機", "スキップ時db", "ai出力ng語句チェック", "ai出力ngチェック"]):
                             found_skip_behavior_section = True
+                        if any(m in col0_clean for m in ["高度凍結回避", "凍結・スパム判定回避", "429検知", "レート制限即停止", "寄り道行動", "文面重複"]):
+                            found_safety_guard_section = True
 
                         # 注記・セクション見出し行はアクション誤認を防ぐためスキップ
                         if col0.startswith("※") or col0.startswith("【"):
@@ -787,8 +867,8 @@ class ConfigManager:
                                 res["ai_api_key"] = val1
                             elif "aiプロンプト" in col0_clean:
                                 res["ai_prompt"] = val1
-                            elif "メディア読込ブロック" in col0_clean:
-                                res["block_media"] = val1.lower() not in ["0", "false", "off", "無効"]
+                            elif any(m in col0_clean for m in ["メディア読込ブロック", "通信軽量化", "ブロック方式"]):
+                                res["block_media"] = normalize_media_block_mode(val1, default="2")
                             elif any(m in col0_clean for m in ["稼働時間帯", "稼働時間", "営業時間", "実行時間帯", "activehours", "activehour"]):
                                 res["active_hours"] = val1
                             elif "ターゲット選別モード" in col0_clean or col0_clean == "ターゲット選別":
@@ -892,6 +972,28 @@ class ConfigManager:
                                 parsed_ngc = normalize_tri_state_bool(val1)
                                 if parsed_ngc is not None:
                                     res["skip_behavior"]["ai_output_ng_check_enabled"] = parsed_ngc
+                            elif any(m in col0_clean for m in ["制限・429検知時", "429検知", "レート制限即停止", "制限即停止", "即座停止", "ratelimitimmediatestop"]):
+                                found_safety_guard_section = True
+                                found_sg_rate_stop_row = True
+                                parsed_rls = normalize_tri_state_bool(val1)
+                                if parsed_rls is not None:
+                                    res["safety_guard"]["rate_limit_immediate_stop"] = parsed_rls
+                            elif any(m in col0_clean for m in ["制限検知時の待機時間", "制限時待機時間", "クールダウン時間", "0=当日停止", "ratelimitcooldownhours"]):
+                                found_safety_guard_section = True
+                                found_sg_cooldown_row = True
+                                res["safety_guard"]["rate_limit_cooldown_hours"] = _parse_float_hours(val1, 12.0)
+                            elif any(m in col0_clean for m in ["人間らしい閲覧・寄り道行動", "寄り道行動", "人間らしい閲覧", "organicbrowsing"]):
+                                found_safety_guard_section = True
+                                found_sg_organic_row = True
+                                parsed_org = normalize_tri_state_bool(val1)
+                                if parsed_org is not None:
+                                    res["safety_guard"]["organic_browsing_enabled"] = parsed_org
+                            elif any(m in col0_clean for m in ["送信文面重複チェック", "文面重複チェック", "文面重複", "重複チェック", "duplicatetextguard"]):
+                                found_safety_guard_section = True
+                                found_sg_dup_row = True
+                                parsed_dup = normalize_tri_state_bool(val1)
+                                if parsed_dup is not None:
+                                    res["safety_guard"]["duplicate_text_guard_enabled"] = parsed_dup
 
                         is_target_filter_row = any(m in col0_clean for m in [
                             "ターゲット選別", "狙いたいターゲット", "除外したい対象", "除外条件", "高速ngワード", "ngワード除外", "プロフ＆直近ポスト", "プロフ&直近ポスト", "ai判定失敗時"
@@ -911,6 +1013,18 @@ class ConfigManager:
                                 found_startup_warmup_row = True
                             if any(m in col0_clean for m in ["待機中ウォームアップ", "待機ウォームアップ", "waitwarmup"]):
                                 found_wait_warmup_row = True
+                            continue
+
+                        if any(m in col0_clean for m in ["高度凍結回避項目", "制限・429検知時", "429検知", "レート制限即停止", "制限即停止", "即座停止", "制限検知時の待機時間", "制限時待機時間", "クールダウン時間", "人間らしい閲覧", "寄り道行動", "送信文面重複チェック", "文面重複チェック", "重複チェック"]):
+                            found_safety_guard_section = True
+                            if any(m in col0_clean for m in ["制限・429検知時", "429検知", "レート制限即停止", "制限即停止", "即座停止"]):
+                                found_sg_rate_stop_row = True
+                            elif any(m in col0_clean for m in ["制限検知時の待機時間", "制限時待機時間", "クールダウン時間", "0=当日停止"]):
+                                found_sg_cooldown_row = True
+                            elif any(m in col0_clean for m in ["人間らしい閲覧", "寄り道行動"]):
+                                found_sg_organic_row = True
+                            elif any(m in col0_clean for m in ["送信文面重複チェック", "文面重複チェック", "重複チェック"]):
+                                found_sg_dup_row = True
                             continue
 
                         if any(m in col0_clean for m in ["スキップ・再試行項目", "生成不可時", "同一ai再試行", "スキップ時待機", "スキップ待機", "スキップ時db登録", "スキップ時データベース", "スキップdb登録", "ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
@@ -1136,6 +1250,21 @@ class ConfigManager:
             ):
                 try:
                     self.ensure_skip_behavior_section(target_path)
+                except Exception:
+                    pass
+
+            sg_res = res["safety_guard"]
+            sg_res["rate_limit_cooldown_hours"] = max(0.0, float(sg_res.get("rate_limit_cooldown_hours", 12.0) or 0.0))
+
+            if (
+                (not found_safety_guard_section)
+                or (not found_sg_rate_stop_row)
+                or (not found_sg_cooldown_row)
+                or (not found_sg_organic_row)
+                or (not found_sg_dup_row)
+            ):
+                try:
+                    self.ensure_safety_guard_section(target_path)
                 except Exception:
                     pass
 
@@ -1913,6 +2042,234 @@ class ConfigManager:
         except Exception:
             return False
 
+    def ensure_safety_guard_section(self, target_path: str) -> bool:
+        """
+        既存の「<アカウント名>.xlsx」の「動作設定」シートに
+        【凍結・スパム判定回避 高度ガード設定（レート制限即停止・寄り道行動・文面重複回避）】セクション（4項目）
+        が無い・不足している場合に安全追記/更新する。
+        Excel編集中(PermissionError)の場合は安全にスキップする。
+        """
+        if not target_path or not os.path.exists(target_path):
+            return False
+        try:
+            from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+            from openpyxl.worksheet.datavalidation import DataValidation
+
+            wb = self._safe_load_workbook(target_path, read_only=False)
+            op_sheet = None
+            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
+                if sname in wb.sheetnames:
+                    op_sheet = wb[sname]
+                    break
+            if not op_sheet:
+                wb.close()
+                return False
+
+            existing_rows = {}
+            sec_row_found = None
+            hdr_row_found = None
+            for r_idx in range(1, op_sheet.max_row + 1):
+                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
+                if c0.startswith("【") and ("高度ガード設定" in c0 or "レート制限即停止" in c0 or "スパム判定回避" in c0):
+                    sec_row_found = r_idx
+                elif c0_clean in ("高度凍結回避項目",):
+                    hdr_row_found = r_idx
+                elif any(m in c0_clean for m in ["制限・429検知時", "429検知", "レート制限即停止", "制限即停止", "即座停止", "ratelimitimmediatestop"]):
+                    existing_rows["rate_limit_immediate_stop"] = r_idx
+                elif any(m in c0_clean for m in ["制限検知時の待機時間", "制限時待機時間", "クールダウン時間", "0=当日停止", "ratelimitcooldownhours"]):
+                    existing_rows["rate_limit_cooldown_hours"] = r_idx
+                elif any(m in c0_clean for m in ["人間らしい閲覧・寄り道行動", "寄り道行動", "人間らしい閲覧", "organicbrowsing"]):
+                    existing_rows["organic_browsing_enabled"] = r_idx
+                elif any(m in c0_clean for m in ["送信文面重複チェック", "文面重複チェック", "文面重複", "重複チェック", "duplicatetextguard"]):
+                    existing_rows["duplicate_text_guard_enabled"] = r_idx
+
+            required_keys = (
+                "rate_limit_immediate_stop",
+                "rate_limit_cooldown_hours",
+                "organic_browsing_enabled",
+                "duplicate_text_guard_enabled",
+            )
+            if all(k in existing_rows for k in required_keys):
+                wb.close()
+                return True
+
+            thin_std = Side(border_style="thin", color="94A3B8")
+            border_std = Border(left=thin_std, right=thin_std, top=thin_std, bottom=thin_std)
+            thin_sec = Side(border_style="thin", color="0F766E")
+            border_sec = Border(left=thin_sec, right=thin_sec, top=thin_sec, bottom=thin_sec)
+
+            d_sg = _default_safety_guard_settings()
+            rows_def = [
+                (
+                    "rate_limit_immediate_stop",
+                    "制限・429検知時・即座停止(1=ON/0=OFF)",
+                    "X上で「1日の上限に達しました」「送信できませんでした」「操作が制限されています」または裏側のHTTP 429が1回でも検知された際、即座にそのアカウントを停止し長期クールダウンへ退避します（推奨: 1=ON）。",
+                    "CCFBF1",
+                    True,
+                ),
+                (
+                    "rate_limit_cooldown_hours",
+                    "制限検知時の待機時間(時間/0=当日停止)",
+                    "上の即座停止がON時に自動クールダウンさせる待機時間（時間単位の数値指定。例: 6=6時間待機 / 12=12時間待機 / 24=24時間待機 / 0=当日停止[翌日0:15〜0:45頃まで休止・最短2h保護]）。",
+                    "F0FDFA",
+                    False,
+                ),
+                (
+                    "organic_browsing_enabled",
+                    "人間らしい閲覧・寄り道行動(1=ON/0=OFF)",
+                    "「開く→即DM/リプ→即次」の営業一直線パターンを消すため、プロフ/投稿前の一拍閲覧スクロールと、3〜5件ごとのホームTL・通知・通常ポストスレッド等の自然な寄り道閲覧を挟みます（推奨: 1=ON）。",
+                    "CCFBF1",
+                    True,
+                ),
+                (
+                    "duplicate_text_guard_enabled",
+                    "送信文面重複チェック・自動変化(1=ON/0=OFF)",
+                    "アカウントの直近送信済み文面（最新15件）と類似度が高い場合、AI再生成での表現変化や定型文の挨拶・語尾・句読点の自然バリエーションを適用してスパム判定を回避します（推奨: 1=ON）。",
+                    "CCFBF1",
+                    True,
+                ),
+            ]
+
+            val_map = {
+                "rate_limit_immediate_stop": "1=ON" if d_sg["rate_limit_immediate_stop"] else "0=OFF",
+                "rate_limit_cooldown_hours": float(d_sg["rate_limit_cooldown_hours"]),
+                "organic_browsing_enabled": "1=ON" if d_sg["organic_browsing_enabled"] else "0=OFF",
+                "duplicate_text_guard_enabled": "1=ON" if d_sg["duplicate_text_guard_enabled"] else "0=OFF",
+            }
+            if "rate_limit_immediate_stop" in existing_rows:
+                b_rl = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["rate_limit_immediate_stop"], column=2).value)
+                if b_rl is not None:
+                    val_map["rate_limit_immediate_stop"] = "1=ON" if b_rl else "0=OFF"
+            if "rate_limit_cooldown_hours" in existing_rows:
+                val_map["rate_limit_cooldown_hours"] = _parse_float_hours(op_sheet.cell(row=existing_rows["rate_limit_cooldown_hours"], column=2).value, 12.0)
+            if "organic_browsing_enabled" in existing_rows:
+                b_ob = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["organic_browsing_enabled"], column=2).value)
+                if b_ob is not None:
+                    val_map["organic_browsing_enabled"] = "1=ON" if b_ob else "0=OFF"
+            if "duplicate_text_guard_enabled" in existing_rows:
+                b_dt = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["duplicate_text_guard_enabled"], column=2).value)
+                if b_dt is not None:
+                    val_map["duplicate_text_guard_enabled"] = "1=ON" if b_dt else "0=OFF"
+
+            def _write_safety_guard_block(sec_row: int, hdr_row: int, data_start: int):
+                op_sheet.row_dimensions[sec_row].height = 26
+                op_sheet.cell(row=sec_row, column=1, value="【凍結・スパム判定回避 高度ガード設定（レート制限即停止・寄り道行動・文面重複回避）】")
+                for c_idx in range(1, 12):
+                    cell = op_sheet.cell(row=sec_row, column=c_idx)
+                    cell.fill = PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                    cell.border = border_sec
+
+                hdr_defs = [
+                    (1, "高度凍結回避項目", "134E4A", "left"),
+                    (2, "設定値", "0D9488", "right"),
+                    (3, "機能の説明・動作仕様", "475569", "left"),
+                ]
+                op_sheet.row_dimensions[hdr_row].height = 26
+                op_sheet.merge_cells(start_row=hdr_row, start_column=3, end_row=hdr_row, end_column=11)
+                for col_i, h_lbl, h_fill, h_align in hdr_defs:
+                    cell = op_sheet.cell(row=hdr_row, column=col_i, value=h_lbl)
+                    cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                    cell.alignment = Alignment(horizontal=h_align, vertical="center")
+                    cell.border = border_std
+                for c_idx in range(4, 12):
+                    cell = op_sheet.cell(row=hdr_row, column=c_idx)
+                    cell.value = None
+                    cell.fill = PatternFill(start_color="475569", end_color="475569", fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                    cell.border = border_std
+
+                dv = DataValidation(type="list", formula1='"1=ON,0=OFF"', allow_blank=False)
+                op_sheet.add_data_validation(dv)
+                for r_off, (key, k_lbl, d_val, v_fill, is_onoff) in enumerate(rows_def):
+                    r_num = data_start + r_off
+                    op_sheet.row_dimensions[r_num].height = 42
+                    op_sheet.merge_cells(start_row=r_num, start_column=3, end_row=r_num, end_column=11)
+                    c1 = op_sheet.cell(row=r_num, column=1, value=k_lbl)
+                    c1.fill = PatternFill(start_color="CCFBF1", end_color="CCFBF1", fill_type="solid")
+                    c1.font = Font(name="Meiryo UI", size=10, bold=True, color="134E4A")
+                    c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                    c1.border = border_std
+
+                    raw_v = val_map.get(key)
+                    if key == "rate_limit_cooldown_hours" and isinstance(raw_v, float) and raw_v.is_integer():
+                        raw_v = int(raw_v)
+                    c2 = op_sheet.cell(row=r_num, column=2, value=raw_v)
+                    c2.fill = PatternFill(start_color=v_fill, end_color=v_fill, fill_type="solid")
+                    c2.font = Font(name="Meiryo UI", size=10, bold=True, color="0F172A")
+                    c2.alignment = Alignment(horizontal="right", vertical="center")
+                    c2.border = border_std
+                    if is_onoff:
+                        dv.add(c2)
+
+                    c3 = op_sheet.cell(row=r_num, column=3, value=d_val)
+                    c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                    c3.font = Font(name="Meiryo UI", size=10, bold=False, color="475569")
+                    c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                    c3.border = border_std
+                    for c_idx in range(4, 12):
+                        cc = op_sheet.cell(row=r_num, column=c_idx)
+                        cc.value = None
+                        cc.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                        cc.border = border_std
+
+            if existing_rows or sec_row_found or hdr_row_found:
+                candidates = [r for r in ([sec_row_found, hdr_row_found] + list(existing_rows.values())) if r]
+                old_min_row = min(candidates)
+                old_max_row = max(candidates)
+                if sec_row_found:
+                    sec_row = sec_row_found
+                elif hdr_row_found:
+                    sec_row = max(1, hdr_row_found - 1)
+                else:
+                    sec_row = max(1, old_min_row - 2)
+                hdr_row = sec_row + 1
+                data_start = hdr_row + 1
+                new_max_row = data_start + len(rows_def) - 1
+
+                for m_range in list(op_sheet.merged_cells.ranges):
+                    if not (m_range.max_row < sec_row or m_range.min_row > max(old_max_row, new_max_row)):
+                        try:
+                            op_sheet.unmerge_cells(str(m_range))
+                        except Exception:
+                            pass
+
+                has_rows_below = any(
+                    any(op_sheet.cell(row=r_i, column=c_i).value not in (None, "") for c_i in range(1, 12))
+                    for r_i in range(old_max_row + 1, op_sheet.max_row + 1)
+                )
+                if has_rows_below and new_max_row > old_max_row:
+                    op_sheet.insert_rows(old_max_row + 1, amount=(new_max_row - old_max_row))
+
+                _write_safety_guard_block(sec_row, hdr_row, data_start)
+                wb.save(target_path)
+                wb.close()
+                return True
+
+            last_row = 0
+            for r_idx in range(1, op_sheet.max_row + 1):
+                if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
+                    last_row = r_idx
+
+            spacer_row = last_row + 1
+            sec_row = spacer_row + 1
+            hdr_row = sec_row + 1
+            data_start = hdr_row + 1
+
+            op_sheet.row_dimensions[spacer_row].height = 12
+            _write_safety_guard_block(sec_row, hdr_row, data_start)
+
+            wb.save(target_path)
+            wb.close()
+            return True
+        except PermissionError:
+            return False
+        except Exception:
+            return False
+
     def ensure_ai_engine_notes(self, target_path: str) -> bool:
         """
         既存の「<アカウント名>.xlsx」の「動作設定」シートにあるAIエンジン関連のラベル・説明欄に
@@ -1955,6 +2312,25 @@ class ConfigManager:
                         "空欄=①(duckai→gemini→venice→plai→deepai→copilot→pollinations)のあと"
                         "②(APIキー設定済/ローカル起動中/開いているタブのみ)へ自動移行 / カンマ区切りでカスタム指定可 / off=切替なし"
                     )
+                    updated = True
+                elif any(m in c0_clean for m in ["メディア読込ブロック", "通信軽量化", "ブロック方式"]) and (
+                    "2=安全軽量" not in c0 or "2=安全軽量" not in c2
+                ):
+                    op_sheet.cell(row=r_idx, column=1).value = "通信軽量化・ブロック方式(2=安全軽量/1=全遮断/0=通常読込)"
+                    cur_b = op_sheet.cell(row=r_idx, column=2).value
+                    if cur_b is None or str(cur_b).strip() == "":
+                        op_sheet.cell(row=r_idx, column=2).value = "2=安全軽量"
+                    op_sheet.cell(row=r_idx, column=3).value = (
+                        "2=安全軽量(推奨初期値: タイムラインの画像・動画のみ遮断しWebフォントやUIアイコンは通常読込) / "
+                        "1=全遮断(画像・動画・フォントすべて遮断) / 0=通常読込(ブロックなし)"
+                    )
+                    try:
+                        from openpyxl.worksheet.datavalidation import DataValidation
+                        dv_m = DataValidation(type="list", formula1='"2=安全軽量,1=全遮断,0=通常読込"', allow_blank=False)
+                        op_sheet.add_data_validation(dv_m)
+                        dv_m.add(op_sheet.cell(row=r_idx, column=2))
+                    except Exception:
+                        pass
                     updated = True
 
             if updated:

@@ -93,6 +93,48 @@ def normalize_screen_name(val: str) -> str:
         s = s.split("/")[0]
     return s.lstrip("@").strip()
 
+
+def normalize_media_block_mode(val, default: str = "2") -> str:
+    """
+    通信軽量化・ブロック方式を正規化:
+      '2' = 安全軽量（推奨初期値: タイムラインの画像・動画のみ遮断 / Webフォント・UIアイコンは通常読込）
+      '1' = 全遮断（画像・動画・Webフォント等をすべて遮断）
+      '0' = 通常読込（遮断なし）
+    """
+    eff_def = str(default or "2").strip()
+    if eff_def not in ("0", "1", "2"):
+        eff_def = "2"
+    if val is None:
+        return eff_def
+    if isinstance(val, bool):
+        return "2" if val else "0"
+    if isinstance(val, (int, float)):
+        try:
+            iv = int(val)
+            if iv in (0, 1, 2):
+                return str(iv)
+        except Exception:
+            pass
+    raw = str(val).strip()
+    if not raw:
+        return eff_def
+    low = raw.replace(" ", "").replace("　", "").replace("_", "").lower()
+    if "安全軽量" in low or low in ("2", "2.0", "safe", "safelight", "light"):
+        return "2"
+    if "全遮断" in low or low in ("1", "1.0", "all", "full", "blockall"):
+        return "1"
+    if any(k in low for k in ("通常読込", "通常", "normal")) or low in ("0", "0.0", "false", "off", "no", "無効", "なし"):
+        return "0"
+    if low.startswith("2"):
+        return "2"
+    if low.startswith("1"):
+        return "1"
+    if low.startswith("0"):
+        return "0"
+    if low in ("true", "yes", "on", "有効"):
+        return "2"
+    return eff_def
+
 def extract_display_name_from_text(raw_name: str, target_screen_name: str = "", fallback_to_id: bool = False) -> str:
     """
     アカウントの表示名（アカウント名）を抽出し、{name}さん に適した自然な呼称に整形
@@ -802,13 +844,14 @@ class XBrowserController:
         headless: bool = False,
         user_data_dir: str = "",
         base_dir: str = "",
-        block_media: bool = True,
+        block_media="2",
         preferred_channel: str = "",
         low_spec_mode: bool = None,
         auto_cache_cleanup: bool = True,
         stealth_mode: bool = None,
         simultaneous_guard: bool = None,
         account_id: str = "",
+        organic_browsing_enabled: bool = True,
     ):
         self.headless = headless
         self.user_data_dir = user_data_dir
@@ -823,7 +866,8 @@ class XBrowserController:
             simultaneous_guard = os.environ.get("TOOL_SIMULTANEOUS_GUARD", "1").strip().lower() not in ("0", "false", "no", "off")
         self.simultaneous_guard = bool(simultaneous_guard)
         self.auto_cache_cleanup = bool(auto_cache_cleanup)
-        self.block_media = True if self.low_spec_mode else bool(block_media)
+        self.block_media_mode = "1" if self.low_spec_mode else normalize_media_block_mode(block_media, default="2")
+        self.block_media = (self.block_media_mode != "0")
         self.preferred_channel = preferred_channel
         self.active_channel = None
         self.current_account_id = str(account_id or "").strip().lstrip("@")
@@ -841,6 +885,181 @@ class XBrowserController:
         self.last_error_screenshot = ""
         self.last_login_failure_reason = ""
         self.last_login_failure_critical = False
+        self.organic_browsing_enabled = bool(organic_browsing_enabled)
+        self.rate_limit_detected = False
+        self.rate_limit_reason = ""
+        self.rate_limit_detected_at = 0.0
+        self._safety_hooked_pages = set()
+
+    def reset_rate_limit_flag(self):
+        """セッション開始時等にレート制限検知フラグをリセット"""
+        self.rate_limit_detected = False
+        self.rate_limit_reason = ""
+        self.rate_limit_detected_at = 0.0
+
+    def _record_rate_limit(self, reason: str):
+        clean_reason = str(reason or "レート制限・操作制限検知").strip()[:220]
+        if not self.rate_limit_detected:
+            self.rate_limit_detected = True
+            self.rate_limit_reason = clean_reason
+            self.rate_limit_detected_at = time.time()
+            acc_lbl = normalize_screen_name(self.current_account_id or "") or "account"
+            print(f"   🚨 [@{acc_lbl}] 【レート制限・操作警告 即座検知】 {clean_reason}", flush=True)
+        elif not self.rate_limit_reason:
+            self.rate_limit_reason = clean_reason
+
+    def _attach_safety_listeners(self, page: Page):
+        """Playwright Responseリスナーを登録し、HTTP 429やX内部APIレート制限エラーを即座検知"""
+        if page is None:
+            return
+        try:
+            pid = id(page)
+            if pid in self._safety_hooked_pages:
+                return
+            self._safety_hooked_pages.add(pid)
+
+            def _on_response(resp):
+                try:
+                    url_l = (resp.url or "").lower()
+                    if not any(d in url_l for d in ("x.com", "twitter.com", "/i/api/", "/graphql/", "/1.1/", "/2/")):
+                        return
+                    status = int(resp.status)
+                    if status in (429, 420):
+                        self._record_rate_limit(f"HTTP {status} レート制限レスポンス検知 ({resp.url.split('?')[0][:80]})")
+                        return
+                    is_action_api = any(
+                        k in url_l for k in (
+                            "createtweet", "favoritetweet", "createfriendship", "dm/new", "dm_conversations",
+                            "new2.json", "friendships/create", "favorites/create", "/i/api/"
+                        )
+                    )
+                    if status >= 400 or is_action_api:
+                        ct = (resp.headers.get("content-type") or "").lower()
+                        if "json" in ct or "javascript" in ct:
+                            body_text = ""
+                            try:
+                                body_text = resp.text()
+                            except Exception:
+                                return
+                            if not body_text or len(body_text) > 120000:
+                                return
+                            try:
+                                data = json.loads(body_text)
+                            except Exception:
+                                return
+                            if isinstance(data, dict):
+                                errs = data.get("errors") or []
+                                if isinstance(errs, list):
+                                    for err_obj in errs[:5]:
+                                        if not isinstance(err_obj, dict):
+                                            continue
+                                        code = err_obj.get("code")
+                                        msg = str(err_obj.get("message") or "")
+                                        msg_l = msg.lower()
+                                        if code in (88, 161, 185, 226, 326, 344):
+                                            self._record_rate_limit(f"X API制限コード{code}: {msg[:100]}")
+                                            return
+                                        if any(kw in msg_l for kw in (
+                                            "rate limit", "daily limit", "over the daily",
+                                            "looks automated", "unable to follow more people",
+                                            "limit for sending", "account is temporarily locked"
+                                        )):
+                                            self._record_rate_limit(f"X API警告: {msg[:120]}")
+                                            return
+                except Exception:
+                    pass
+
+            page.on("response", _on_response)
+        except Exception:
+            pass
+
+    def detect_rate_limit_warning(self, page: Page = None) -> str:
+        """
+        裏側HTTP 429検知フラグ、またはX画面上のトースト・アラート・ダイアログ内の
+        レート制限・日次上限・送信不可・操作制限トークンを即時検知して理由文字列を返す。
+        """
+        if self.rate_limit_detected and self.rate_limit_reason:
+            return self.rate_limit_reason
+
+        target_page = page or self.page
+        if target_page is None:
+            return ""
+        try:
+            if target_page.is_closed():
+                return ""
+        except Exception:
+            return ""
+
+        rate_limit_tokens = [
+            "1日の上限に達しました",
+            "一日の上限に達しました",
+            "本日の上限に達しました",
+            "送信上限に達しました",
+            "メッセージの上限に達しました",
+            "ダイレクトメッセージの送信上限",
+            "フォローの上限に達しました",
+            "いいねの上限に達しました",
+            "操作が制限されています",
+            "一時的に機能が制限されています",
+            "機能が制限されています",
+            "アカウントが制限されています",
+            "一部の機能が制限されています",
+            "送信できませんでした",
+            "ポストを送信できませんでした",
+            "返信できませんでした",
+            "自動化されたリクエスト",
+            "自動的に行われた可能性",
+            "しばらく待ってからもう一度お試しください",
+            "数分待ってからやり直してください",
+            "Limit reached",
+            "daily limit",
+            "rate limit",
+            "limit for sending",
+            "unable to follow more people",
+            "This request looks like it might be automated",
+            "Your account may not be allowed to perform this action",
+            "You have reached your daily limit",
+            "Message failed to send",
+        ]
+        # UIアラート・トースト・ダイアログ領域のみを優先走査（通常タイムライン本文の誤検知防止）
+        ui_selectors = (
+            '[data-testid="toast"]',
+            '[role="alert"]',
+            'div[role="dialog"]',
+            'div[aria-modal="true"]',
+            '[data-testid="sheetDialog"]',
+            '[data-testid="confirmationSheetDialog"]',
+            '[data-testid="error-detail"]',
+            '[data-testid="emptyState"]',
+        )
+        for sel in ui_selectors:
+            try:
+                loc = target_page.locator(sel)
+                cnt = min(loc.count(), 4)
+                for idx in range(cnt):
+                    el = loc.nth(idx)
+                    try:
+                        if not el.is_visible():
+                            continue
+                        txt = (el.inner_text() or "").strip()
+                    except Exception:
+                        continue
+                    if not txt:
+                        continue
+                    # 対象アカウント側のDM閉鎖ダイアログはレート制限ではないため除外
+                    if any(ex in txt for ex in ("受信トレイは閉じられています", "受信トレイが閉じられています", "相手のXナンバー", "認証済みユーザーのみ")):
+                        continue
+                    txt_l = txt.lower()
+                    for tok in rate_limit_tokens:
+                        if tok.lower() in txt_l:
+                            snippet = re.sub(r'\s+', ' ', txt).strip()[:120]
+                            reason = f"画面警告検知「{tok}」({snippet})"
+                            self._record_rate_limit(reason)
+                            return self.rate_limit_reason
+            except Exception:
+                continue
+
+        return self.rate_limit_reason if self.rate_limit_detected else ""
 
     def get_screenshot_dir(self) -> str:
         """スクショフォルダのパスを取得し、無ければ自動作成"""
@@ -1147,42 +1366,84 @@ class XBrowserController:
             except Exception:
                 pass
 
-        # 2. メインページ生成完了後にのみ、別タブ・ポップアップ抑止リスナーを登録
+        # 2. メインページ生成完了後にのみ、別タブ・ポップアップ抑止リスナー＆レート制限検知リスナーを登録
         self.context.on("page", self._on_new_page)
+        self._attach_safety_listeners(self.page)
 
-        # ★ 提案2: 画像・動画（リール等）・メディア読み込みブロック機能
-        # タイムラインやリールの重い画像・動画通信を遮断し、メモリ消費量50〜70%カット＆CPU低負荷化
-        if self.block_media:
+        # ★ 通信軽量化・ブロック方式 (2=安全軽量 / 1=全遮断 / 0=通常読込)
+        eff_bm_mode = getattr(self, "block_media_mode", "2" if self.block_media else "0")
+        if eff_bm_mode in ("1", "2"):
             def _block_media_route(route):
                 try:
                     req = route.request
-                    res_type = req.resource_type
-                    url_lower = req.url.lower()
+                    res_type = (req.resource_type or "").lower()
+                    url_lower = (req.url or "").lower()
+                    url_path = url_lower.split("?")[0].split("#")[0]
 
-                    # 1. リソースタイプによる遮断 (image, media, font)
-                    if res_type in ["image", "media", "font", "imageset"]:
-                        return route.abort()
+                    # API / GraphQL / JSON 通信は常に通過
+                    if any(k in url_lower for k in ["/i/api/", "/api/", ".json", "graphql"]):
+                        return route.continue_()
 
-                    # 2. 拡張子による動画・画像・フォントの遮断 (API/JSON通信は通過)
-                    media_exts = [
-                        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".ico",
-                        ".mp4", ".m3u8", ".ts", ".webm", ".mov", ".avi",
-                        ".woff", ".woff2", ".ttf", ".otf"
-                    ]
-                    if any(ext in url_lower for ext in media_exts):
-                        if not any(k in url_lower for k in ["/i/api/", "/api/", ".json", "graphql"]):
+                    if eff_bm_mode == "1":
+                        # 1=全遮断: 画像・動画・フォント・全メディアCDNをすべて遮断
+                        if res_type in ("image", "media", "font", "imageset"):
                             return route.abort()
 
-                    # 3. X (Twitter) 動画・画像配信CDNの遮断
-                    media_domains = [
+                        all_media_exts = (
+                            ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".ico", ".svg", ".avif",
+                            ".mp4", ".m3u8", ".m4s", ".ts", ".webm", ".mov", ".avi",
+                            ".woff", ".woff2", ".ttf", ".otf", ".eot",
+                        )
+                        if any(url_path.endswith(ext) or (ext + "?") in url_lower or (ext + "&") in url_lower for ext in all_media_exts):
+                            return route.abort()
+
+                        all_media_domains = (
+                            "video.twimg.com",
+                            "pbs.twimg.com/media",
+                            "pbs.twimg.com/tweet_video",
+                            "pbs.twimg.com/amplify_video",
+                            "pbs.twimg.com/ext_tw_video",
+                            "pbs.twimg.com/card_img",
+                            "ton.twitter.com",
+                        )
+                        if any(dom in url_lower for dom in all_media_domains):
+                            return route.abort()
+
+                        return route.continue_()
+
+                    # 2=安全軽量（推奨）: WebフォントやUIアイコン(abs.twimg.com/SVG/ICO/フォント)は通常読込し、
+                    # タイムラインの投稿画像・動画・カード画像・重メディアのみを遮断
+                    font_exts = (".woff", ".woff2", ".ttf", ".otf", ".eot")
+                    ui_icon_exts = (".svg", ".ico")
+                    if res_type == "font" or any(url_path.endswith(ext) for ext in font_exts):
+                        return route.continue_()
+                    if "abs.twimg.com" in url_lower or any(url_path.endswith(ext) for ext in ui_icon_exts):
+                        return route.continue_()
+                    if any(safe_p in url_lower for safe_p in ("/emoji/", "twemoji", "/favicon", "/icons/", "pbs.twimg.com/profile_images", "pbs.twimg.com/sticky/")):
+                        return route.continue_()
+
+                    if res_type == "media":
+                        return route.abort()
+
+                    timeline_media_domains = (
                         "video.twimg.com",
                         "pbs.twimg.com/media",
                         "pbs.twimg.com/tweet_video",
                         "pbs.twimg.com/amplify_video",
                         "pbs.twimg.com/ext_tw_video",
-                        "ton.twitter.com"
-                    ]
-                    if any(dom in url_lower for dom in media_domains):
+                        "pbs.twimg.com/card_img",
+                        "pbs.twimg.com/ext_tw_video_thumb",
+                        "pbs.twimg.com/amplify_video_thumb",
+                    )
+                    if any(dom in url_lower for dom in timeline_media_domains):
+                        return route.abort()
+
+                    video_exts = (".mp4", ".m3u8", ".m4s", ".ts", ".webm", ".mov", ".avi")
+                    if any(url_path.endswith(ext) or (ext + "?") in url_lower for ext in video_exts):
+                        return route.abort()
+
+                    timeline_img_exts = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif")
+                    if res_type in ("image", "imageset") or any(url_path.endswith(ext) or (ext + "?") in url_lower for ext in timeline_img_exts):
                         return route.abort()
 
                     return route.continue_()
@@ -1732,6 +1993,143 @@ class XBrowserController:
             _log(f"   ℹ️ [@{acc_label}] 待機中ウォームアップ終了: {e}")
             return False
 
+    def browse_profile_like_human(self, target_screen_name: str = ""):
+        """
+        ターゲットのプロフ/ポスト画面を開いた直後に、即操作せず一拍スクロールして閲覧している動きを作る。
+        「開く→即DM/リプ→即次」の営業一直線パターン回避用。
+        """
+        if not getattr(self, "organic_browsing_enabled", True):
+            return
+        if self.detect_rate_limit_warning():
+            return
+        try:
+            page = self.page
+            if page is None or page.is_closed():
+                return
+            delta1 = random.randint(180, 380)
+            page.mouse.wheel(0, delta1)
+            time.sleep(random.uniform(0.9, 1.9))
+            if random.random() < 0.45:
+                page.mouse.wheel(0, -random.randint(90, 220))
+                time.sleep(random.uniform(0.4, 0.9))
+        except Exception:
+            pass
+
+    def perform_organic_detour(
+        self,
+        account_id: str = "",
+        stop_checker=None,
+        pause_checker=None,
+        logger=None,
+    ) -> bool:
+        """
+        数件おき（3〜5件ごと）に挟む非営業の人間らしい寄り道行動:
+        - ホームタイムラインの自然閲覧＋スクロール
+        - 通知タブ確認（/notifications）
+        - ホーム上の一般ポストスレッドを数秒だけ閲覧して戻る（ランダムないいね・フォローは一切しない）
+        """
+        if not getattr(self, "organic_browsing_enabled", True):
+            return False
+        if self.detect_rate_limit_warning():
+            return False
+
+        def _log(msg: str):
+            if logger:
+                try:
+                    logger(msg)
+                    return
+                except Exception:
+                    pass
+            print(msg, flush=True)
+
+        page = self.ensure_page()
+        if page is None or page.is_closed():
+            return False
+
+        acc_label = normalize_screen_name(account_id or self.current_account_id or "") or "account"
+        scenario = random.choice(["home_scroll", "notifications", "thread_peek"])
+        scenario_jp = {
+            "home_scroll": "ホームタイムライン閲覧",
+            "notifications": "通知欄確認",
+            "thread_peek": "通常タイムライン＋投稿スレッド閲覧",
+        }.get(scenario, "自然閲覧")
+
+        _log(f"🚶 [@{acc_label}] 【人間らしい寄り道行動】「{scenario_jp}」を実施して営業一直線パターンを緩和します...")
+
+        def _guard_wait(sec: float):
+            end_t = time.time() + max(0.2, float(sec))
+            while time.time() < end_t:
+                if stop_checker:
+                    stop_checker()
+                if pause_checker:
+                    pause_checker()
+                if self.detect_rate_limit_warning(page):
+                    return False
+                time.sleep(min(0.4, max(0.05, end_t - time.time())))
+            return True
+
+        try:
+            if scenario == "notifications":
+                try:
+                    page.goto("https://x.com/notifications", timeout=22000, wait_until="domcontentloaded")
+                except Exception:
+                    pass
+                if not _guard_wait(random.uniform(2.2, 3.6)):
+                    return False
+                self._scroll_timeline_step(page, random.randint(240, 460))
+                if not _guard_wait(random.uniform(2.0, 3.8)):
+                    return False
+                self._scroll_timeline_step(page, -random.randint(120, 260))
+                _guard_wait(random.uniform(1.0, 2.0))
+            else:
+                try:
+                    page.goto("https://x.com/home", timeout=22000, wait_until="domcontentloaded")
+                except Exception:
+                    pass
+                self._wait_for_timeline_scrollable(page, max_wait_sec=5.5, stop_checker=stop_checker, pause_checker=pause_checker)
+                if self.detect_rate_limit_warning(page):
+                    return False
+
+                if scenario == "thread_peek":
+                    self._scroll_timeline_step(page, random.randint(260, 520))
+                    if not _guard_wait(random.uniform(1.5, 2.8)):
+                        return False
+                    picked_href = ""
+                    try:
+                        status_links = page.locator('article[data-testid="tweet"] a[href*="/status/"]')
+                        cand_hrefs = []
+                        for idx in range(min(status_links.count(), 12)):
+                            h = (status_links.nth(idx).get_attribute("href") or "").split("?")[0]
+                            if "/status/" in h and "/photo/" not in h and "/analytics" not in h:
+                                cand_hrefs.append(h)
+                        if cand_hrefs:
+                            picked_href = random.choice(cand_hrefs[:6])
+                    except Exception:
+                        picked_href = ""
+                    if picked_href:
+                        dest = f"https://x.com{picked_href}" if picked_href.startswith("/") else picked_href
+                        try:
+                            page.goto(dest, timeout=20000, wait_until="domcontentloaded")
+                        except Exception:
+                            pass
+                        if not _guard_wait(random.uniform(2.2, 3.8)):
+                            return False
+                        self._scroll_timeline_step(page, random.randint(240, 480))
+                        _guard_wait(random.uniform(1.5, 2.8))
+                else:
+                    rounds = random.randint(2, 3)
+                    for r_i in range(rounds):
+                        delta_y = -random.randint(120, 260) if (r_i == rounds - 1 and random.random() < 0.3) else random.randint(280, 560)
+                        self._scroll_timeline_step(page, delta_y)
+                        if not _guard_wait(random.uniform(2.0, 3.8)):
+                            return False
+
+            _log(f"   ✅ [@{acc_label}] 寄り道行動完了（通常処理へ戻ります）")
+            return True
+        except Exception as d_err:
+            _log(f"   ℹ️ [@{acc_label}] 寄り道行動スキップ/終了: {d_err}")
+            return False
+
     def _on_new_page(self, new_page: Page):
         """別タブやポップアップが開こうとしたら閉じる"""
         try:
@@ -1755,6 +2153,8 @@ class XBrowserController:
                     self.page = alive_pages[0]
                 else:
                     self.page = self.context.new_page()
+            if self.page is not None:
+                self._attach_safety_listeners(self.page)
         except Exception:
             try:
                 self.start(self.user_data_dir)
@@ -2817,7 +3217,10 @@ class XBrowserController:
             pass
 
         while time.time() - start_t < timeout:
-            # 0. エラー画面（問題が発生しました）の自動検知とページ内再試行
+            # 0. エラー画面（問題が発生しました）またはレート制限警告の即時検知
+            if self.detect_rate_limit_warning(page):
+                return False
+
             if self.check_error_screen(page):
                 print(f"   ⚠️ プロフィール画面（@{clean_target}）でエラー画面を検知。ページ内再試行を実行します...")
                 self.recover_if_stuck(profile_url, "プロフィール画面読み込みエラー")
@@ -2979,7 +3382,7 @@ class XBrowserController:
         return ""
 
     def extract_profile_info_from_current_page(self, expected_screen_name: str = "") -> str:
-        """現在開いているX画面が対象ユーザーのプロフィールページなら、自己紹介・属性などを抽出してキャッシュする"""
+        """現在開いているX画面が対象ユーザーのプロフィールページなら、自己紹介・属性・フォロワー数等を抽出してキャッシュする"""
         clean_target = normalize_screen_name(expected_screen_name).lower()
         try:
             page = self.ensure_page()
@@ -2995,12 +3398,31 @@ class XBrowserController:
                 const bioEl = document.querySelector('div[data-testid="UserDescription"]');
                 if (bioEl) {
                     const bio = (bioEl.innerText || '').trim().replace(/\\n+/g, ' / ');
-                    if (bio) parts.push('自己紹介: ' + bio.slice(0, 240));
+                    if (bio) parts.push('自己紹介: ' + bio.slice(0, 280));
                 }
                 const headerItems = document.querySelector('div[data-testid="UserProfileHeader_Items"]');
                 if (headerItems) {
                     const hTxt = (headerItems.innerText || '').trim().replace(/\\s+/g, ' ');
-                    if (hTxt) parts.push('プロフィール欄: ' + hTxt.slice(0, 120));
+                    if (hTxt) parts.push('プロフィール欄: ' + hTxt.slice(0, 160));
+                }
+                const col = document.querySelector('div[data-testid="primaryColumn"]') || document;
+                const followingLink = col.querySelector('a[href$="/following"]');
+                const followersLink = col.querySelector('a[href$="/verified_followers"], a[href$="/followers"]');
+                const statParts = [];
+                if (followingLink) {
+                    const ft = (followingLink.innerText || '').trim().replace(/\\s+/g, '');
+                    if (ft) statParts.push(ft);
+                }
+                if (followersLink) {
+                    const frt = (followersLink.innerText || '').trim().replace(/\\s+/g, '');
+                    if (frt) statParts.push(frt);
+                }
+                if (statParts.length > 0) {
+                    parts.push(statParts.join(' / '));
+                }
+                const userNameHdr = col.querySelector('[data-testid="UserName"]');
+                if (userNameHdr && userNameHdr.querySelector('svg[data-testid="icon-verified"]')) {
+                    parts.push('認証済みアカウント');
                 }
                 return parts.join(' | ');
             }""")
@@ -3012,7 +3434,7 @@ class XBrowserController:
             return ""
 
     def get_profile_info(self, target_screen_name: str = "", allow_navigate: bool = False) -> str:
-        """対象ユーザーのプロフィール情報（自己紹介・属性）をキャッシュまたはプロフィール画面から取得"""
+        """対象ユーザーのプロフィール情報（自己紹介・属性・フォロー数等）をキャッシュまたはプロフィール画面から取得"""
         clean_target = normalize_screen_name(target_screen_name)
         key = clean_target.lower()
         if not key:
@@ -3033,11 +3455,145 @@ class XBrowserController:
         except Exception:
             return ""
 
-    def extract_profile_snapshot_from_current_page(self, expected_screen_name: str = "", max_recent_posts: int = 3) -> dict:
-        """現在開いているプロフィール画面から自己紹介・表示名・直近ポスト（最大N件）を一括抽出する"""
+    def _collect_visible_profile_tweets(self, page: Page, expected_screen_name: str = "", max_recent_posts: int = 4) -> dict:
+        """プロフィール画面上に現在描画されているポスト群を読み取る"""
+        clean_target = normalize_screen_name(expected_screen_name)
+        res_data = {
+            "posts": [],
+            "first_orig_url": "",
+            "first_orig_text": "",
+            "first_orig_media": "",
+            "first_orig_quoted": "",
+        }
+        try:
+            raw = page.evaluate("""(args) => {
+                const maxPosts = Number(args.maxPosts || 4);
+                const expAuthor = String(args.expAuthor || '').toLowerCase();
+                const col = document.querySelector('div[data-testid="primaryColumn"]') || document;
+                const arts = Array.from(col.querySelectorAll('article[data-testid="tweet"]'));
+                const out = [];
+                let firstOrigUrl = '';
+                let firstOrigText = '';
+                let firstOrigMedia = '';
+                let firstOrigQuoted = '';
+                for (const art of arts.slice(0, 14)) {
+                    try {
+                        const fullTxt = (art.innerText || '');
+                        const firstLines = fullTxt.split('\\n').slice(0, 3).join(' ');
+                        if (/(?:^|\\s)(プロモーション|Promoted|広告)(?:\\s|$)/i.test(firstLines)) continue;
+
+                        const sc = art.querySelector('[data-testid="socialContext"]');
+                        const scTxt = sc ? (sc.innerText || '').trim() : '';
+                        let isRepost = /リポスト|リツイート|Reposted|Retweeted/i.test(scTxt);
+                        let isPinned = /固定|Pinned/i.test(scTxt);
+
+                        if (!isRepost && expAuthor) {
+                            const userBox = art.querySelector('[data-testid="User-Name"]');
+                            if (userBox) {
+                                const handles = Array.from(userBox.querySelectorAll('a[role="link"]'))
+                                    .map(a => (a.getAttribute('href') || '').trim())
+                                    .filter(h => h.startsWith('/') && !h.startsWith('/i/') && !h.includes('/status/'))
+                                    .map(h => h.replace(/^\\/+/, '').split('/')[0].split('?')[0].toLowerCase())
+                                    .filter(Boolean);
+                                if (handles.length > 0 && !handles.includes(expAuthor)) {
+                                    isRepost = true;
+                                }
+                            }
+                        }
+
+                        const ttNodes = Array.from(art.querySelectorAll('div[data-testid="tweetText"]'));
+                        const tt = ttNodes.length > 0 ? ttNodes[0] : null;
+                        const rawBody = tt ? (tt.innerText || '').trim() : '';
+                        const txt = rawBody.replace(/\\s+/g, ' ');
+                        if (!txt && ttNodes.length === 0) continue;
+
+                        let quotedText = '';
+                        if (ttNodes.length > 1) {
+                            quotedText = (ttNodes[1].innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 180);
+                        }
+
+                        let mediaParts = [];
+                        const photos = Array.from(art.querySelectorAll('[data-testid="tweetPhoto"] img'));
+                        if (photos.length > 0) mediaParts.push(`画像${photos.length}枚`);
+                        if (art.querySelector('[data-testid="videoPlayer"], video')) mediaParts.push('動画あり');
+                        const cardEl = art.querySelector('[data-testid="card.wrapper"]');
+                        if (cardEl) {
+                            const cTxt = (cardEl.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 50);
+                            mediaParts.push(cTxt ? `リンクカード(${cTxt})` : 'リンクカード');
+                        }
+                        const mediaSummary = mediaParts.join(' / ');
+
+                        let isReply = false;
+                        if (txt && /^@[A-Za-z0-9_]{1,15}(?:[^A-Za-z0-9_]|$)/.test(txt)) isReply = true;
+                        if (!isReply) {
+                            const divs = art.querySelectorAll('div');
+                            for (const d of divs) {
+                                if (d.closest('[data-testid="tweetText"]') || d.closest('[data-testid="User-Name"]') || d.closest('[data-testid="card.wrapper"]')) continue;
+                                const dt = (d.innerText || '').trim();
+                                if (!dt || dt.length > 120) continue;
+                                if (/^(返信先[:：]?|Replying to)\\s*@?/i.test(dt)) {
+                                    isReply = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        let tUrl = '';
+                        const tm = art.querySelector('time');
+                        const pa = tm ? tm.closest('a[href*="/status/"]') : art.querySelector('a[href*="/status/"]');
+                        if (pa) {
+                            const href = (pa.getAttribute('href') || '').split('?')[0].split('#')[0];
+                            if (href.includes('/status/')) {
+                                tUrl = href.startsWith('/') ? ('https://x.com' + href) : href;
+                            }
+                        }
+
+                        let tag = '[ポスト]';
+                        if (isPinned) tag = '[固定]';
+                        else if (isRepost) tag = '[RT]';
+                        else if (isReply) tag = '[返信]';
+
+                        let summaryLine = tag + ' ' + (txt || '').slice(0, 180);
+                        if (quotedText) summaryLine += ` [引用元: ${quotedText.slice(0, 80)}]`;
+                        if (mediaSummary) summaryLine += ` (${mediaSummary})`;
+
+                        out.push({ key: (tUrl || (tag + ':' + txt.slice(0, 80))).toLowerCase(), line: summaryLine, url: tUrl, rawBody, mediaSummary, quotedText, isRepost, isReply });
+
+                        if (!firstOrigUrl && !firstOrigText && !isRepost && !isReply && txt) {
+                            firstOrigUrl = tUrl;
+                            firstOrigText = rawBody;
+                            firstOrigMedia = mediaSummary;
+                            firstOrigQuoted = quotedText;
+                        }
+                        if (out.length >= maxPosts + 3 && firstOrigText) break;
+                    } catch (e) {}
+                }
+                return { out, firstOrigUrl, firstOrigText, firstOrigMedia, firstOrigQuoted };
+            }""", {"maxPosts": int(max_recent_posts), "expAuthor": clean_target})
+            if isinstance(raw, dict):
+                res_data["posts"] = list(raw.get("out") or [])
+                res_data["first_orig_url"] = str(raw.get("firstOrigUrl") or "").strip()
+                res_data["first_orig_text"] = str(raw.get("firstOrigText") or "").strip()
+                res_data["first_orig_media"] = str(raw.get("firstOrigMedia") or "").strip()
+                res_data["first_orig_quoted"] = str(raw.get("firstOrigQuoted") or "").strip()
+        except Exception:
+            pass
+        return res_data
+
+    def extract_profile_snapshot_from_current_page(self, expected_screen_name: str = "", max_recent_posts: int = 4, scroll_view: bool = False) -> dict:
+        """現在開いているプロフィール画面から自己紹介・表示名・直近ポスト（複数件・必要に応じ自然なスクロール閲覧付き）を一括抽出する"""
         clean_target = normalize_screen_name(expected_screen_name)
         key = clean_target.lower()
-        snap = {"profile_info": "", "recent_posts": [], "display_name": "", "unavailable_reason": ""}
+        snap = {
+            "profile_info": "",
+            "recent_posts": [],
+            "display_name": "",
+            "unavailable_reason": "",
+            "latest_tweet_url": "",
+            "latest_tweet_text": "",
+            "latest_media_info": "",
+            "latest_quoted_text": "",
+        }
         try:
             page = self.ensure_page()
             cur_url = (page.url or "").split("?")[0].split("#")[0].rstrip("/")
@@ -3050,35 +3606,57 @@ class XBrowserController:
             snap["profile_info"] = self.extract_profile_info_from_current_page(clean_target)
             snap["display_name"] = self.get_profile_display_name(clean_target)
             if max_recent_posts > 0:
-                posts = page.evaluate("""(maxPosts) => {
-                    const col = document.querySelector('div[data-testid="primaryColumn"]') || document;
-                    const arts = Array.from(col.querySelectorAll('article[data-testid="tweet"]'));
-                    const out = [];
-                    const seen = new Set();
-                    for (const art of arts.slice(0, 8)) {
-                        try {
-                            const fullTxt = (art.innerText || '');
-                            const firstLines = fullTxt.split('\\n').slice(0, 3).join(' ');
-                            if (/(?:^|\\s)(プロモーション|Promoted|広告)(?:\\s|$)/i.test(firstLines)) continue;
-                            const sc = art.querySelector('[data-testid="socialContext"]');
-                            const scTxt = sc ? (sc.innerText || '').trim() : '';
-                            let tag = '[ポスト]';
-                            if (/固定|Pinned/i.test(scTxt)) tag = '[固定]';
-                            else if (/リポスト|リツイート|Reposted|Retweeted/i.test(scTxt)) tag = '[RT]';
-                            const tt = art.querySelector('div[data-testid="tweetText"]');
-                            const txt = tt ? (tt.innerText || '').trim().replace(/\\s+/g, ' ') : '';
-                            if (!txt) continue;
-                            const norm = txt.slice(0, 180);
-                            if (seen.has(norm)) continue;
-                            seen.add(norm);
-                            out.push(tag + ' ' + norm);
-                            if (out.length >= maxPosts) break;
-                        } catch (e) {}
-                    }
-                    return out;
-                }""", int(max_recent_posts))
-                if isinstance(posts, list):
-                    snap["recent_posts"] = [str(p).strip() for p in posts if str(p or "").strip()][:max_recent_posts]
+                merged_posts = []
+                seen_keys = set()
+
+                def _merge_pass(pass_data: dict):
+                    if not snap["latest_tweet_url"] and pass_data.get("first_orig_url"):
+                        snap["latest_tweet_url"] = pass_data["first_orig_url"]
+                    if not snap["latest_tweet_text"] and pass_data.get("first_orig_text"):
+                        snap["latest_tweet_text"] = pass_data["first_orig_text"]
+                    if not snap["latest_media_info"] and pass_data.get("first_orig_media"):
+                        snap["latest_media_info"] = pass_data["first_orig_media"]
+                    if not snap["latest_quoted_text"] and pass_data.get("first_orig_quoted"):
+                        snap["latest_quoted_text"] = pass_data["first_orig_quoted"]
+                    for item in (pass_data.get("posts") or []):
+                        p_key = str(item.get("key") or item.get("line") or "").strip()
+                        p_line = str(item.get("line") or "").strip()
+                        if not p_line or p_key in seen_keys:
+                            continue
+                        seen_keys.add(p_key)
+                        merged_posts.append(p_line)
+                        if len(merged_posts) >= max_recent_posts:
+                            break
+
+                pass1 = self._collect_visible_profile_tweets(page, clean_target, max_recent_posts=max_recent_posts)
+                _merge_pass(pass1)
+
+                # プロフィールタイムラインを人間らしく少しスクロールして複数ツイートを読む
+                if scroll_view and not self.detect_rate_limit_warning(page):
+                    did_scroll = False
+                    for _scroll_try in range(2):
+                        if len(merged_posts) >= max_recent_posts and snap["latest_tweet_text"]:
+                            break
+                        try:
+                            delta_y = random.randint(420, 680)
+                            page.mouse.wheel(0, delta_y)
+                            did_scroll = True
+                            time.sleep(random.uniform(0.75, 1.35))
+                            pass_next = self._collect_visible_profile_tweets(page, clean_target, max_recent_posts=max_recent_posts)
+                            _merge_pass(pass_next)
+                        except Exception:
+                            break
+                    if did_scroll:
+                        try:
+                            page.evaluate("window.scrollTo({top: 0, behavior: 'smooth'})")
+                            time.sleep(random.uniform(0.35, 0.7))
+                        except Exception:
+                            pass
+
+                snap["recent_posts"] = merged_posts[:max_recent_posts]
+                if snap["latest_media_info"]:
+                    self.last_fetched_media_info = snap["latest_media_info"]
+
             if key and (snap["profile_info"] or snap["recent_posts"] or snap["display_name"]):
                 self._profile_snapshot_cache[key] = dict(snap)
                 if snap["profile_info"]:
@@ -3087,21 +3665,44 @@ class XBrowserController:
         except Exception:
             return snap
 
-    def get_profile_snapshot(self, target_screen_name: str = "", allow_navigate: bool = False, max_recent_posts: int = 3) -> dict:
+    def get_profile_snapshot(
+        self,
+        target_screen_name: str = "",
+        allow_navigate: bool = False,
+        max_recent_posts: int = 4,
+        scroll_view: bool = True,
+    ) -> dict:
         """
-        対象ユーザーのプロフィール情報＋直近ポスト（最大3件）をキャッシュまたはプロフィール画面から取得する。
-        返り値: {"profile_info": str, "recent_posts": list[str], "display_name": str, "unavailable_reason": str}
+        対象ユーザーのプロフィール情報＋直近ポスト（複数件・自然な閲覧スクロール付き）をキャッシュまたはプロフィール画面から取得する。
+        返り値: {"profile_info": str, "recent_posts": list[str], "display_name": str, "unavailable_reason": str, "latest_tweet_url": str, "latest_tweet_text": str, ...}
         """
         clean_target = normalize_screen_name(target_screen_name)
         key = clean_target.lower()
-        empty = {"profile_info": "", "recent_posts": [], "display_name": "", "unavailable_reason": ""}
+        empty = {
+            "profile_info": "",
+            "recent_posts": [],
+            "display_name": "",
+            "unavailable_reason": "",
+            "latest_tweet_url": "",
+            "latest_tweet_text": "",
+            "latest_media_info": "",
+            "latest_quoted_text": "",
+        }
         if not key:
             return empty
         cached = self._profile_snapshot_cache.get(key)
-        if cached and (cached.get("unavailable_reason") or cached.get("profile_info") or cached.get("recent_posts")):
+        if cached and (
+            cached.get("unavailable_reason")
+            or (len(cached.get("recent_posts") or []) >= max(1, max_recent_posts))
+            or (cached.get("profile_info") and cached.get("recent_posts"))
+        ):
             return dict(cached)
 
-        cur_snap = self.extract_profile_snapshot_from_current_page(clean_target, max_recent_posts=max_recent_posts)
+        cur_snap = self.extract_profile_snapshot_from_current_page(
+            clean_target,
+            max_recent_posts=max_recent_posts,
+            scroll_view=scroll_view,
+        )
         if cur_snap.get("profile_info") or cur_snap.get("recent_posts"):
             return cur_snap
 
@@ -3111,16 +3712,17 @@ class XBrowserController:
             return cur_snap
 
         try:
-            self.wait_for_profile_ready(clean_target, timeout=12.0)
+            self.wait_for_profile_ready(clean_target, timeout=14.0)
             unavail = getattr(self, "last_unavailable_reason", "") or ""
             if unavail:
-                res = {"profile_info": "", "recent_posts": [], "display_name": "", "unavailable_reason": unavail}
+                res = dict(empty)
+                res["unavailable_reason"] = unavail
                 self._profile_snapshot_cache[key] = dict(res)
                 return res
             page = self.ensure_page()
             if max_recent_posts > 0:
                 t0 = time.time()
-                while time.time() - t0 < 2.0:
+                while time.time() - t0 < 3.0:
                     try:
                         if page.locator('div[data-testid="primaryColumn"] article[data-testid="tweet"]').count() > 0:
                             break
@@ -3129,7 +3731,11 @@ class XBrowserController:
                     except Exception:
                         break
                     time.sleep(0.35)
-            return self.extract_profile_snapshot_from_current_page(clean_target, max_recent_posts=max_recent_posts)
+            return self.extract_profile_snapshot_from_current_page(
+                clean_target,
+                max_recent_posts=max_recent_posts,
+                scroll_view=scroll_view,
+            )
         except Exception:
             return cur_snap
 
@@ -3141,13 +3747,22 @@ class XBrowserController:
         """
         page = self.ensure_page()
         clean_target = normalize_screen_name(target_screen_name)
+        rl_pre = self.detect_rate_limit_warning(page)
+        if rl_pre:
+            return "RATE_LIMITED", rl_pre
         
         # 0. プロフィールの描画完了を待機 (ラグ対策: ボタンが完全に表示されるまで待機)
         self.wait_for_profile_ready(clean_target, timeout=20.0)
+        rl_wait = self.detect_rate_limit_warning(page)
+        if rl_wait:
+            return "RATE_LIMITED", rl_wait
         unavail = self.last_unavailable_reason or self._detect_unavailable_account_reason(page)
         if unavail:
             print(f"   🚫 @{clean_target} は利用不可のためDMスキップ ({unavail})")
             return "SUSPENDED", unavail
+
+        # 0.5 人間らしいプロフ閲覧ワンクッション（営業一直線回避）
+        self.browse_profile_like_human(clean_target)
 
         # テンプレート変数 ({name}, {名前}, {アカウント名}, {full_name}, {表示名}, {id}) の自動解決 (IDではなく実際のアカウント名に置換)
         if any(tag in message_text for tag in ["{name}", "{名前}", "{アカウント名}", "{full_name}", "{表示名}", "{id}", "{mention}"]):
@@ -3260,9 +3875,14 @@ class XBrowserController:
         print("   🖱️ DMボタンをクリックしました。")
 
         def check_and_dismiss_rejection_dialog() -> tuple[bool, str]:
-            """送信不可画面・認証限定・DM拒否ダイアログ・受信トレイ閉鎖（Xナンバー）の高速検知＆自動閉鎖"""
+            """レート制限警告・送信不可画面・認証限定・DM拒否ダイアログ・受信トレイ閉鎖の高速検知＆自動閉鎖"""
             try:
-                # 1. 受信トレイ閉鎖 (Xナンバー要求) 特化検知 (最優先)
+                # 0. レート制限 / 操作制限 / HTTP 429 警告を最優先で分離検知
+                rl_hit = self.detect_rate_limit_warning(page)
+                if rl_hit:
+                    return True, f"RATE_LIMITED:{rl_hit}"
+
+                # 1. 受信トレイ閉鎖 (Xナンバー要求) 特化検知 (相手側設定)
                 closed_inbox_keywords = [
                     "受信トレイは閉じられています",
                     "受信トレイが閉じられています",
@@ -3293,7 +3913,7 @@ class XBrowserController:
                         page.keyboard.press("Escape")
                     return True, "受信トレイ閉鎖 (相手のXナンバー要求)"
 
-                # 2. その他の各種送信不可・拒否ダイアログ
+                # 2. その他の各種相手側送信不可・拒否ダイアログ
                 rej_dialogs = page.locator('div[role="dialog"], div[aria-modal="true"], [data-testid="sheetDialog"], [data-testid="confirmationSheetDialog"], [data-testid="toast"]')
                 if rej_dialogs.count() > 0:
                     for di in range(min(rej_dialogs.count(), 3)):
@@ -3325,11 +3945,7 @@ class XBrowserController:
                                     "このアカウントはメッセージを受け取っていません",
                                     "メッセージの受信を制限",
                                     "リクエストを送信できません",
-                                    "アカウントが制限されています",
                                     "ブロックされています",
-                                    "メッセージの上限に達しました",
-                                    "送信上限に達しました",
-                                    "Limit reached"
                                 ]:
                                     if kw in d_text:
                                         print(f"   🚫 送信不可ダイアログ（{kw}）を検知しました。", flush=True)
@@ -3448,6 +4064,8 @@ class XBrowserController:
                 # 0. DM拒否 / 送信不可ダイアログの高速検知＆スキップ
                 is_rej, rej_msg = check_and_dismiss_rejection_dialog()
                 if is_rej:
+                    if rej_msg.startswith("RATE_LIMITED:"):
+                        return "RATE_LIMITED", rej_msg.split(":", 1)[1].strip()
                     is_closed_inbox = "受信トレイ閉鎖" in rej_msg or "Xナンバー" in rej_msg
                     status_code = "INBOX_CLOSED" if is_closed_inbox else "DM_REJECTED"
                     print(f"   ⏩ [スキップ実行] {rej_msg} のため、送信カウントに含めず次のターゲットへ進みます。", flush=True)
@@ -3612,6 +4230,10 @@ class XBrowserController:
             page.keyboard.press("Enter")
             time.sleep(2)
 
+        rl_after_dm = self.detect_rate_limit_warning(page)
+        if rl_after_dm:
+            return "RATE_LIMITED", rl_after_dm
+
         # 10. 送信完了後、「新しいメッセージを送信」画面やDMドロワーのポップアップを確実に閉じる/折りたたむ（スクリーンショット125145画面の消去）
         try:
             close_targets = page.locator('div[role="dialog"] [data-testid="app-bar-close"], div[role="dialog"] button[aria-label="閉じる"], div[role="dialog"] button[aria-label="Close"], [data-testid="DMDrawer"] [data-testid="dmDrawerCloseButton"], [data-testid="DMDrawer"] [aria-label*="折りたたむ"], [data-testid="DMDrawer"] [aria-label*="閉じる"]')
@@ -3620,6 +4242,10 @@ class XBrowserController:
                 time.sleep(0.5)
         except Exception:
             pass
+
+        rl_final_dm = self.detect_rate_limit_warning(page)
+        if rl_final_dm:
+            return "RATE_LIMITED", rl_final_dm
 
         return "SUCCESS", "送信完了"
 
@@ -3686,8 +4312,9 @@ class XBrowserController:
         - is_reply: 誰かへの返信（「返信先 / Replying to」表示、または本文冒頭が @ユーザーID）か
         - reason: スキップ理由（"AD" / "REPOST" / "REPLY" / ""）
         - tweet_text: 取得した本文
+        - quoted_text: 引用ポスト本文（引用リポストの場合）
         """
-        info = {"is_ad": False, "is_repost": False, "is_reply": False, "reason": "", "tweet_text": "", "media_summary": ""}
+        info = {"is_ad": False, "is_repost": False, "is_reply": False, "reason": "", "tweet_text": "", "media_summary": "", "quoted_text": ""}
         try:
             res = tweet_el.evaluate("""(el, expAuthor) => {
                 const socialEl = el.querySelector('[data-testid="socialContext"]');
@@ -3726,9 +4353,25 @@ class XBrowserController:
                     }
                 }
 
-                // 3. 本文取得
-                const ttEl = el.querySelector('div[data-testid="tweetText"]');
+                // 3. 本文＆引用元本文取得
+                const ttNodes = Array.from(el.querySelectorAll('div[data-testid="tweetText"]'));
+                const ttEl = ttNodes.length > 0 ? ttNodes[0] : null;
                 const tweetText = ttEl ? (ttEl.innerText || '').trim() : '';
+                let quotedText = '';
+                if (ttNodes.length > 1) {
+                    const qBody = (ttNodes[1].innerText || '').trim();
+                    if (qBody && qBody !== tweetText) {
+                        let qAuthor = '';
+                        const qCard = ttNodes[1].closest('div[role="link"], div[tabindex="0"]');
+                        if (qCard) {
+                            const qUserEl = qCard.querySelector('[data-testid="User-Name"]');
+                            if (qUserEl) {
+                                qAuthor = (qUserEl.innerText || '').trim().split('\\n').slice(0, 2).join(' ').replace(/\\s+/g, ' ');
+                            }
+                        }
+                        quotedText = (qAuthor ? `[${qAuthor}] ` : '') + qBody.slice(0, 260);
+                    }
+                }
 
                 // 4. リプライ（「返信先 / Replying to」または冒頭 @ユーザーID）判定
                 let isReply = false;
@@ -3773,7 +4416,7 @@ class XBrowserController:
                 }
                 const mediaSummary = mediaParts.join(' / ');
 
-                return { isAd, isRepost, isReply, tweetText, mediaSummary };
+                return { isAd, isRepost, isReply, tweetText, mediaSummary, quotedText };
             }""", expected_author or "")
 
             if isinstance(res, dict):
@@ -3782,6 +4425,7 @@ class XBrowserController:
                 info["is_reply"] = bool(res.get("isReply"))
                 info["tweet_text"] = str(res.get("tweetText") or "").strip()
                 info["media_summary"] = str(res.get("mediaSummary") or "").strip()
+                info["quoted_text"] = str(res.get("quotedText") or "").strip()
                 if info["is_ad"]:
                     info["reason"] = "AD"
                 elif info["is_repost"]:
@@ -3823,8 +4467,10 @@ class XBrowserController:
         - tweet_text: 対象ツイート自身の本文
         - parent_tweet_text: 会話元（親ポスト）の本文（リプライの場合）
         - is_reply: リプライかどうか
+        - media_info: 添付画像/動画/カード要約
+        - quoted_text: 引用元ポスト本文
         """
-        ctx = {"tweet_text": "", "parent_tweet_text": "", "is_reply": False, "media_info": ""}
+        ctx = {"tweet_text": "", "parent_tweet_text": "", "is_reply": False, "media_info": "", "quoted_text": ""}
         if not tweet_url or "/status/" not in tweet_url:
             return ctx
         try:
@@ -3864,6 +4510,7 @@ class XBrowserController:
                 ctx["tweet_text"] = focal_info.get("tweet_text", "")
                 ctx["is_reply"] = bool(focal_info.get("is_reply"))
                 ctx["media_info"] = focal_info.get("media_summary", "")
+                ctx["quoted_text"] = focal_info.get("quoted_text", "")
                 self.last_fetched_media_info = ctx["media_info"]
 
                 # 対象が画面最上部に位置していて親ポストが上に隠れている場合、少し上へスクロールして再確認
@@ -3916,23 +4563,26 @@ class XBrowserController:
         return ""
 
     def get_latest_tweet_info(self, target_screen_name: str) -> tuple[str, str]:
-        """対象ユーザーのプロフィールから通常ポスト（リプライ・リポスト除外）の最新 (tweet_url, tweet_text) を取得"""
+        """対象ユーザーのプロフィールから通常ポスト（リプライ・リポスト除外）の最新 (tweet_url, tweet_text) を取得しつつ、直近複数ツイート・プロフ情報もキャッシュ"""
         clean_target = normalize_screen_name(target_screen_name)
         self.last_fetched_media_info = ""
         if not clean_target:
             return "", ""
         try:
+            snap = self.get_profile_snapshot(clean_target, allow_navigate=True, max_recent_posts=4, scroll_view=True)
+            if isinstance(snap, dict):
+                if snap.get("unavailable_reason") or self.last_unavailable_reason:
+                    return "", ""
+                s_url = str(snap.get("latest_tweet_url") or "").strip()
+                s_txt = str(snap.get("latest_tweet_text") or "").strip()
+                if s_txt:
+                    self.last_fetched_media_info = str(snap.get("latest_media_info") or "").strip()
+                    return s_url, s_txt
+
             page = self.ensure_page()
-            self.wait_for_profile_ready(clean_target, timeout=18.0)
-            if self.last_unavailable_reason:
-                return "", ""
-            self.extract_profile_info_from_current_page(clean_target)
             tweet_articles = page.locator('div[data-testid="primaryColumn"] article[data-testid="tweet"]')
             if tweet_articles.count() == 0:
                 tweet_articles = page.locator('article[data-testid="tweet"]')
-            wait_s = time.time()
-            while tweet_articles.count() == 0 and time.time() - wait_s < 8.0:
-                time.sleep(0.5)
             if tweet_articles.count() > 0:
                 orig_tweet, info = self._find_first_original_tweet_on_profile(page, clean_target, max_scan=8)
                 if orig_tweet is None:
@@ -3991,6 +4641,9 @@ class XBrowserController:
         self.last_acted_tweet_url = ""
         self.last_created_post_url = ""
         clean_target = normalize_screen_name(target_screen_name)
+        rl_pre = self.detect_rate_limit_warning(page)
+        if rl_pre:
+            return "RATE_LIMITED", rl_pre
         if not clean_target and not tweet_url:
             return "FAILED", "ターゲット情報不正"
 
@@ -4005,7 +4658,11 @@ class XBrowserController:
         if tweet_url and "/status/" in tweet_url:
             print(f"💬 取得ツイートへのリプライ処理: {tweet_url}")
             target_tweet = self._find_tweet_on_status_page(tweet_url)
+            rl_mid = self.detect_rate_limit_warning(page)
+            if rl_mid:
+                return "RATE_LIMITED", rl_mid
             if target_tweet:
+                self.browse_profile_like_human(clean_target)
                 self.last_acted_tweet_url = self._extract_tweet_url_from_article(target_tweet) or tweet_url.split("?")[0].split("#")[0]
                 reply_btn = target_tweet.locator('button[data-testid="reply"]')
                 inline_reply = page.locator('div[data-testid="tweetTextarea_0"], div[role="textbox"][data-testid="tweetTextarea_0"]')
@@ -4055,6 +4712,9 @@ class XBrowserController:
                             sent_text=reply_text,
                             wait_sec=random.uniform(2.5, 4.0),
                         )
+                        rl_post = self.detect_rate_limit_warning(page)
+                        if rl_post:
+                            return "RATE_LIMITED", rl_post
                         return "SUCCESS", "取得ツイートにリプライ完了"
                     else:
                         page.keyboard.press("Control+Enter")
@@ -4064,8 +4724,14 @@ class XBrowserController:
                             sent_text=reply_text,
                             wait_sec=2.8,
                         )
+                        rl_post = self.detect_rate_limit_warning(page)
+                        if rl_post:
+                            return "RATE_LIMITED", rl_post
                         return "SUCCESS", "取得ツイートにリプライ完了"
                 else:
+                    rl_comp = self.detect_rate_limit_warning(page)
+                    if rl_comp:
+                        return "RATE_LIMITED", rl_comp
                     print("   ⚠️ 取得ツイートのリプライ入力欄起動に失敗しました。")
             else:
                 if self.last_unavailable_reason:
@@ -4081,9 +4747,13 @@ class XBrowserController:
 
         # 0. プロフィールの描画完了を待機 (ラグ対策)
         self.wait_for_profile_ready(clean_target, timeout=20.0)
+        rl_fb = self.detect_rate_limit_warning(page)
+        if rl_fb:
+            return "RATE_LIMITED", rl_fb
         unavail = self.last_unavailable_reason or self._detect_unavailable_account_reason(page)
         if unavail:
             return "SUSPENDED", unavail
+        self.browse_profile_like_human(clean_target)
 
         # 鍵垢チェック
         if page.locator('svg[data-testid="icon-lock"]').count() > 0 and page.locator('button[data-testid$="-follow"]').count() > 0:
@@ -4138,6 +4808,9 @@ class XBrowserController:
         try:
             composer.first.wait_for(timeout=6000)
         except Exception:
+            rl_comp2 = self.detect_rate_limit_warning(page)
+            if rl_comp2:
+                return "RATE_LIMITED", rl_comp2
             print("   ⚠️ リプライ入力欄の起動に失敗しました。")
             return "FAILED", "入力欄起動失敗"
 
@@ -4167,6 +4840,9 @@ class XBrowserController:
                 sent_text=reply_text,
                 wait_sec=random.uniform(2.5, 4.0),
             )
+            rl_post2 = self.detect_rate_limit_warning(page)
+            if rl_post2:
+                return "RATE_LIMITED", rl_post2
             return "SUCCESS", "リプライ完了"
         else:
             page.keyboard.press("Control+Enter")
@@ -4176,6 +4852,9 @@ class XBrowserController:
                 sent_text=reply_text,
                 wait_sec=2.8,
             )
+            rl_post2 = self.detect_rate_limit_warning(page)
+            if rl_post2:
+                return "RATE_LIMITED", rl_post2
             return "SUCCESS", "リプライ完了"
 
     def like_recent_post(self, target_screen_name: str, tweet_url: str = "") -> tuple[str, str]:
@@ -4187,6 +4866,9 @@ class XBrowserController:
         page = self.ensure_page()
         self.last_acted_tweet_url = ""
         clean_target = normalize_screen_name(target_screen_name)
+        rl_pre = self.detect_rate_limit_warning(page)
+        if rl_pre:
+            return "RATE_LIMITED", rl_pre
         if not clean_target and not tweet_url:
             return "FAILED", "ユーザー名不正"
 
@@ -4196,6 +4878,9 @@ class XBrowserController:
         if tweet_url and "/status/" in tweet_url:
             print(f"❤️ 取得ツイートへのいいね処理: {tweet_url}")
             target_tweet = self._find_tweet_on_status_page(tweet_url)
+            rl_mid = self.detect_rate_limit_warning(page)
+            if rl_mid:
+                return "RATE_LIMITED", rl_mid
             if target_tweet:
                 self.last_acted_tweet_url = self._extract_tweet_url_from_article(target_tweet) or tweet_url.split("?")[0].split("#")[0]
                 try:
@@ -4230,6 +4915,9 @@ class XBrowserController:
 
                     print("   ❤️ 取得ツイートにいいねをクリックしました。反映待機中...")
                     time.sleep(random.uniform(2.0, 3.2))
+                    rl_post = self.detect_rate_limit_warning(page)
+                    if rl_post:
+                        return "RATE_LIMITED", rl_post
                     return "SUCCESS", "取得ツイートにいいね完了"
                 else:
                     print("   ⚠️ 取得ツイートにいいねボタンが見つかりません。")
@@ -4342,6 +5030,9 @@ class XBrowserController:
 
                 print("   ❤️ いいねをクリックしました。反映待機中...")
                 time.sleep(random.uniform(2.0, 3.2))
+                rl_post2 = self.detect_rate_limit_warning(page)
+                if rl_post2:
+                    return "RATE_LIMITED", rl_post2
                 return "SUCCESS", "いいね完了"
 
         if not found_original:
@@ -4356,6 +5047,9 @@ class XBrowserController:
         """指定ユーザーをフォロー (プロフィール描画ラグ完全待機・リトライ付き)"""
         page = self.ensure_page()
         clean_target = normalize_screen_name(target_screen_name)
+        rl_pre = self.detect_rate_limit_warning(page)
+        if rl_pre:
+            return "RATE_LIMITED", rl_pre
         if not clean_target:
             return "FAILED", "ユーザー名不正"
         profile_url = f"https://x.com/{clean_target}"
@@ -4363,11 +5057,15 @@ class XBrowserController:
 
         # 0. プロフィールの描画完了を待機 (ラグ対策: ボタンが完全に表示されるまで待機)
         self.wait_for_profile_ready(clean_target, timeout=20.0)
+        rl_wait = self.detect_rate_limit_warning(page)
+        if rl_wait:
+            return "RATE_LIMITED", rl_wait
 
         # 1. 存在しないアカウント / 凍結チェック
         unavail = self.last_unavailable_reason or self._detect_unavailable_account_reason(page)
         if unavail:
             return "SUSPENDED", unavail
+        self.browse_profile_like_human(clean_target)
         try:
             body_text = page.locator('body').inner_text()
             if "このアカウントは存在しません" in body_text or "アカウントは凍結されています" in body_text or "Account suspended" in body_text or "doesn't exist" in body_text.lower():
@@ -4494,6 +5192,10 @@ class XBrowserController:
             except Exception:
                 pass
 
+        rl_follow_post = self.detect_rate_limit_warning(page)
+        if rl_follow_post:
+            return "RATE_LIMITED", rl_follow_post
+
         return "SUCCESS", "フォロー完了"
 
     def quote_tweet(self, target_screen_name: str, quote_text: str, tweet_url: str = "") -> tuple[str, str]:
@@ -4506,6 +5208,9 @@ class XBrowserController:
         self.last_acted_tweet_url = ""
         self.last_created_post_url = ""
         clean_target = normalize_screen_name(target_screen_name)
+        rl_pre = self.detect_rate_limit_warning(page)
+        if rl_pre:
+            return "RATE_LIMITED", rl_pre
         if not clean_target and not tweet_url:
             return "FAILED", "ユーザー名不正"
 
@@ -4520,7 +5225,11 @@ class XBrowserController:
         if tweet_url and "/status/" in tweet_url:
             print(f"🔁 取得ツイートへの引用リツイート処理: {tweet_url}")
             target_tweet = self._find_tweet_on_status_page(tweet_url)
+            rl_mid = self.detect_rate_limit_warning(page)
+            if rl_mid:
+                return "RATE_LIMITED", rl_mid
             if target_tweet:
+                self.browse_profile_like_human(clean_target)
                 self.last_acted_tweet_url = self._extract_tweet_url_from_article(target_tweet) or tweet_url.split("?")[0].split("#")[0]
                 retweet_btn = target_tweet.locator('button[data-testid="retweet"]')
                 if retweet_btn.count() > 0:
@@ -4575,6 +5284,9 @@ class XBrowserController:
                                     sent_text=quote_text,
                                     wait_sec=random.uniform(2.8, 3.8),
                                 )
+                                rl_q1 = self.detect_rate_limit_warning(page)
+                                if rl_q1:
+                                    return "RATE_LIMITED", rl_q1
                                 return "SUCCESS", "取得ツイートに引用RT完了"
                 else:
                     print("   ⚠️ 取得ツイートにリツイートボタンが見つかりません。")
@@ -4592,9 +5304,13 @@ class XBrowserController:
 
         # 0. プロフィールの描画完了を待機 (ラグ対策)
         self.wait_for_profile_ready(clean_target, timeout=20.0)
+        rl_qwait = self.detect_rate_limit_warning(page)
+        if rl_qwait:
+            return "RATE_LIMITED", rl_qwait
         unavail = self.last_unavailable_reason or self._detect_unavailable_account_reason(page)
         if unavail:
             return "SUSPENDED", unavail
+        self.browse_profile_like_human(clean_target)
 
         try:
             current_url = page.url.lower().rstrip("/")
@@ -4670,7 +5386,13 @@ class XBrowserController:
                         sent_text=quote_text,
                         wait_sec=random.uniform(2.8, 3.8),
                     )
+                    rl_q2 = self.detect_rate_limit_warning(page)
+                    if rl_q2:
+                        return "RATE_LIMITED", rl_q2
                     return "SUCCESS", "引用RT完了"
+        rl_qend = self.detect_rate_limit_warning(page)
+        if rl_qend:
+            return "RATE_LIMITED", rl_qend
         return "FAILED", "引用RT失敗"
 
     def _extract_tweet_id(self, url: str) -> str:
@@ -5578,7 +6300,9 @@ class XBrowserController:
                         "display_name": disp_name,
                         "tweet_text": tweet_text,
                         "parent_tweet_text": "",
-                        "is_reply": False
+                        "is_reply": False,
+                        "media_info": t_info.get("media_summary", ""),
+                        "quoted_text": t_info.get("quoted_text", ""),
                     }
                     if pre_filter_fn and pre_filter_fn(cand_item):
                         scroll_ng_skipped += 1
@@ -5915,13 +6639,15 @@ class XBrowserController:
                         except Exception:
                             pass
 
-                    tweet_text = ""
-                    try:
-                        tt_el = tweet.locator('div[data-testid="tweetText"]')
-                        if tt_el.count() > 0:
-                            tweet_text = tt_el.first.inner_text().strip()
-                    except Exception:
-                        pass
+                    r_info = self._inspect_tweet_article(tweet)
+                    tweet_text = r_info.get("tweet_text", "")
+                    if not tweet_text:
+                        try:
+                            tt_el = tweet.locator('div[data-testid="tweetText"]')
+                            if tt_el.count() > 0:
+                                tweet_text = tt_el.first.inner_text().strip()
+                        except Exception:
+                            pass
 
                     cand_item = {
                         "screen_name": clean_u,
@@ -5929,7 +6655,9 @@ class XBrowserController:
                         "display_name": disp_name,
                         "tweet_text": tweet_text,
                         "parent_tweet_text": root_post_text,
-                        "is_reply": False if is_profile_replies else True
+                        "is_reply": False if is_profile_replies else True,
+                        "media_info": r_info.get("media_summary", ""),
+                        "quoted_text": r_info.get("quoted_text", ""),
                     }
                     if pre_filter_fn and pre_filter_fn(cand_item):
                         seen_db_users.add(clean_u.lower())
@@ -6287,7 +7015,9 @@ class XBrowserController:
                     "display_name": disp_name,
                     "tweet_text": tweet_text,
                     "parent_tweet_text": "",
-                    "is_reply": False
+                    "is_reply": False,
+                    "media_info": t_info.get("media_summary", ""),
+                    "quoted_text": t_info.get("quoted_text", ""),
                 }
                 if pre_filter_fn and pre_filter_fn(cand_item):
                     if skip_stats is not None:
