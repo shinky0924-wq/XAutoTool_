@@ -778,6 +778,7 @@ def apply_natural_text_variation(text: str, recent_texts: list[str] = None) -> s
 def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, account_ready_times: dict = None) -> tuple[float, float]:
     if account_ready_times is None:
         account_ready_times = {}
+    account_resume_state = account_ready_times.setdefault("__resume_cursors__", {})
     cycle_min_sec = 60.0
     cycle_max_sec = 120.0
 
@@ -787,6 +788,18 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         if not accounts:
             log("❌ アカウント設定が1件も取得できませんでした。Excelを確認してください。")
             return cycle_min_sec, cycle_max_sec
+        _cyc_acc_labels = []
+        for _idx_a, _acc_r in enumerate(accounts, start=1):
+            _raw_a = ""
+            for _ka, _va in _acc_r.items():
+                if _ka and _va is not None and str(_va).strip() != "":
+                    _kca = str(_ka).replace(" ", "").replace("　", "").replace("_", "").lower()
+                    if any(kw in _kca for kw in ["アカウントid", "アカウント名", "ユーザー名", "id"]):
+                        _raw_a = str(_va).strip()
+                        break
+            _clean_a = normalize_screen_name(_raw_a) or f"acc_{_idx_a}"
+            _cyc_acc_labels.append(f"{_idx_a}.@{_clean_a}")
+        log(f"   👥 【登録アカウント読込】合計 {len(accounts)}個 のアカウントを検出しました: {', '.join(_cyc_acc_labels)}")
 
         dm_templates = config_mgr.load_dm_templates()
         reply_templates = config_mgr.load_reply_templates()
@@ -878,7 +891,25 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             return "", raw_id
         return (normalize_screen_name(raw_id) or f"acc_{idx}"), raw_id
 
-    def process_single_account(acc, acc_idx: int, total_acc_count: int, active_slot: int = 1, slot_semaphore=None, skip_interval_wait: bool = False, delete_only_mode: bool = False):
+    class OneWindowYieldToOtherAccount(Exception):
+        """1窓モードで長時間待機に入る際、他アカウントへターンを譲って一時中断する例外"""
+        def __init__(self, wait_sec: float, resume_act_key: str = "", resume_mode_idx: int = 0, reason: str = ""):
+            super().__init__(reason or f"Yield 1-window slot for {wait_sec:.1f}s")
+            self.wait_sec = max(0.0, float(wait_sec or 0.0))
+            self.resume_act_key = resume_act_key
+            self.resume_mode_idx = max(0, int(resume_mode_idx or 0))
+            self.reason = reason
+
+    def process_single_account(
+        acc,
+        acc_idx: int,
+        total_acc_count: int,
+        active_slot: int = 1,
+        slot_semaphore=None,
+        skip_interval_wait: bool = False,
+        delete_only_mode: bool = False,
+        has_other_sooner_fn=None,
+    ):
         nonlocal cycle_executed_count
         def get_acc_val(acc_dict, keywords, default=""):
             for k, val in acc_dict.items():
@@ -1265,6 +1296,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             organic_browsing_enabled=sg_organic_browsing,
         )
         session_failed = False
+        yield_override_wait_sec = 0.0
+        yielded_for_other_account = False
 
         def trigger_rate_limit_abort_if_needed(st_code: str = "", detail: str = "", context_label: str = ""):
             is_rl = (str(st_code or "").upper() == "RATE_LIMITED") or bool(getattr(browser_ctrl, "rate_limit_detected", False))
@@ -2786,8 +2819,22 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
                 return False, "NO_ACTION"
 
-            def wait_between_targets(wait_time: float, label_prefix: str, cur_cnt: int, goal_cnt: int, act_min: float, act_max: float, wait_kind: str = "ランダムインターバル"):
+            def wait_between_targets(wait_time: float, label_prefix: str, cur_cnt: int, goal_cnt: int, act_min: float, act_max: float, wait_kind: str = "ランダムインターバル", yield_cursor: tuple[str, int] | None = None):
                 nonlocal acquired_semaphore
+                # 1窓モードで他のアカウントが待機している場合、長時間待機はブラウザを閉じて他アカウントへ1窓枠を即譲歩する
+                if (
+                    global_max_concurrent == 1
+                    and has_other_sooner_fn is not None
+                    and wait_time >= 60.0
+                    and has_other_sooner_fn(time.time() + wait_time)
+                ):
+                    r_act, r_mode = yield_cursor if yield_cursor else ("", 0)
+                    log(
+                        f"🤝 【1窓ローテ自動譲歩】@{clean_account_id} は [{label_prefix}] の待機時間（{wait_time:.1f}秒 / {wait_kind}）の間、"
+                        f"他アカウントを先に動かすためここで一時終了します（待機完了後に続きから再開）。"
+                    )
+                    raise OneWindowYieldToOtherAccount(wait_time, resume_act_key=r_act, resume_mode_idx=r_mode, reason=wait_kind)
+
                 log(f"☕ [{label_prefix}] 次のターゲットまで {wait_time:.1f} 秒待機します（{wait_kind} {act_min:.0f}秒〜{act_max:.0f}秒 / 進捗: {cur_cnt}/{goal_cnt}件）...")
                 start_wait = time.time()
                 close_threshold = 60.0 if low_spec_mode else 300.0
@@ -2858,7 +2905,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
             SKIP_PRECHECK_NO_WAIT_CODES = {"UNAVAILABLE_USER", "ALREADY_REGISTERED", "ALREADY_EXTRACTED", "ALREADY_IN_SHEET", "INVALID_TARGET"}
 
-            def wait_after_skip_if_configured(skip_code: str, label_prefix: str, cur_cnt: int, goal_cnt: int):
+            def wait_after_skip_if_configured(skip_code: str, label_prefix: str, cur_cnt: int, goal_cnt: int, yield_cursor: tuple[str, int] | None = None):
                 if skip_code in SKIP_PRECHECK_NO_WAIT_CODES:
                     return
                 if skip_wait_max_min <= 0.0:
@@ -2878,6 +2925,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     w_min_m * 60.0,
                     w_max_m * 60.0,
                     wait_kind=f"スキップ時待機 {w_min_m:g}〜{w_max_m:g}分",
+                    yield_cursor=yield_cursor,
                 )
 
             total_actions_performed = 0
@@ -2908,8 +2956,20 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 except Exception as dt_err:
                     log(f"   ℹ️ [寄り道行動通知] {dt_err}")
 
+            resume_cursor = account_resume_state.pop(clean_account_id, None)
+            resume_act_key = resume_cursor[0] if (isinstance(resume_cursor, tuple) and len(resume_cursor) >= 2) else ""
+            resume_mode_0idx = int(resume_cursor[1]) if (isinstance(resume_cursor, tuple) and len(resume_cursor) >= 2) else 0
+            resume_act_found = False
+            if resume_act_key:
+                resume_act_found = any(ak == resume_act_key for ak, _, _ in active_action_jobs)
+                if not resume_act_found:
+                    resume_act_key = ""
+                    resume_mode_0idx = 0
+
             # --- 各アクションを「アクションごとに設定されたモード」で順番実行 ---
             for act_key, act_title, a_cfg in active_action_jobs:
+                if resume_act_key and act_key != resume_act_key:
+                    continue
                 act_modes = parse_mode_list(a_cfg.get("mode") or target_mode or "検索最新")
                 act_min_int = float(a_cfg.get("min_interval", 300.0))
                 act_max_int = float(a_cfg.get("max_interval", 900.0))
@@ -2921,21 +2981,55 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 do_like = bool(a_cfg.get("like_enabled", False))
                 do_follow = bool(a_cfg.get("follow_enabled", False))
 
+                start_mode_1idx = 1
+                if resume_act_key and act_key == resume_act_key:
+                    if 0 <= resume_mode_0idx < len(act_modes):
+                        start_mode_1idx = resume_mode_0idx + 1
+                    resume_act_key = ""
+                    resume_mode_0idx = 0
+
                 log("")
                 log(f"{'='*58}")
-                log(f"⚡ 【アクション実行開始: {act_title}】")
+                log(f"⚡ 【アクション実行開始: {act_title}】" + (f" (前回続きモード{start_mode_1idx}から再開)" if start_mode_1idx > 1 else ""))
                 log(f"   設定モード ({len(act_modes)}個): {', '.join([lbl for _, lbl in act_modes])}")
                 log(f"   連続処理目標: 最小{act_min_b}〜最大{act_max_b}件 / 1件ごと待機(ランダムインターバル): {target_min_sec:.0f}〜{target_max_sec:.0f}秒 / 連続処理後・実行間隔: {act_min_int:.0f}〜{act_max_int:.0f}秒 / AI生成: {'ON' if use_ai else 'OFF'} / いいね: {'ON' if do_like else 'OFF'} / フォロー: {'ON' if do_follow else 'OFF'}")
                 log(f"{'='*58}")
 
                 for mode_idx, (m_type, m_label) in enumerate(act_modes, start=1):
-                    check_pause_state(f"{act_title} モード [{mode_idx}/{len(act_modes)}: {m_label}] 開始前")
+                    if mode_idx < start_mode_1idx:
+                        continue
+                    cur_cursor = (act_key, mode_idx - 1)
                     batch_target_count = random.randint(act_min_b, act_max_b)
+
+                    # 前のモード・アクションから持ち越された待機があれば、次モードの収集前に消化または1窓譲歩する
+                    if batch_cooldown_pending is not None:
+                        cd_title, cd_min, cd_max, cd_done, cd_goal = batch_cooldown_pending
+                        batch_wait = random.uniform(cd_min, cd_max)
+                        log(f"⏸️ [{cd_title}] 連続処理 {cd_done}件完了のため、次の処理前に実行間隔 {batch_wait:.1f} 秒待機します（実行間隔 {cd_min:.0f}秒〜{cd_max:.0f}秒）...")
+                        wait_between_targets(batch_wait, cd_title, cd_done, cd_goal, cd_min, cd_max, wait_kind="連続処理後・実行間隔", yield_cursor=cur_cursor)
+                        batch_cooldown_pending = None
+                        target_wait_pending = False
+                        skip_wait_pending = None
+                    elif skip_wait_pending is not None:
+                        sw_code, sw_title, sw_done, sw_goal = skip_wait_pending
+                        wait_after_skip_if_configured(sw_code, sw_title, sw_done, sw_goal, yield_cursor=cur_cursor)
+                        skip_wait_pending = None
+                        target_wait_pending = False
+                    elif target_wait_pending:
+                        t_wait = random.uniform(target_min_sec, target_max_sec)
+                        wait_between_targets(t_wait, act_title, 0, batch_target_count, target_min_sec, target_max_sec, wait_kind="ランダムインターバル", yield_cursor=cur_cursor)
+                        target_wait_pending = False
+
+                    check_pause_state(f"{act_title} モード [{mode_idx}/{len(act_modes)}: {m_label}] 開始前")
                     eff_fetch_limit = max(target_read_limit * 4, batch_target_count * 6, 40) if (tf_mode != "off" and m_type != "LIST" and target_read_limit > 0) else 0
                     mode_targets = collect_targets_for_mode(m_type, m_label, act_key=act_key, collect_limit_override=eff_fetch_limit)
                     if not mode_targets and m_type != "LIST":
                         log(f"🔄 [{act_title} / {m_label}] ターゲットを取得できなかったため、ページを再読み込みして再探索します...")
-                        wait_with_abort(3.0)
+                        _rw_start = time.time()
+                        while time.time() - _rw_start < 3.0:
+                            check_app_termination(base_dir, browser_ctrl)
+                            check_pause_state("ターゲット再探索待機中", browser_ctrl)
+                            time.sleep(0.5)
                         try:
                             browser_ctrl.recover_if_stuck("", f"{m_label}ターゲット未取得のため再読み込み")
                         except Exception:
@@ -2944,24 +3038,6 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     if not mode_targets:
                         log(f"ℹ️ [{act_title} / {m_label}] 完全新規の有効ターゲットが0件でした。次のモードへ進みます。")
                         continue
-
-                    if batch_cooldown_pending is not None:
-                        cd_title, cd_min, cd_max, cd_done, cd_goal = batch_cooldown_pending
-                        batch_wait = random.uniform(cd_min, cd_max)
-                        log(f"⏸️ [{cd_title}] 連続処理 {cd_done}件完了のため、次の処理前に実行間隔 {batch_wait:.1f} 秒待機します（実行間隔 {cd_min:.0f}秒〜{cd_max:.0f}秒）...")
-                        wait_between_targets(batch_wait, cd_title, cd_done, cd_goal, cd_min, cd_max, wait_kind="連続処理後・実行間隔")
-                        batch_cooldown_pending = None
-                        target_wait_pending = False
-                        skip_wait_pending = None
-                    elif skip_wait_pending is not None:
-                        sw_code, sw_title, sw_done, sw_goal = skip_wait_pending
-                        wait_after_skip_if_configured(sw_code, sw_title, sw_done, sw_goal)
-                        skip_wait_pending = None
-                        target_wait_pending = False
-                    elif target_wait_pending:
-                        t_wait = random.uniform(target_min_sec, target_max_sec)
-                        wait_between_targets(t_wait, act_title, 0, batch_target_count, target_min_sec, target_max_sec, wait_kind="ランダムインターバル")
-                        target_wait_pending = False
 
                     log(f"📋 [{act_title} / {m_label}] 取得新規ターゲット: {len(mode_targets)}件 / 目標連続処理数: {batch_target_count}件")
 
@@ -3010,14 +3086,14 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                         time.sleep(random.uniform(1.2, 2.5))
                                     else:
                                         wait_time = random.uniform(target_min_sec, target_max_sec)
-                                        wait_between_targets(wait_time, act_title, mode_success_count, batch_target_count, target_min_sec, target_max_sec, wait_kind="ランダムインターバル")
+                                        wait_between_targets(wait_time, act_title, mode_success_count, batch_target_count, target_min_sec, target_max_sec, wait_kind="ランダムインターバル", yield_cursor=cur_cursor)
                             else:
                                 last_target_was_skip = True
                                 last_skip_res_code = res_code
                                 has_more_in_round = (t_idx < len(mode_targets)) and (mode_success_count < batch_target_count)
                                 will_replenish = (not has_more_in_round) and (mode_success_count < batch_target_count) and (replenish_round < max_replenish_rounds) and (round_filter_skips > 0)
                                 if has_more_in_round or will_replenish:
-                                    wait_after_skip_if_configured(res_code, act_title, mode_success_count, batch_target_count)
+                                    wait_after_skip_if_configured(res_code, act_title, mode_success_count, batch_target_count, yield_cursor=cur_cursor)
                                     skip_wait_pending = None
                                 elif res_code not in SKIP_PRECHECK_NO_WAIT_CODES:
                                     skip_wait_pending = (res_code, act_title, mode_success_count, batch_target_count)
@@ -3120,6 +3196,11 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
         except RateLimitCooldownAbort:
             session_failed = True
+        except OneWindowYieldToOtherAccount as yld_err:
+            yielded_for_other_account = True
+            yield_override_wait_sec = yld_err.wait_sec
+            if yld_err.resume_act_key:
+                account_resume_state[clean_account_id] = (yld_err.resume_act_key, yld_err.resume_mode_idx)
         except Exception as e:
             session_failed = True
             log(f"⚠️ アカウント [{account_id}] の処理中に予期せぬエラーが発生しました: {e}。このアカウントを安全にスキップし、次のアカウントへ進みます。")
@@ -3157,7 +3238,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             set_current_logger(None)
 
             # 通常実行完了時のみ次回周回待機時刻を更新（自動削除専用起動では本来の通常周回時刻を維持）
-            if not delete_only_mode:
+            if yielded_for_other_account and yield_override_wait_sec > 0.0:
+                account_ready_times[clean_account_id] = time.time() + yield_override_wait_sec
+                log(f"⏰ アカウント [{account_id}] の続き実行予定: 約{yield_override_wait_sec:.1f}秒後（他アカウントへ1窓を譲歩済み）")
+            elif not delete_only_mode:
                 next_interval = random.uniform(account_min_sec, account_max_sec)
                 account_ready_times[clean_account_id] = time.time() + next_interval
                 log(f"⏰ 次回のアカウント [{account_id}] 実行可能時間: 約{next_interval:.1f}秒後 (実行間隔設定: {account_min_sec:.0f}秒 〜 {account_max_sec:.0f}秒)")
@@ -3214,6 +3298,9 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 "acc_db": DatabaseManager(get_account_db_path(base_dir, clean_id)),
             })
 
+        log(f"   📋 【1窓スケジューラ待機キュー】実行予定: {len(pending)}個 ({', '.join('@' + it['clean_id'] for it in pending)})")
+        all_scheduler_items = list(pending)
+
         while pending:
             check_app_termination(base_dir)
             check_pause_state("スケジューラ待機")
@@ -3251,6 +3338,35 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             chosen_ready_at, chosen_idx, chosen_item = select_ready_first_candidate(eligible, now_ts)
             chosen_is_del_only = bool(delete_only_flags.get((chosen_item["clean_id"], chosen_idx), False))
             remaining_wait = chosen_ready_at - time.time()
+
+            # この周回で既に実行済みアカウントの中に、未実行アカウントよりも早く準備完了するアカウントがあれば
+            # 今すぐ周回を区切って最短待機アカウントを優先する（例: 4時間待ちアカウントが60秒待機アカウントを塞ぐのを防止）
+            if remaining_wait > 1.0:
+                sooner_already_ran = None
+                for other_it in all_scheduler_items:
+                    ocid = other_it["clean_id"]
+                    if ocid == chosen_item["clean_id"]:
+                        continue
+                    if any(p["clean_id"] == ocid for p in pending):
+                        continue
+                    if health_mgr.is_paused(ocid, now_ts=now_ts)[0]:
+                        continue
+                    if not is_within_active_hours(other_it["active_hours"])[0]:
+                        continue
+                    o_ready, _ = compute_effective_ready_at(
+                        account_ready_times.get(ocid, 0.0),
+                        other_it.get("auto_delete") or {},
+                        other_it.get("acc_db"),
+                        now_ts=now_ts,
+                    )
+                    if o_ready + 1.0 < chosen_ready_at:
+                        sooner_already_ran = (ocid, max(0.0, o_ready - now_ts))
+                        break
+                if sooner_already_ran is not None:
+                    s_cid, s_rem = sooner_already_ran
+                    log(f"🔄 【最短待ち優先切替】@{chosen_item['clean_id']} より先に @{s_cid}（あと約{s_rem:.0f}秒）が準備完了となるため、この周回を区切って優先起動へ切り替えます。")
+                    break
+
             if remaining_wait > 0:
                 wait_ctx = f"第{cycle_count}周回 自動削除期限待機" if chosen_is_del_only else f"第{cycle_count}周回 最短待ち優先"
                 log(f"⏳ [{'自動削除期限待機' if chosen_is_del_only else '最短待ち優先'}] 実行可能な他アカウントがないため、最短待機アカウント [@{chosen_item['clean_id']}] の{'自動削除予定時刻' if chosen_is_del_only else '準備完了'}まで {remaining_wait:.1f} 秒待機します...")
@@ -3260,6 +3376,29 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
             if not chosen_is_del_only:
                 pending = [it for it in pending if it["clean_id"] != chosen_item["clean_id"] or it["acc_idx"] != chosen_idx]
+
+            def _has_other_sooner_account(target_wake_ts: float, cur_cid: str = chosen_item["clean_id"]) -> bool:
+                chk_now = time.time()
+                for other_it in all_scheduler_items:
+                    ocid = other_it["clean_id"]
+                    if ocid == cur_cid:
+                        continue
+                    if health_mgr.is_paused(ocid, now_ts=chk_now)[0]:
+                        continue
+                    if not is_within_active_hours(other_it["active_hours"])[0]:
+                        continue
+                    o_in_pending = any(p["clean_id"] == ocid for p in pending)
+                    o_ready, _ = compute_effective_ready_at(
+                        account_ready_times.get(ocid, 0.0),
+                        other_it.get("auto_delete") or {},
+                        other_it.get("acc_db"),
+                        now_ts=chk_now,
+                    )
+                    if o_in_pending or o_ready < target_wake_ts:
+                        if o_ready < target_wake_ts:
+                            return True
+                return False
+
             process_single_account(
                 chosen_item["acc"],
                 chosen_idx,
@@ -3268,6 +3407,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 slot_semaphore=None,
                 skip_interval_wait=True,
                 delete_only_mode=chosen_is_del_only,
+                has_other_sooner_fn=_has_other_sooner_account,
             )
     else:
         log(f"⚡ 【{global_max_concurrent}窓同時並列実行】時間が被ったアカウントは最大{global_max_concurrent}画面まで同時に独立ブラウザ（独立Cookie/独立DB/独立ログ）で並行稼働します。")
@@ -3315,14 +3455,21 @@ def main():
     target_list_path = default_target_path
     try:
         accs = config_mgr.load_accounts()
-        for a in accs:
+        startup_acc_ids = []
+        for idx_s, a in enumerate(accs, start=1):
             aid = normalize_screen_name(str(a.get("アカウントID", "") or a.get("アカウント名", "") or a.get("ユーザー名", "") or ""))
             if aid:
-                p = config_mgr.get_target_path_for_account(aid)
-                if p and os.path.exists(p):
-                    target_list_path = p
-                    config_mgr.target_list_path = p
-                    break
+                startup_acc_ids.append(f"{idx_s}.@{aid}")
+                if target_list_path == default_target_path:
+                    p = config_mgr.get_target_path_for_account(aid)
+                    if p and os.path.exists(p):
+                        target_list_path = p
+                        config_mgr.target_list_path = p
+        print(
+            f"👥 【起動時登録アカウント数】合計 {len(accs)}個"
+            + (f" ({', '.join(startup_acc_ids)})" if startup_acc_ids else ""),
+            flush=True,
+        )
     except Exception:
         pass
     db_path = os.path.join(base_dir, "アカウント名.db")

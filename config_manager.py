@@ -3432,6 +3432,9 @@ class ConfigManager:
             try:
                 wb = openpyxl.load_workbook(target_file)
                 sheet = self._get_target_sheet(wb)
+                if sheet is None:
+                    wb.close()
+                    return
                 
                 # ヘッダー特定
                 name_col = 1
