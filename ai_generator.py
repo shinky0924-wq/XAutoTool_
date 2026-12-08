@@ -345,29 +345,43 @@ class AIGenerator:
             "以下の対象者・投稿情報に対して、魅力的な",
             "以下の投稿を引用し、フォロワーや閲覧者にとって価値のある",
             "以下の【設定・指示】と【対象の投稿情報】を踏まえ",
+            "【導入文】",
             "【あなたの役割】",
+            "【キャラ設定】",
+            "【キャラ設定・発信スタンス】",
             "【DMの目的】",
             "【リプライの目的】",
             "【引用リツイートの目的】",
+            "【ターゲット・送信対象の選定基準】",
+            "【ターゲット・返信対象の選定基準】",
+            "【ターゲット・引用対象の選定基準】",
             "【具体的なCTA（行動喚起）】",
+            "【CTA（行動喚起）】",
             "【アカウント知識DB】",
+            "【アカウント知識DB・DB、情報の取り扱いルール】",
             "【店舗の前提知識",
             "【参照情報",
+            "【口調・文体ルール】",
             "【対象の投稿情報】",
             "【対象の投稿情報（やり取り・返信への反応）】",
             "【元ポスト（会話の前提）】",
             "【対象者の返信内容】",
-            "【作成方針（自動選定）】",
-            "【出力ルール】",
-            "【出力ルール（厳守）】",
-            "【口調・文体ルール】",
             "【指示】",
+            "【対象者の状況・心理分析】",
+            "【対象者の投稿内容・意図の分析】",
+            "【引用元の分析・意図の把握】",
             "【DM元の分析・文章作成指示】",
             "【リプライ元の分析・文章作成指示】",
             "【引用元の分析・文章作成指示】",
-            "【キャラ設定】",
+            "【作成方針（自動選定）】",
+            "【DM作成方針・自動選定】",
+            "【リプライ作成方針・自動選定】",
+            "【引用リツイート作成方針・自動選定】",
             "【お手本サンプル（参考例）】",
             "【NGルール】",
+            "【NGルール・送信しない条件】",
+            "【出力ルール】",
+            "【出力ルール（厳守）】",
             "※検討過程や他案・比較・番号",
             "実際にXへ投稿する本文のみを1つ返してください",
             "実際にXのDMへ送信する本文のみを1つ返してください",
@@ -1079,26 +1093,53 @@ class AIGenerator:
             out = out.replace("{元ポスト}", safe_parent if safe_parent else "なし")
             return out
 
-        internal_selection_rule = (
-            "【作成方針（自動選定）】\n"
+        internal_selection_body = (
             "設定された役割・目的・キャラ・知識DB（投稿と関係ある要素のみ）・指示に沿った切り口を内部で3パターン（共感・補足・視点の共有など）検討し、"
             f"対象の投稿に最も自然で噛み合っている1つだけを選んでください。\n"
             f"※検討過程や他案・比較・番号（1. 2. 3. 等）は一切書かず、選んだ1つの{action_label}本文のみを出力してください。"
         )
+        selection_title = (
+            "DM作成方針・自動選定"
+            if is_dm_action
+            else ("引用リツイート作成方針・自動選定" if is_quote_action else "リプライ作成方針・自動選定")
+        )
+        internal_selection_rule = f"【{selection_title}】\n{internal_selection_body}"
 
         _is_off_val = AIGenerator._is_off_prompt_val
 
+        def _strip_heading_prefix(text_val: str, heading_prefixes: tuple[str, ...]) -> str:
+            s = (text_val or "").strip()
+            if not s:
+                return ""
+            lines = s.splitlines()
+            first = lines[0].strip()
+            m = re.match(r"^(?:\d+\s*[\.．]\s*)?【([^】]+)】\s*(.*)$", first)
+            if m:
+                inner_h = m.group(1).strip()
+                rest_first = m.group(2).strip()
+                if any(inner_h == hp or inner_h.startswith(hp) for hp in heading_prefixes):
+                    rem_lines = ([rest_first] if rest_first else []) + lines[1:]
+                    return "\n".join(rem_lines).strip()
+            return s
+
         if isinstance(prompt_config, dict) and any(
             k in prompt_config
-            for k in ("intro", "role", "purpose", "cta", "character", "knowledge_db", "tone_style", "post_format", "instruction", "examples", "selection_rule", "ng_rules", "output_rule")
+            for k in ("intro", "role", "purpose", "target_criteria", "cta", "character", "knowledge_db", "tone_style", "post_format", "instruction", "examples", "selection_rule", "ng_rules", "output_rule")
         ):
-            parts = []
+            raw_sections: list[tuple[str, str]] = []
+
+            def _add_sec(title: str, body: str, aliases: tuple[str, ...]):
+                cleaned_body = _strip_heading_prefix(body, (title,) + aliases)
+                if cleaned_body:
+                    raw_sections.append((title, cleaned_body))
+
             if is_dm_action:
                 action_intro = f"以下の対象者・投稿情報に対して、魅力的な{action_label}のメッセージを作成してください。"
             elif is_quote_action:
                 action_intro = f"以下の投稿を引用し、フォロワーや閲覧者にとって価値のある{action_label}のメッセージを作成してください。"
             else:
                 action_intro = f"以下の投稿に対して、魅力的な{action_label}のメッセージを作成してください。"
+
             intro_raw = str(prompt_config.get("intro", "__AUTO__") if "intro" in prompt_config else "__AUTO__").strip()
             role_raw = str(prompt_config.get("role", "") or "").strip()
             if _is_off_val(role_raw):
@@ -1107,61 +1148,62 @@ class AIGenerator:
             if _is_off_val(char_raw):
                 char_raw = ""
 
+            # 1. 導入文
             if intro_raw == "__AUTO__":
                 has_task_in_role = bool(role_raw and ("{アクション}" in role_raw or "作成してください" in role_raw or "リプライ" in role_raw or "引用" in role_raw or "dm" in role_raw.lower()))
                 has_task_in_char = bool(not role_raw and char_raw and ("{アクション}" in char_raw or "作成してください" in char_raw))
                 if not has_task_in_role and not has_task_in_char:
-                    parts.append(action_intro)
+                    _add_sec("導入文", action_intro, ("導入", "冒頭文", "基本依頼文"))
             elif not _is_off_val(intro_raw):
-                parts.append(_apply_tags(intro_raw))
+                _add_sec("導入文", _apply_tags(intro_raw), ("導入", "冒頭文", "基本依頼文"))
 
+            # 2. あなたの役割
             if role_raw:
-                rendered_role = _apply_tags(role_raw)
-                if rendered_role.lstrip().startswith(("【あなたの役割", "【役割")):
-                    parts.append(rendered_role)
-                else:
-                    parts.append(f"【あなたの役割】\n{rendered_role}")
+                _add_sec("あなたの役割", _apply_tags(role_raw), ("役割",))
 
+            # 3. キャラ設定・発信スタンス
             if char_raw:
-                rendered_char = _apply_tags(char_raw)
-                if rendered_char.lstrip().startswith(("【キャラ", "【役割")):
-                    parts.append(rendered_char)
-                else:
-                    parts.append(f"【キャラ設定】\n{rendered_char}")
+                _add_sec("キャラ設定・発信スタンス", _apply_tags(char_raw), ("キャラ設定", "キャラ", "役割"))
 
+            # 4. DMの目的 / リプライの目的 / 引用リツイートの目的
             purpose_raw = str(prompt_config.get("purpose", "") or "").strip()
             if not _is_off_val(purpose_raw):
-                rendered_purpose = _apply_tags(purpose_raw)
-                purpose_heading = "【DMの目的】" if is_dm_action else ("【引用リツイートの目的】" if is_quote_action else "【リプライの目的】")
-                if rendered_purpose.lstrip().startswith(("【DMの目的", "【ダイレクトメッセージの目的", "【引用リツイートの目的", "【引用の目的", "【リプライの目的", "【目的")):
-                    parts.append(rendered_purpose)
-                else:
-                    parts.append(f"{purpose_heading}\n{rendered_purpose}")
+                purpose_heading = "DMの目的" if is_dm_action else ("引用リツイートの目的" if is_quote_action else "リプライの目的")
+                _add_sec(
+                    purpose_heading,
+                    _apply_tags(purpose_raw),
+                    ("DMの目的", "ダイレクトメッセージの目的", "引用リツイートの目的", "引用の目的", "リプライの目的", "目的"),
+                )
 
-            cta_raw = str(prompt_config.get("cta", "") or "").strip()
-            if not _is_off_val(cta_raw):
-                rendered_cta = _apply_tags(cta_raw)
-                if rendered_cta.lstrip().startswith(("【具体的なCTA", "【CTA", "【行動喚起")):
-                    parts.append(rendered_cta)
-                else:
-                    parts.append(f"【具体的なCTA（行動喚起）】\n{rendered_cta}")
+            # 5. ターゲット・(送信/返信/引用)対象の選定基準
+            tc_raw = str(prompt_config.get("target_criteria", "") or "").strip()
+            if not _is_off_val(tc_raw):
+                tc_heading = (
+                    "ターゲット・送信対象の選定基準"
+                    if is_dm_action
+                    else ("ターゲット・引用対象の選定基準" if is_quote_action else "ターゲット・返信対象の選定基準")
+                )
+                _add_sec(
+                    tc_heading,
+                    _apply_tags(tc_raw),
+                    ("ターゲット・送信対象の選定基準", "ターゲット・返信対象の選定基準", "ターゲット・引用対象の選定基準", "ターゲット選定基準", "選定基準"),
+                )
 
+            # 6. アカウント知識DB・DB、情報の取り扱いルール
             knowledge_raw = str(prompt_config.get("knowledge_db", "") or "").strip()
             if not _is_off_val(knowledge_raw):
-                rendered_knowledge = _apply_tags(knowledge_raw)
-                if rendered_knowledge.lstrip().startswith(("【アカウント知識", "【知識", "【店舗の前提知識", "【参照情報", "【前提知識", "【背景知識", "【店舗プロフィール")):
-                    parts.append(rendered_knowledge)
-                else:
-                    parts.append(f"【アカウント知識DB】\n{rendered_knowledge}")
+                _add_sec(
+                    "アカウント知識DB・DB、情報の取り扱いルール",
+                    _apply_tags(knowledge_raw),
+                    ("アカウント知識DB", "アカウント知識", "知識DB", "知識", "店舗の前提知識", "参照情報", "前提知識", "背景知識", "店舗プロフィール"),
+                )
 
+            # 7. 口調・文体ルール
             tone_raw = str(prompt_config.get("tone_style", "") or "").strip()
             if not _is_off_val(tone_raw):
-                rendered_tone = _apply_tags(tone_raw)
-                if rendered_tone.lstrip().startswith(("【口調", "【文体")):
-                    parts.append(rendered_tone)
-                else:
-                    parts.append(f"【口調・文体ルール】\n{rendered_tone}")
+                _add_sec("口調・文体ルール", _apply_tags(tone_raw), ("口調", "文体"))
 
+            # 8. 対象の投稿情報
             if "_resolved_post_format" in prompt_config:
                 chosen_post = str(prompt_config.get("_resolved_post_format") or "").strip()
             else:
@@ -1169,7 +1211,7 @@ class AIGenerator:
                 chosen_post = AIGenerator._resolve_post_format_pattern(post_raw)
 
             if chosen_post == "__AUTO__":
-                parts.append(default_context_block)
+                _add_sec("対象の投稿情報", default_context_block, ("対象の投稿情報", "投稿情報", "対象投稿", "取得情報", "相手の投稿"))
             elif chosen_post and not _is_off_val(chosen_post):
                 rendered_post = AIGenerator._render_post_format_with_auto_fill(
                     pattern=chosen_post,
@@ -1186,63 +1228,65 @@ class AIGenerator:
                     raw_recent_posts=raw_recent_block,
                     safe_quoted=raw_quoted_str,
                 )
-                if rendered_post.lstrip().startswith(("【対象の投稿情報", "【投稿情報", "【対象投稿", "【取得情報", "【相手の投稿")) or "\n【対象の投稿情報" in rendered_post:
-                    parts.append(rendered_post)
-                else:
-                    parts.append(f"【対象の投稿情報】\n{rendered_post}")
+                _add_sec("対象の投稿情報", rendered_post, ("対象の投稿情報", "投稿情報", "対象投稿", "取得情報", "相手の投稿"))
 
+            # 9. 対象者の状況・心理分析 / 対象者の投稿内容・意図の分析 / 引用元の分析・意図の把握
             has_ai_sheet = bool(prompt_config.get("has_sheet"))
             instr_raw = str(prompt_config.get("instruction", "") or "").strip()
             if _is_off_val(instr_raw):
                 instr_raw = ""
             if not has_ai_sheet and not instr_raw and custom_instruction:
                 instr_raw = str(custom_instruction).strip()
+            instr_heading = (
+                "対象者の状況・心理分析"
+                if is_dm_action
+                else ("引用元の分析・意図の把握" if is_quote_action else "対象者の投稿内容・意図の分析")
+            )
             if instr_raw:
                 rendered_instr = _apply_tags(instr_raw) + context_note
-                instr_heading = "【DM元の分析・文章作成指示】" if is_dm_action else ("【引用元の分析・文章作成指示】" if is_quote_action else "【リプライ元の分析・文章作成指示】")
-                if rendered_instr.lstrip().startswith(("【DM元の分析", "【リプライ元の分析", "【引用元の分析", "【分析・文章作成指示", "【指示", "【プロンプト")):
-                    parts.append(rendered_instr)
-                else:
-                    parts.append(f"{instr_heading}\n{rendered_instr}")
+                _add_sec(
+                    instr_heading,
+                    rendered_instr,
+                    ("対象者の状況・心理分析", "対象者の投稿内容・意図の分析", "引用元の分析・意図の把握", "DM元の分析", "リプライ元の分析", "引用元の分析", "分析・文章作成指示", "指示", "プロンプト"),
+                )
             elif context_note.strip() and bool(chosen_post):
-                parts.append(context_note.strip())
+                _add_sec(instr_heading, context_note.strip(), (instr_heading,))
 
+            # (旧互換) お手本サンプルが設定されている場合のみ挿入
             examples_raw = str(prompt_config.get("examples", "") or "").strip()
             if not _is_off_val(examples_raw):
-                rendered_examples = _apply_tags(examples_raw)
-                if rendered_examples.lstrip().startswith(("【お手本", "【サンプル", "【参考例")):
-                    parts.append(rendered_examples)
-                else:
-                    parts.append(f"【お手本サンプル（参考例）】\n{rendered_examples}")
+                _add_sec("お手本サンプル（参考例）", _apply_tags(examples_raw), ("お手本", "サンプル", "参考例"))
 
+            # 10. (DM/リプライ/引用リツイート)作成方針・自動選定
             sel_raw = str(prompt_config.get("selection_rule", "__AUTO__") if "selection_rule" in prompt_config else "__AUTO__").strip()
             if sel_raw == "__AUTO__":
-                parts.append(internal_selection_rule)
+                _add_sec(selection_title, internal_selection_body, ("作成方針", "自動選定", "選定方針"))
             elif not _is_off_val(sel_raw):
-                rendered_sel = _apply_tags(sel_raw)
-                if rendered_sel.lstrip().startswith(("【作成方針", "【自動選定", "【選定方針")):
-                    parts.append(rendered_sel)
-                else:
-                    parts.append(f"【作成方針（自動選定）】\n{rendered_sel}")
+                _add_sec(
+                    selection_title,
+                    _apply_tags(sel_raw),
+                    ("DM作成方針・自動選定", "リプライ作成方針・自動選定", "引用リツイート作成方針・自動選定", "作成方針", "自動選定", "選定方針"),
+                )
 
+            # 11. CTA（行動喚起）
+            cta_raw = str(prompt_config.get("cta", "") or "").strip()
+            if not _is_off_val(cta_raw):
+                _add_sec("CTA（行動喚起）", _apply_tags(cta_raw), ("具体的なCTA（行動喚起）", "具体的なCTA", "CTA", "行動喚起"))
+
+            # 12. NGルール・送信しない条件 / NGルール
             ng_raw = str(prompt_config.get("ng_rules", "") or "").strip()
             if not _is_off_val(ng_raw):
-                rendered_ng = _apply_tags(ng_raw)
-                if rendered_ng.lstrip().upper().startswith("【NG"):
-                    parts.append(rendered_ng)
-                else:
-                    parts.append(f"【NGルール】\n{rendered_ng}")
+                ng_heading = "NGルール・送信しない条件" if is_dm_action else "NGルール"
+                _add_sec(ng_heading, _apply_tags(ng_raw), ("NGルール・送信しない条件", "NGルール", "NG"))
 
+            # 13. 出力ルール
             rule_raw = str(prompt_config.get("output_rule", "") or "").strip()
             if not _is_off_val(rule_raw):
-                rendered_rule = _apply_tags(rule_raw)
-                if rendered_rule.lstrip().startswith("【出力"):
-                    parts.append(rendered_rule)
-                else:
-                    parts.append(f"【出力ルール】\n{rendered_rule}")
+                _add_sec("出力ルール", _apply_tags(rule_raw), ("出力ルール", "出力"))
 
-            if parts:
-                return "\n\n".join(parts)
+            if raw_sections:
+                formatted_sections = [f"{sec_idx}.【{sec_title}】\n{sec_body}" for sec_idx, (sec_title, sec_body) in enumerate(raw_sections, start=1)]
+                return "\n\n\n\n".join(formatted_sections)
 
         has_custom = bool(custom_instruction and custom_instruction.strip())
         instruction = custom_instruction.strip() if has_custom else (
@@ -1255,33 +1299,28 @@ class AIGenerator:
 
         if has_custom:
             intro_line = f"以下の【設定・指示】と【対象の投稿情報】を踏まえ、最も自然で魅力的なX(Twitter)の{action_label}を1つだけ作成してください。"
-            instr_heading = "【設定・指示】"
-            length_rule = "・250文字以内目安（上記【設定・指示】に文字数条件がある場合はその範囲を優先）" if is_dm_action else "・140文字以内（上記【設定・指示】に文字数条件がある場合はその範囲を優先しつつ最大140文字以内）"
+            instr_heading = "対象者の状況・心理分析" if is_dm_action else ("引用元の分析・意図の把握" if is_quote_action else "対象者の投稿内容・意図の分析")
+            length_rule = "・250文字以内目安（文字数条件がある場合はその範囲を優先）" if is_dm_action else "・140文字以内（文字数条件がある場合はその範囲を優先しつつ最大140文字以内）"
         else:
             intro_line = (
                 "あなたはX(Twitter)の親しみやすく礼儀正しいユーザーです。\n"
                 f"以下の投稿に対して、魅力的な{action_label}のメッセージを1つだけ作成してください。"
             )
-            instr_heading = "【指示】"
+            instr_heading = "対象者の状況・心理分析" if is_dm_action else ("引用元の分析・意図の把握" if is_quote_action else "対象者の投稿内容・意図の分析")
             length_rule = "・2〜4文（250文字以内目安）で自然な日本語にすること" if is_dm_action else "・1〜2行（140文字以内）で自然な日本語にすること"
 
         output_target_line = "・実際にXのDMへ送信する本文のみを1つ返してください。" if is_dm_action else "・実際にXへ投稿する本文のみを1つ返してください。"
         forbidden_hdr_sample = "「【DM案】」「件名:」「了解しました」" if is_dm_action else "「【返信案】」「返信案:」「了解しました」"
+        ctx_body_only = _strip_heading_prefix(default_context_block, ("対象の投稿情報",))
 
-        prompt = f"""{intro_line}
-
-{default_context_block}
-
-{instr_heading}
-{instruction}{context_note}
-
-{internal_selection_rule}
-
-【出力ルール（厳守）】
-{output_target_line}
-・{forbidden_hdr_sample}等の見出し・挨拶・前置き・引用符（「」""）・文字数メモ・補足説明は一切出力しないでください。
-{length_rule}"""
-        return prompt
+        legacy_sections = [
+            f"1.【導入文】\n{intro_line}",
+            f"2.【対象の投稿情報】\n{ctx_body_only}",
+            f"3.【{instr_heading}】\n{instruction}{context_note}",
+            f"4.【{selection_title}】\n{internal_selection_body}",
+            f"5.【出力ルール】\n{output_target_line}\n・{forbidden_hdr_sample}等の見出し・挨拶・前置き・引用符（「」\"\")・文字数メモ・補足説明は一切出力しないでください。\n{length_rule}",
+        ]
+        return "\n\n\n\n".join(legacy_sections)
 
     @classmethod
     def has_api_key(cls, engine: str, api_key: str = "") -> bool:
@@ -1943,13 +1982,8 @@ class AIGenerator:
                             time.sleep(0.5)
                             continue
 
-                        skip_token = f"{cls.SKIP_SIGNAL_PREFIX}{eff_reason}"
                         _log(cls.format_last_usage_log(prim_label, prompt_text=preview_prompt, output_text=f"[スキップ:{eff_reason}]"))
-                        if eff_max_attempts == 1:
-                            _log(f"   ⏭️ [生成不可スキップ / {prim_label}] 同一AI再試行OFFのため、拒否文・NG語句・定型文は送らずスキップします（「{eff_reason}」）")
-                        else:
-                            _log(f"   ⏭️ [{eff_max_attempts}回連続生成不可スキップ / {prim_label}] 同じAIへ{eff_max_attempts}回送信しても生成されなかったため、拒否文・NG語句・定型文は送らずスキップします（「{eff_reason}」）")
-                        return True, skip_token, prim_label
+                        break
                 else:
                     last_err = res or "生成結果が空でした"
                     if attempt_idx < eff_max_attempts:
@@ -1957,14 +1991,6 @@ class AIGenerator:
                         _recover_ai_window_if_needed()
                         time.sleep(0.5)
                         continue
-
-            if saw_skip_or_refusal and not is_screening:
-                skip_token = f"{cls.SKIP_SIGNAL_PREFIX}{last_skip_reason}"
-                if eff_max_attempts == 1:
-                    _log(f"   ⏭️ [生成不可スキップ / {prim_label}] 同一AI再試行OFFのためスキップします（「{last_skip_reason}」）")
-                else:
-                    _log(f"   ⏭️ [{eff_max_attempts}回連続生成不可スキップ / {prim_label}] 同じAIへ{eff_max_attempts}回送信しても生成されなかったためスキップします（「{last_skip_reason}」）")
-                return True, skip_token, prim_label
 
             candidates = cls.build_fallback_chain(
                 primary_engine=engine,
@@ -1975,9 +2001,22 @@ class AIGenerator:
                 page=page,
             )
             if not candidates:
+                if saw_skip_or_refusal and not is_screening:
+                    skip_token = f"{cls.SKIP_SIGNAL_PREFIX}{last_skip_reason}"
+                    if eff_max_attempts == 1:
+                        _log(f"   ⏭️ [生成不可スキップ / {prim_label}] 同一AI再試行OFFのため、拒否文・NG語句・定型文は送らずスキップします（「{last_skip_reason}」）")
+                    else:
+                        _log(f"   ⏭️ [{eff_max_attempts}回連続生成不可スキップ / {prim_label}] 同じAIへ{eff_max_attempts}回送信しても生成されなかったため、拒否文・NG語句・定型文は送らずスキップします（「{last_skip_reason}」）")
+                    return True, skip_token, prim_label
                 return False, last_err, prim_label
 
-            _log(f"   ⚠️ AI{'判定' if is_screening else '生成'}失敗 ({prim_label} / {eff_max_attempts}回試行後 / 理由: {last_err}) → ①→②順で別AI/モデルへ自動切替します")
+            if saw_skip_or_refusal and not is_screening:
+                if eff_max_attempts == 1:
+                    _log(f"   ⚠️ [生成不可/スキップ / {prim_label}] 「{last_skip_reason}」のため、①→②順で別AI/モデルへ自動切替します")
+                else:
+                    _log(f"   ⚠️ [{eff_max_attempts}回連続生成不可/スキップ / {prim_label}] 同じAIへ{eff_max_attempts}回試行しても生成されなかったため（「{last_skip_reason}」）、①→②順で別AI/モデルへ自動切替します")
+            else:
+                _log(f"   ⚠️ AI{'判定' if is_screening else '生成'}失敗 ({prim_label} / {eff_max_attempts}回試行後 / 理由: {last_err}) → ①→②順で別AI/モデルへ自動切替します")
 
             total = len(candidates)
             for idx, (cand_eng, cand_mod, cand_key) in enumerate(candidates, 1):
@@ -1994,24 +2033,31 @@ class AIGenerator:
                     if fb_ok:
                         if is_screening:
                             if fb_res and fb_res.strip():
-                                return True, fb_res.strip(), cand_label
+                                s_pass_fb, s_rsn_fb, s_err_fb = cls.parse_target_screening_response(fb_res)
+                                is_ref_fb, _ = cls.detect_ai_refusal_response(fb_res)
+                                if not s_err_fb and not is_ref_fb:
+                                    return True, fb_res.strip(), cand_label
+                                last_err = s_rsn_fb or "AI選別判定エラー"
+                                _log(f"      ↳ 切替失敗 ({cand_label}): {last_err}")
+                                continue
                         else:
                             is_fb_skip, fb_skip_reason = cls.detect_skip_response(fb_res)
                             is_fb_refusal, fb_ref_reason = cls.detect_ai_refusal_response(fb_res)
                             is_fb_ng, fb_ng_hit = cls.detect_ai_output_ng_word(fb_res, ng_words=eff_output_ng_words)
-                            if is_fb_skip or is_fb_refusal or is_fb_ng:
-                                if is_fb_skip:
-                                    eff_fb_reason = fb_skip_reason
-                                elif is_fb_refusal:
-                                    eff_fb_reason = fb_ref_reason
-                                else:
-                                    eff_fb_reason = f"AI出力NG語句「{fb_ng_hit}」検知のためスキップ"
+                            is_fb_empty = (not fb_res or not fb_res.strip() or cls.is_loading_placeholder(fb_res))
+                            if is_fb_refusal or is_fb_empty:
+                                saw_skip_or_refusal = True
+                                eff_fb_reason = fb_ref_reason if is_fb_refusal else "空欄/生成未完了"
+                                last_skip_reason = eff_fb_reason
+                                last_err = eff_fb_reason
+                                _log(f"      ↳ 切替先も{'作成拒否応答' if is_fb_refusal else '空出力'} ({cand_label}): {eff_fb_reason} → 次のAI候補へ進みます")
+                                continue
+                            if is_fb_skip or is_fb_ng:
+                                eff_fb_reason = fb_skip_reason if is_fb_skip else f"AI出力NG語句「{fb_ng_hit}」検知のためスキップ"
                                 skip_token = f"{cls.SKIP_SIGNAL_PREFIX}{eff_fb_reason}"
                                 _log(cls.format_last_usage_log(cand_label, prompt_text=preview_prompt, output_text=f"[スキップ:{eff_fb_reason}]"))
                                 if is_fb_ng or "AI出力NG語句" in eff_fb_reason:
                                     _log(f"   ⏭️ [AI出力NG語句スキップ / {cand_label}] 「{eff_fb_reason}」→ 送信・定型文フォールバックせず安全スキップします")
-                                elif is_fb_refusal and not is_fb_skip:
-                                    _log(f"   ⏭️ [AI作成拒否スキップ / {cand_label}] 「{eff_fb_reason}」→ 拒否文の送信や定型文は使わずこの対象を安全スキップします")
                                 else:
                                     _log(f"   ⏭️ [AI出力ルール判定スキップ / {cand_label}] 「{eff_fb_reason}」→ 定型文は使わずこのポストをスキップします")
                                 return True, skip_token, cand_label
@@ -2025,6 +2071,10 @@ class AIGenerator:
                     last_err = str(fb_e)
                     _log(f"      ↳ 切替エラー ({cand_label}): {last_err}")
 
+            if saw_skip_or_refusal and not is_screening:
+                skip_token = f"{cls.SKIP_SIGNAL_PREFIX}{last_skip_reason}"
+                _log(f"   ⏭️ [全AI候補スキップ/生成不可 / {prim_label}] 切替先でも生成されなかったため安全スキップします（「{last_skip_reason}」）")
+                return True, skip_token, prim_label
             return False, last_err, prim_label
         finally:
             cls._pop_output_ng_ctx()
@@ -2933,6 +2983,45 @@ class AIDedicatedWindowManager:
         return cls._thread_local
 
     @classmethod
+    def _sanitize_exit_state(cls, profile_dir: str):
+        if not profile_dir or not os.path.isdir(profile_dir):
+            return
+        pref_candidates = [
+            os.path.join(profile_dir, "Preferences"),
+            os.path.join(profile_dir, "Default", "Preferences"),
+        ]
+        try:
+            for entry in os.listdir(profile_dir):
+                if entry.startswith("Profile "):
+                    pref_candidates.append(os.path.join(profile_dir, entry, "Preferences"))
+        except Exception:
+            pass
+        for pref_path in pref_candidates:
+            if not os.path.isfile(pref_path):
+                continue
+            try:
+                with open(pref_path, "r", encoding="utf-8", errors="ignore") as f:
+                    raw_txt = f.read()
+                if not raw_txt.strip():
+                    continue
+                data = json.loads(raw_txt)
+                if not isinstance(data, dict):
+                    continue
+                prof_obj = data.get("profile")
+                if not isinstance(prof_obj, dict):
+                    prof_obj = {}
+                    data["profile"] = prof_obj
+                if prof_obj.get("exit_type") != "Normal" or prof_obj.get("exited_cleanly") is not True:
+                    prof_obj["exit_type"] = "Normal"
+                    prof_obj["exited_cleanly"] = True
+                    tmp_path = f"{pref_path}.tmp"
+                    with open(tmp_path, "w", encoding="utf-8") as f:
+                        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+                    os.replace(tmp_path, pref_path)
+            except Exception:
+                pass
+
+    @classmethod
     def _cleanup_locks(cls, profile_dir: str):
         for lock_name in ["SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile"]:
             p = os.path.join(profile_dir, lock_name)
@@ -2941,6 +3030,7 @@ class AIDedicatedWindowManager:
                     os.remove(p)
             except Exception:
                 pass
+        cls._sanitize_exit_state(profile_dir)
 
     @classmethod
     def _terminate_zombie_browsers(cls, profile_dir: str):
@@ -3147,6 +3237,8 @@ class AIDedicatedWindowManager:
             "--disable-background-timer-throttling",
             "--no-first-run",
             "--no-default-browser-check",
+            "--hide-crash-restore-bubble",
+            "--disable-session-crashed-bubble",
             "--disable-infobars",
             "--window-position=80,60",
         ]

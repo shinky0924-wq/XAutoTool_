@@ -45,7 +45,11 @@ from db_manager import (
     get_account_log_path,
     AccountLogger,
     sanitize_filename,
-    normalize_tweet_url
+    normalize_tweet_url,
+    load_runtime_recovery_state,
+    save_runtime_recovery_state,
+    mark_runtime_clean_stop,
+    write_watchdog_heartbeat,
 )
 from browser_controller import XBrowserController
 
@@ -93,6 +97,155 @@ def get_base_dir() -> str:
 PAUSE_FILE = os.path.join(get_base_dir(), ".pause")
 STOP_FILE = os.path.join(get_base_dir(), ".stop")
 
+_ACTIVITY_LOCK = threading.Lock()
+_ACTIVITY_STATE = {
+    "ts": time.time(),
+    "mode": "running",
+    "stage": "startup",
+}
+_HEARTBEAT_THREAD_STARTED = False
+
+
+def touch_runtime_activity(mode: str = "running", stage: str = ""):
+    """処理進行・正常待機中の最新活動時刻を更新（ウォッチドッグのフリーズ誤検知防止）"""
+    with _ACTIVITY_LOCK:
+        _ACTIVITY_STATE["ts"] = time.time()
+        if mode:
+            _ACTIVITY_STATE["mode"] = str(mode)
+        if stage:
+            _ACTIVITY_STATE["stage"] = str(stage)[:80]
+
+
+def _start_heartbeat_writer_thread(base_dir: str):
+    global _HEARTBEAT_THREAD_STARTED
+    if _HEARTBEAT_THREAD_STARTED:
+        return
+    _HEARTBEAT_THREAD_STARTED = True
+    touch_runtime_activity("running", "startup")
+
+    def _hb_loop():
+        while True:
+            try:
+                with _ACTIVITY_LOCK:
+                    snap_ts = float(_ACTIVITY_STATE.get("ts") or time.time())
+                    snap_mode = str(_ACTIVITY_STATE.get("mode") or "running")
+                    snap_stage = str(_ACTIVITY_STATE.get("stage") or "")
+                write_watchdog_heartbeat(base_dir, snap_ts, mode=snap_mode, stage=snap_stage, pid=os.getpid())
+            except Exception:
+                pass
+            time.sleep(3.0)
+
+    t = threading.Thread(target=_hb_loop, name="WatchdogHeartbeatThread", daemon=True)
+    t.start()
+
+
+_WAIT_RESET_LOCK = threading.Lock()
+_WAIT_RESET_STATE = {
+    "wait_reset_at": 0.0,
+    "delete_wait_reset_at": 0.0,
+    "last_checked_ts": 0.0,
+}
+
+
+def sync_wait_reset_from_disk(base_dir: str, account_ready_times: dict = None, force: bool = False) -> float:
+    """GUI側の「待機時間リセット」が実行されたかを監視し、検知時はメモリ上の待機時間も即クリア"""
+    now = time.time()
+    with _WAIT_RESET_LOCK:
+        if (not force) and (now - _WAIT_RESET_STATE["last_checked_ts"] < 1.0):
+            return _WAIT_RESET_STATE["wait_reset_at"]
+        _WAIT_RESET_STATE["last_checked_ts"] = now
+
+    try:
+        rec = load_runtime_recovery_state(base_dir)
+    except Exception:
+        rec = {}
+    if not isinstance(rec, dict):
+        return _WAIT_RESET_STATE["wait_reset_at"]
+
+    disk_wait_reset = float(rec.get("wait_reset_at") or 0.0)
+    disk_del_reset = float(rec.get("delete_wait_reset_at") or 0.0)
+    reset_triggered = False
+    with _WAIT_RESET_LOCK:
+        if disk_wait_reset > _WAIT_RESET_STATE["wait_reset_at"]:
+            _WAIT_RESET_STATE["wait_reset_at"] = disk_wait_reset
+            reset_triggered = True
+        if disk_del_reset > _WAIT_RESET_STATE["delete_wait_reset_at"]:
+            _WAIT_RESET_STATE["delete_wait_reset_at"] = disk_del_reset
+        cur_reset_ts = _WAIT_RESET_STATE["wait_reset_at"]
+
+    if reset_triggered and isinstance(account_ready_times, dict):
+        for k in list(account_ready_times.keys()):
+            if not str(k).startswith("__"):
+                account_ready_times.pop(k, None)
+        pw = account_ready_times.get("__pending_waits__")
+        if isinstance(pw, dict):
+            pw.clear()
+        mp = account_ready_times.get("__mode_progress__")
+        if isinstance(mp, dict):
+            for _ak, prog in mp.items():
+                if isinstance(prog, dict):
+                    prog["batch_cooldown_pending"] = None
+                    prog["skip_wait_pending"] = None
+                    prog["target_wait_pending"] = False
+    return cur_reset_ts
+
+
+def was_wait_reset_since(base_dir: str, since_ts: float, account_ready_times: dict = None) -> bool:
+    cur_reset = sync_wait_reset_from_disk(base_dir, account_ready_times=account_ready_times)
+    return cur_reset > float(since_ts or 0.0)
+
+
+def persist_recovery_checkpoint(base_dir: str, cycle_count: int, account_ready_times: dict, active_account_id: str = ""):
+    """現在の周回・待機スケジュール・途中待機・URL/検索再開位置を原子的に永続化"""
+    try:
+        ready_map = {}
+        resume_map = {}
+        pending_waits_map = {}
+        mode_progress_map = {}
+        if isinstance(account_ready_times, dict):
+            for k, v in account_ready_times.items():
+                if str(k).startswith("__"):
+                    continue
+                if isinstance(v, (int, float)) and float(v) > 0.0:
+                    ready_map[str(k)] = float(v)
+            raw_res = account_ready_times.get("__resume_cursors__") or {}
+            if isinstance(raw_res, dict):
+                for rk, rv in raw_res.items():
+                    if isinstance(rv, (list, tuple)) and len(rv) >= 2:
+                        resume_map[str(rk)] = [str(rv[0]), int(rv[1])]
+            raw_pw = account_ready_times.get("__pending_waits__") or {}
+            if isinstance(raw_pw, dict):
+                for pk, pv in raw_pw.items():
+                    if isinstance(pv, dict) and float(pv.get("wake_at") or 0.0) > 0.0:
+                        pending_waits_map[str(pk)] = dict(pv)
+            raw_mp = account_ready_times.get("__mode_progress__") or {}
+            if isinstance(raw_mp, dict):
+                for mk, mv in raw_mp.items():
+                    if isinstance(mv, dict):
+                        mp_copy = dict(mv)
+                        rem_tgts = mp_copy.get("remaining_targets")
+                        if isinstance(rem_tgts, list) and len(rem_tgts) > 100:
+                            mp_copy["remaining_targets"] = rem_tgts[:100]
+                        mode_progress_map[str(mk)] = mp_copy
+        with _WAIT_RESET_LOCK:
+            guard_ts = _WAIT_RESET_STATE["wait_reset_at"]
+        save_runtime_recovery_state(
+            base_dir,
+            {
+                "clean_stopped": False,
+                "cycle_count": int(cycle_count),
+                "active_account_id": str(active_account_id or ""),
+                "account_ready_times": ready_map,
+                "pending_waits": pending_waits_map,
+                "resume_cursors": resume_map,
+                "mode_progress": mode_progress_map,
+            },
+            reset_guard_ts=guard_ts,
+        )
+    except Exception:
+        pass
+
+
 def check_app_termination(base_dir: str = "", browser_ctrl = None) -> bool:
     """アプリ終了（ウィンドウ閉鎖または強制停止命令）を検知した場合、ブラウザを安全に閉じて即座に強制終了"""
     base = base_dir or get_base_dir()
@@ -134,7 +287,11 @@ def check_app_termination(base_dir: str = "", browser_ctrl = None) -> bool:
 
     if should_stop:
         try:
-            print("🛑 アプリ画面の閉鎖または停止命令を検知しました。裏の実行プロセスおよびブラウザを即座に完全停止します...", flush=True)
+            print("🛑 アプリ画面の閉鎖または停止命令を検知しました。現在の待機時間・途中位置を保持したままプロセスおよびブラウザを安全停止します...", flush=True)
+        except Exception:
+            pass
+        try:
+            mark_runtime_clean_stop(base, clear_cursors=False)
         except Exception:
             pass
         try:
@@ -160,6 +317,7 @@ def get_current_logger():
     return getattr(_thread_local, 'logger', None)
 
 def log(msg: str, logger=None):
+    touch_runtime_activity("running", str(msg or "")[:50])
     check_app_termination(get_base_dir())
     active_logger = logger or get_current_logger()
     with log_lock:
@@ -186,13 +344,16 @@ def check_pause_state(stage: str = "", browser_ctrl = None):
     """
     check_app_termination(get_base_dir(), browser_ctrl)
     if os.path.exists(PAUSE_FILE):
+        touch_runtime_activity("paused", stage or "一時停止中")
         log("")
         log(f"⏸️ 【一時停止中】ブラウザ画面を開いたまま処理を一時停止しています ({stage})。")
         log("   💡 アカウントの編集・確認や設定変更を行ってください（※ブラウザウィンドウは開いたまま維持されます）。")
         log("   ▶️ 編集完了後、GUIの「▶️ 処理を再開」ボタンを押すか、.pause ファイルを削除すると自動で再開します。")
         while os.path.exists(PAUSE_FILE):
+            touch_runtime_activity("paused", stage or "一時停止中")
             check_app_termination(get_base_dir(), browser_ctrl)
             time.sleep(0.5)
+        touch_runtime_activity("running", stage or "再開")
         log("▶️ 【処理を再開しました】一時停止が解除されたため、次の処理を継続します。")
         log("")
 
@@ -517,10 +678,10 @@ def sanitize_filename(name: str) -> str:
         clean = "unknown_account"
     return clean
 
-def wait_for_account_interval(target_account_name: str, wait_seconds: float, min_sec: float, max_sec: float, base_dir: str, context_label: str = ""):
-    """アカウントごとに設定された待機時間をカウントダウンし、到来したら実行を許可する"""
+def wait_for_account_interval(target_account_name: str, wait_seconds: float, min_sec: float, max_sec: float, base_dir: str, context_label: str = "", account_ready_times: dict = None) -> bool:
+    """アカウントごとに設定された待機時間をカウントダウンし、到来したら実行を許可する。リセット検知時はTrueを返して即再開。"""
     if wait_seconds <= 0:
-        return
+        return False
     log("")
     log(f"{'-'*60}")
     log(f"⏰ 【アカウント別待機タイマー】 アカウント [{target_account_name}]")
@@ -537,20 +698,26 @@ def wait_for_account_interval(target_account_name: str, wait_seconds: float, min
         remaining = wait_seconds - elapsed
         if remaining <= 0:
             break
-            
+
+        if was_wait_reset_since(base_dir, start_t, account_ready_times=account_ready_times):
+            log(f"⚡ 【待機時間リセット検知】GUIからのリセットを受け、[{target_account_name}] の残り待機({remaining:.0f}秒)を解除して直ちに開始します！")
+            return True
+
+        touch_runtime_activity("waiting", f"アカウント[{target_account_name}]待機")
         check_app_termination(base_dir)
         check_pause_state(f"アカウント [{target_account_name}] 待機中")
-        
+
         now_t = time.time()
         # 10秒毎にログ進捗、残り5秒以下は毎秒カウントダウン表示
         if (remaining > 5.0 and now_t - last_log_t >= 10.0) or (remaining <= 5.0 and now_t - last_log_t >= 1.0):
             log(f"⏳ アカウント [{target_account_name}] 起動まで あと {max(1, int(round(remaining)))} 秒...")
             last_log_t = now_t
-            
+
         time.sleep(min(0.25, max(0.05, remaining)))
         
     log(f"✨ アカウント [{target_account_name}] の待機時間が到来しました！")
     log(f"🚀 アカウント [{target_account_name}] のブラウザを起動します。")
+    return False
 
 
 def select_ready_first_candidate(candidates: list[tuple[float, int, dict]], now_ts: float):
@@ -778,7 +945,10 @@ def apply_natural_text_variation(text: str, recent_texts: list[str] = None) -> s
 def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, account_ready_times: dict = None) -> tuple[float, float]:
     if account_ready_times is None:
         account_ready_times = {}
+    sync_wait_reset_from_disk(base_dir, account_ready_times=account_ready_times)
     account_resume_state = account_ready_times.setdefault("__resume_cursors__", {})
+    account_pending_waits = account_ready_times.setdefault("__pending_waits__", {})
+    account_mode_progress = account_ready_times.setdefault("__mode_progress__", {})
     cycle_min_sec = 60.0
     cycle_max_sec = 120.0
 
@@ -1230,6 +1400,19 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 )
         if enabled_del_summaries:
             log(f"      ・自動削除・解除: {' | '.join(enabled_del_summaries)}")
+            try:
+                pend_del_rows = db_mgr.fetch_pending_auto_delete_summary(limit=3)
+                if pend_del_rows:
+                    now_dl = time.time()
+                    del_previews = []
+                    for dr in pend_del_rows:
+                        rem_d = float(dr.get("scheduled_delete_at") or 0.0) - now_dl
+                        rem_txt = "期限到来(即削除)" if rem_d <= 0 else f"あと{int(round(rem_d))}秒"
+                        t_disp = dr.get("own_post_url") or dr.get("target_url") or f"@{dr.get('target_screen_name', '')}"
+                        del_previews.append(f"[{dr.get('action_type','')}] {t_disp} ({rem_txt})")
+                    log(f"      ・🧹 引継ぎ中の削除待機対象(直近{len(pend_del_rows)}件): " + " / ".join(del_previews))
+            except Exception:
+                pass
         else:
             log("      ・自動削除・解除: すべてOFF")
         log(f"      ・DMパスコード: {'登録済み (暗号化DM自動認証有効)' if dm_passcode else '⚠️ 未登録'}")
@@ -1260,17 +1443,40 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             log("      ・🧹 [起動モード] 自動削除・解除 期限到来のため削除処理のみ先行実行します")
         log(f"{'='*58}")
 
-        # ★ 起動時の待機なし＆周回時個別待機制御（1窓スケジューラ時は待機完了後に呼ばれるためスキップ可）
-        if not skip_interval_wait:
-            if clean_account_id in account_ready_times:
-                ready_at = account_ready_times[clean_account_id]
-                remaining_wait = ready_at - time.time()
-                if remaining_wait > 0:
-                    wait_for_account_interval(clean_account_id, remaining_wait, account_min_sec, account_max_sec, base_dir, f"第{cycle_count}周回 個別実行間隔")
-                else:
+        # ★ 起動時の待機なし＆周回時個別待機制御（1窓スケジューラ時は待機完了後に呼ばれるためスキップ可 / 複数窓時は自動削除期限も考慮）
+        if not skip_interval_wait and not delete_only_mode:
+            while clean_account_id in account_ready_times:
+                sync_wait_reset_from_disk(base_dir, account_ready_times=account_ready_times)
+                ready_at = float(account_ready_times.get(clean_account_id) or 0.0)
+                now_mw = time.time()
+                if ready_at <= now_mw:
                     log(f"✅ アカウント [{clean_account_id}] の設定実行間隔（{account_min_sec:.0f}秒 〜 {account_max_sec:.0f}秒）は既に経過しています。待ち時間0秒で直ちにブラウザを起動します！")
-            else:
-                log(f"⚡ アカウント [{clean_account_id}] を待ち時間なしで直ちに起動します（初回即時実行）")
+                    break
+                eff_ready_mw, is_del_due_early = compute_effective_ready_at(ready_at, auto_delete_cfg, db_mgr, now_ts=now_mw)
+                remaining_wait = eff_ready_mw - now_mw
+                if remaining_wait > 0:
+                    ctx_mw = f"第{cycle_count}周回 自動削除期限待機" if is_del_due_early else f"第{cycle_count}周回 個別実行間隔"
+                    was_reset = wait_for_account_interval(
+                        clean_account_id, remaining_wait, account_min_sec, account_max_sec, base_dir, ctx_mw, account_ready_times=account_ready_times
+                    )
+                    if was_reset:
+                        break
+                if is_del_due_early and (clean_account_id in account_ready_times) and float(account_ready_times.get(clean_account_id) or 0.0) > time.time():
+                    log(f"🧹 [複数窓・自動削除先行起動] @{clean_account_id} の通常実行待機中に自動削除期限が到来したため、削除のみ先行実行します...")
+                    process_single_account(
+                        acc,
+                        acc_idx,
+                        total_acc_count,
+                        active_slot=active_slot,
+                        slot_semaphore=slot_semaphore,
+                        skip_interval_wait=True,
+                        delete_only_mode=True,
+                        has_other_sooner_fn=has_other_sooner_fn,
+                    )
+                    continue
+                break
+            if clean_account_id not in account_ready_times:
+                log(f"⚡ アカウント [{clean_account_id}] を待ち時間なしで直ちに起動します（初回または待機リセット直後）")
 
         # 複数窓並列モードの場合、セマフォで最大Nブラウザに制御
         acquired_semaphore = False
@@ -1504,6 +1710,30 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
             # --- モード別ターゲット収集 (アクションDB単位のキャッシュあり) ---
             mode_targets_cache = {}
+            session_ai_override = {"engine": ai_engine, "model": ai_model}
+            def _promote_session_ai_if_switched(used_lbl: str, context_tag: str = ""):
+                try:
+                    raw_used = str(used_lbl or "").strip()
+                    if not raw_used or raw_used in ("error", "none"):
+                        return
+                    cur_spec_eng, cur_spec_mod, cur_spec_ov = AIGenerator.parse_engine_list(
+                        session_ai_override["engine"], session_ai_override["model"]
+                    )[0]
+                    cur_prim_norm, _ = AIGenerator.resolve_engine_and_url(cur_spec_eng, cur_spec_ov or ai_api_key)
+                    if "(" in raw_used and raw_used.endswith(")"):
+                        u_eng_part = raw_used.split("(", 1)[0].strip()
+                        u_mod_part = raw_used.split("(", 1)[1][:-1].strip()
+                    else:
+                        u_eng_part = raw_used
+                        u_mod_part = ""
+                    u_norm, _ = AIGenerator.resolve_engine_and_url(u_eng_part, ai_api_key)
+                    if u_norm and cur_prim_norm and u_norm != cur_prim_norm:
+                        prev_disp = f"{cur_prim_norm} ({cur_spec_mod})" if cur_spec_mod else cur_prim_norm
+                        session_ai_override["engine"] = u_norm
+                        session_ai_override["model"] = u_mod_part if AIGenerator.has_api_key(u_norm, ai_api_key) else ""
+                        log(f"   🔄 【AI自動切替をセッション維持】{prev_disp} → {raw_used} に切り替わったため、以降のターゲットも {raw_used} を優先使用します")
+                except Exception:
+                    pass
             db_action_map = {
                 "follow": "FOLLOW",
                 "like": "LIKE",
@@ -1593,6 +1823,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     return cached
 
                 check_pause_state(f"モード [{m_label}] ターゲット収集前")
+                try:
+                    browser_ctrl.activate_window()
+                except Exception:
+                    pass
                 collected = []
 
                 def should_skip_target(cand_user: str, cand_tweet_url: str = "") -> bool:
@@ -1646,27 +1880,43 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         return 0
                     return max(0, eff_read_limit - len(collected))
 
-                def _defer_last_used(items: list, last_val: str, key_fn, mode_lbl: str, item_type_lbl: str) -> list:
-                    norm_last = str(last_val or "").strip().rstrip("/").lower()
-                    if not norm_last or len(items) < 2:
+                def _order_candidates_by_history(items: list, history_vals: list[str], key_fn, mode_lbl: str, item_type_lbl: str) -> list:
+                    if not items:
                         return items
-                    front = [it for it in items if str(key_fn(it) or "").strip().rstrip("/").lower() != norm_last]
-                    tail = [it for it in items if str(key_fn(it) or "").strip().rstrip("/").lower() == norm_last]
-                    if front and tail:
-                        log(f"   ⏭️ [{mode_lbl}] 前回実行{item_type_lbl}「{last_val}」を後回しにしました (候補末尾へ移動)")
-                        return front + tail
-                    return items
+                    order_map = {}
+                    for idx_h, hv in enumerate(history_vals or []):
+                        nh = str(hv or "").strip().rstrip("/").lower()
+                        if nh:
+                            order_map[nh] = idx_h
+                    unvisited = []
+                    visited = []
+                    for it in items:
+                        nk = str(key_fn(it) or "").strip().rstrip("/").lower()
+                        if nk in order_map:
+                            visited.append((order_map[nk], it))
+                        else:
+                            unvisited.append(it)
+                    random.shuffle(unvisited)
+                    visited.sort(key=lambda pair: pair[0])
+                    ordered = unvisited + [pair[1] for pair in visited]
+                    if visited and len(ordered) >= 2:
+                        last_used_lbl = key_fn(visited[-1][1])
+                        log(f"   ⏭️ [{mode_lbl}] 履歴を引き継ぎ、未巡回・古い{item_type_lbl}を優先（直近使用「{last_used_lbl}」は末尾へ配置）")
+                    return ordered
 
                 if m_type in ["SEARCH_LATEST", "SEARCH_TOP"]:
                     stype_override = "話題" if m_type == "SEARCH_TOP" else "最新"
                     if cmd_search_keywords:
                         kw_candidates = list(cmd_search_keywords)
-                        random.shuffle(kw_candidates)
                         kw_meta_key = f"last_used_search_keyword_{cmd_kind}"
+                        kw_hist_key = f"history_search_keyword_{cmd_kind}"
+                        kw_hist = db_mgr.get_meta_history_list(kw_hist_key)
                         last_kw = db_mgr.get_meta(kw_meta_key, "") or db_mgr.get_meta("last_used_search_keyword", "")
-                        kw_candidates = _defer_last_used(
+                        if last_kw and all(str(x).strip().rstrip("/").lower() != str(last_kw).strip().rstrip("/").lower() for x in kw_hist):
+                            kw_hist.append(last_kw)
+                        kw_candidates = _order_candidates_by_history(
                             kw_candidates,
-                            last_kw,
+                            kw_hist,
                             lambda x: x.get("keyword", ""),
                             m_label,
                             "キーワード",
@@ -1679,8 +1929,12 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             if eff_read_limit > 0 and rem <= 0:
                                 break
                             kw = kw_item.get("keyword")
-                            if not first_accessed_kw and kw:
-                                first_accessed_kw = str(kw).strip()
+                            if kw:
+                                kw_str = str(kw).strip()
+                                if not first_accessed_kw:
+                                    first_accessed_kw = kw_str
+                                db_mgr.set_meta(kw_meta_key, kw_str)
+                                db_mgr.record_meta_history_item(kw_hist_key, kw_str, max_len=100)
                             before_kw_cnt = len(collected)
                             stype = "話題" if m_type == "SEARCH_TOP" else kw_item.get("search_type", stype_override)
                             found = browser_ctrl.collect_targets_from_search(kw, search_type=stype, scroll_limit=scroll_limit, max_targets=rem, should_skip_fn=should_skip_target, pre_filter_fn=ng_pre_filter_arg)
@@ -1701,6 +1955,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         save_kw = last_yielded_kw or first_accessed_kw
                         if save_kw:
                             db_mgr.set_meta(kw_meta_key, save_kw)
+                            db_mgr.record_meta_history_item(kw_hist_key, save_kw, max_len=100)
                     else:
                         kw_sheet_disp = f"検索_{cmd_suffix}" if cmd_kind != "default" else "検索キーワード"
                         log(f"   ℹ️ [{m_label}] 「{kw_sheet_disp}」シートにキーワード未登録のため、「相互フォロー」で探索します。")
@@ -1709,7 +1964,9 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
                 elif m_type == "EXPLORE_TOPICS":
                     log(f"🔥 [話題の検索] X探索「話題を検索」タブからランダムにワードを選び、DB未登録の話題のポスト(Top)を収集開始 (上限: {eff_read_limit}件)...")
-                    last_explore_kw = db_mgr.get_meta("last_used_explore_話題を検索", "")
+                    exp_hist_key = "history_explore_話題を検索"
+                    exp_hist = db_mgr.get_meta_history_list(exp_hist_key)
+                    last_explore_kw = (exp_hist[-1] if exp_hist else "") or db_mgr.get_meta("last_used_explore_話題を検索", "")
                     used_explore_kws = []
                     found = browser_ctrl.collect_targets_from_explore(
                         tab_type="話題を検索",
@@ -1722,6 +1979,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     )
                     append_collected_items(found, "話題の検索", collected)
                     if used_explore_kws:
+                        for uk in used_explore_kws:
+                            db_mgr.record_meta_history_item(exp_hist_key, uk, max_len=100)
                         db_mgr.set_meta("last_used_explore_話題を検索", used_explore_kws[-1])
 
                 elif m_type == "HOME_FOR_YOU":
@@ -1736,24 +1995,50 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
                 elif m_type == "URL_REPLY":
                     if cmd_reply_urls:
-                        shuffled_reply_urls = list(cmd_reply_urls)
-                        random.shuffle(shuffled_reply_urls)
                         rep_meta_key = f"last_used_reply_url_{cmd_kind}"
+                        rep_hist_key = f"history_reply_url_{cmd_kind}"
+                        rep_hist = db_mgr.get_meta_history_list(rep_hist_key)
                         last_reply_url = db_mgr.get_meta(rep_meta_key, "") or db_mgr.get_meta("last_used_reply_url", "")
-                        shuffled_reply_urls = _defer_last_used(
-                            shuffled_reply_urls,
-                            last_reply_url,
+                        if last_reply_url and all(str(x).strip().rstrip("/").lower() != str(last_reply_url).strip().rstrip("/").lower() for x in rep_hist):
+                            rep_hist.append(last_reply_url)
+                        shuffled_reply_urls = _order_candidates_by_history(
+                            list(cmd_reply_urls),
+                            rep_hist,
                             lambda u: u,
                             "URLリスト（リプライ）",
                             "URL",
                         )
                         single_url_mode = (reply_url_loop_limit == 0)
                         urls_to_visit = list(shuffled_reply_urls)
+                        hop_state_key = f"url_reply_hop_state_{cmd_kind}"
+                        saved_hop = db_mgr.get_meta_json(hop_state_key, {})
+                        saved_hop_ts = float(saved_hop.get("updated_at") or 0.0) if isinstance(saved_hop, dict) else 0.0
+                        if isinstance(saved_hop, dict) and (saved_hop_ts <= 0.0 or (time.time() - saved_hop_ts) < 7 * 86400.0):
+                            visited_reply_accounts = {str(x).lower() for x in (saved_hop.get("visited_reply_accounts") or []) if str(x).strip()}
+                            visited_parent_urls = {str(x).lower() for x in (saved_hop.get("visited_parent_urls") or []) if str(x).strip()}
+                            pending_parent_urls = [str(x) for x in (saved_hop.get("pending_parent_urls") or []) if str(x).strip()][:120]
+                            pending_hop_accounts = [str(x) for x in (saved_hop.get("pending_hop_accounts") or []) if str(x).strip()][:120]
+                        else:
+                            visited_reply_accounts = set()
+                            visited_parent_urls = set()
+                            pending_parent_urls = []
+                            pending_hop_accounts = []
+                        if clean_account_id:
+                            visited_reply_accounts.add(clean_account_id.lower())
+
+                        def _save_reply_hop_state():
+                            try:
+                                db_mgr.set_meta_json(hop_state_key, {
+                                    "updated_at": time.time(),
+                                    "pending_parent_urls": pending_parent_urls[:120],
+                                    "pending_hop_accounts": pending_hop_accounts[:120],
+                                    "visited_parent_urls": list(visited_parent_urls)[-200:],
+                                    "visited_reply_accounts": list(visited_reply_accounts)[-200:],
+                                })
+                            except Exception:
+                                pass
+
                         log(f"💬 [URLリスト（リプライ）/{cmd_suffix}] DB未登録ターゲット収集開始 (登録URL: {len(cmd_reply_urls)}件 / {'目標人数到達まで巡回' if single_url_mode else f'巡回上限: {reply_url_loop_limit}件'} / 収集上限: {eff_read_limit if eff_read_limit > 0 else '無制限'}件 / 親ホップ上限: {reply_parent_hop_limit}回)...")
-                        visited_reply_accounts = {clean_account_id.lower()} if clean_account_id else set()
-                        visited_parent_urls = set()
-                        pending_parent_urls = []
-                        pending_hop_accounts = []
                         last_yielded_reply_url = ""
                         first_accessed_reply_url = ""
 
@@ -1763,8 +2048,12 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             rem = remaining_limit()
                             if eff_read_limit > 0 and rem <= 0:
                                 break
-                            if not first_accessed_reply_url and rurl:
-                                first_accessed_reply_url = str(rurl).strip()
+                            if rurl:
+                                rurl_str = str(rurl).strip()
+                                if not first_accessed_reply_url:
+                                    first_accessed_reply_url = rurl_str
+                                db_mgr.set_meta(rep_meta_key, rurl_str)
+                                db_mgr.record_meta_history_item(rep_hist_key, rurl_str, max_len=100)
                             before_rurl_cnt = len(collected)
                             owner_cand = normalize_screen_name(rurl).lower()
                             if "/status/" not in rurl and owner_cand:
@@ -1789,6 +2078,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 p_norm = (normalize_tweet_url(pu) or pu).lower()
                                 if p_norm and p_norm not in visited_parent_urls and pu not in pending_parent_urls:
                                     pending_parent_urls.append(pu)
+                            _save_reply_hop_state()
                             if eff_read_limit > 0 and len(collected) >= eff_read_limit:
                                 log(f"   ✅ [URLリスト（リプライ）] 収集上限 ({len(collected)}/{eff_read_limit}件) に達したため登録URL探索を完了します。")
                                 break
@@ -1806,6 +2096,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         save_reply_url = last_yielded_reply_url or first_accessed_reply_url
                         if save_reply_url:
                             db_mgr.set_meta(rep_meta_key, save_reply_url)
+                            db_mgr.record_meta_history_item(rep_hist_key, save_reply_url, max_len=100)
 
                         need_more = (eff_read_limit > 0 and len(collected) < eff_read_limit) or (eff_read_limit <= 0 and len(collected) == 0)
                         if need_more and reply_parent_hop_limit > 0 and pending_parent_urls:
@@ -1835,12 +2126,14 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                             pending_hop_accounts.append(ru)
 
                                 if not pending_hop_accounts:
+                                    _save_reply_hop_state()
                                     log(f"   ℹ️ [親ポスト連鎖ホップ] これ以上辿れる未訪問の親ポスト・別リプライ主が無いため終了します ({hop_count}/{reply_parent_hop_limit}ホップ)。")
                                     break
 
                                 next_u = pending_hop_accounts.pop(0)
                                 nu_low = normalize_screen_name(next_u).lower()
                                 if not nu_low or nu_low in visited_reply_accounts or db_mgr.is_user_unavailable(nu_low):
+                                    _save_reply_hop_state()
                                     continue
                                 visited_reply_accounts.add(nu_low)
                                 hop_count += 1
@@ -1864,6 +2157,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                     hp_norm = (normalize_tweet_url(hpu) or hpu).lower()
                                     if hp_norm and hp_norm not in visited_parent_urls and hpu not in pending_parent_urls:
                                         pending_parent_urls.append(hpu)
+                                _save_reply_hop_state()
 
                                 if eff_read_limit > 0 and len(collected) >= eff_read_limit:
                                     log(f"   🎯 [親ポスト連鎖ホップ] 新規ターゲット上限 ({eff_read_limit}件) に達したため、ホップ探索を完了します ({hop_count}/{reply_parent_hop_limit}ホップ)。")
@@ -1876,13 +2170,15 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
                 elif m_type == "URL_FOLLOW":
                     if cmd_follow_urls:
-                        follow_candidates = list(cmd_follow_urls)
-                        random.shuffle(follow_candidates)
                         fol_meta_key = f"last_used_follow_url_{cmd_kind}"
+                        fol_hist_key = f"history_follow_url_{cmd_kind}"
+                        fol_hist = db_mgr.get_meta_history_list(fol_hist_key)
                         last_follow_url = db_mgr.get_meta(fol_meta_key, "") or db_mgr.get_meta("last_used_follow_url", "")
-                        follow_candidates = _defer_last_used(
-                            follow_candidates,
-                            last_follow_url,
+                        if last_follow_url and all(str(x).strip().rstrip("/").lower() != str(last_follow_url).strip().rstrip("/").lower() for x in fol_hist):
+                            fol_hist.append(last_follow_url)
+                        follow_candidates = _order_candidates_by_history(
+                            list(cmd_follow_urls),
+                            fol_hist,
                             lambda u: u,
                             "URLリスト（フォロー）",
                             "URL",
@@ -1894,8 +2190,12 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             rem = remaining_limit()
                             if eff_read_limit > 0 and rem <= 0:
                                 break
-                            if not first_accessed_follow_url and furl:
-                                first_accessed_follow_url = str(furl).strip()
+                            if furl:
+                                furl_str = str(furl).strip()
+                                if not first_accessed_follow_url:
+                                    first_accessed_follow_url = furl_str
+                                db_mgr.set_meta(fol_meta_key, furl_str)
+                                db_mgr.record_meta_history_item(fol_hist_key, furl_str, max_len=100)
                             before_furl_cnt = len(collected)
                             found = browser_ctrl.collect_targets_from_follow(furl, scroll_limit=scroll_limit, max_targets=rem, should_skip_fn=should_skip_target, pre_filter_fn=ng_pre_filter_arg)
                             append_collected_items(found, f"URLリスト（フォロー）:{furl}", collected)
@@ -1915,13 +2215,16 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         save_follow_url = last_yielded_follow_url or first_accessed_follow_url
                         if save_follow_url:
                             db_mgr.set_meta(fol_meta_key, save_follow_url)
+                            db_mgr.record_meta_history_item(fol_hist_key, save_follow_url, max_len=100)
                     else:
                         fol_sheet_disp = f"フォローURL_{cmd_suffix}" if cmd_kind != "default" else "URLリスト_フォロー"
                         log(f"   ℹ️ [URLリスト（フォロー）] 「{fol_sheet_disp}」シートに対象URLが未登録のためスキップします。")
 
                 elif m_type == "NEWS":
                     log(f"📰 [ニュース] 探索タブからランダムにワードを選び、DB未登録の話題のポスト(Top)を収集開始 (上限: {eff_read_limit}件)...")
-                    last_news_kw = db_mgr.get_meta("last_used_explore_ニュース", "")
+                    news_hist_key = "history_explore_ニュース"
+                    news_hist = db_mgr.get_meta_history_list(news_hist_key)
+                    last_news_kw = (news_hist[-1] if news_hist else "") or db_mgr.get_meta("last_used_explore_ニュース", "")
                     used_news_kws = []
                     found = browser_ctrl.collect_targets_from_explore(
                         tab_type="ニュース",
@@ -1934,11 +2237,15 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     )
                     append_collected_items(found, "ニュース", collected)
                     if used_news_kws:
+                        for nk in used_news_kws:
+                            db_mgr.record_meta_history_item(news_hist_key, nk, max_len=100)
                         db_mgr.set_meta("last_used_explore_ニュース", used_news_kws[-1])
 
                 elif m_type == "TRENDS":
                     log(f"📈 [トレンド] 探索タブからランダムにワードを選び、DB未登録の話題のポスト(Top)を収集開始 (上限: {eff_read_limit}件)...")
-                    last_trend_kw = db_mgr.get_meta("last_used_explore_トレンド", "")
+                    trend_hist_key = "history_explore_トレンド"
+                    trend_hist = db_mgr.get_meta_history_list(trend_hist_key)
+                    last_trend_kw = (trend_hist[-1] if trend_hist else "") or db_mgr.get_meta("last_used_explore_トレンド", "")
                     used_trend_kws = []
                     found = browser_ctrl.collect_targets_from_explore(
                         tab_type="トレンド",
@@ -1951,6 +2258,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     )
                     append_collected_items(found, "トレンド", collected)
                     if used_trend_kws:
+                        for tk_val in used_trend_kws:
+                            db_mgr.record_meta_history_item(trend_hist_key, tk_val, max_len=100)
                         db_mgr.set_meta("last_used_explore_トレンド", used_trend_kws[-1])
 
                 elif m_type == "LIST":
@@ -2130,10 +2439,12 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
                         compare_recents = [x for x in (_strip_fixed_footers(r) for r in recent_sent_list) if x] if recent_sent_list else []
 
+                        use_win_flow = AIGenerator.should_launch_ai_window(session_ai_override["engine"], ai_api_key, ai_dedicated_window)
+
                         def _run_ai_once(extra_anti_dup_note: str = ""):
                             eff_custom_p = f"{base_custom_p}{extra_anti_dup_note}" if extra_anti_dup_note else base_custom_p
-                            return AIGenerator.generate_comment_with_fallback(
-                                engine=ai_engine,
+                            res = AIGenerator.generate_comment_with_fallback(
+                                engine=session_ai_override["engine"],
                                 post_url=tweet_url,
                                 post_text=post_txt,
                                 action_type=kind,
@@ -2148,7 +2459,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 headless=eff_headless_mode,
                                 parent_post_text=parent_txt,
                                 prompt_config=eff_prompt_cfg,
-                                model_name=ai_model,
+                                model_name=session_ai_override["model"],
                                 fallback_spec=ai_fallback_models,
                                 logger=log,
                                 media_info=media_txt,
@@ -2160,8 +2471,14 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 max_same_ai_attempts=eff_same_ai_attempts,
                                 output_ng_words=eff_ai_output_ng_words,
                             )
+                            if use_win_flow and not eff_headless_mode:
+                                try:
+                                    browser_ctrl.activate_window(force=True)
+                                    time.sleep(0.55)
+                                except Exception:
+                                    pass
+                            return res
 
-                        use_win_flow = AIGenerator.should_launch_ai_window(ai_engine, ai_api_key, ai_dedicated_window)
                         ok_ai, ai_res, used_ai_label = _run_ai_once()
 
                         def _validate_ai_candidate(raw_out: str) -> tuple[str, str, str]:
@@ -2196,8 +2513,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         if ok_ai and ai_res and ai_res.strip():
                             v_status, v_val, _ = _validate_ai_candidate(ai_res)
                             if v_status == "SKIP":
+                                _promote_session_ai_if_switched(used_ai_label, "skip")
                                 return v_val
                             elif v_status == "OK":
+                                _promote_session_ai_if_switched(used_ai_label, "ok")
                                 out_cand = v_val
                                 # 直近送信文面との重複チェック＆再生成・自動変化 (#5)
                                 if sg_duplicate_guard and compare_recents:
@@ -2471,7 +2790,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             from ai_generator import AIGenerator
                             log(f"   🔎 [第2段階・AIターゲット選別中] @{target_screen_name}（プロフ{'あり' if prof_txt else 'なし'} / 直近投稿{len(recent_posts_list)}件）を判定しています...")
                             is_pass, filter_reason, is_err, used_lbl = AIGenerator.evaluate_target_match(
-                                engine=ai_engine,
+                                engine=session_ai_override["engine"],
                                 api_key=ai_api_key,
                                 target_screen_name=target_screen_name,
                                 display_name=target_display_name,
@@ -2489,13 +2808,21 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 base_dir=base_dir,
                                 slot_id=active_slot,
                                 headless=eff_headless_mode,
-                                model_name=ai_model,
+                                model_name=session_ai_override["model"],
                                 fallback_spec=ai_fallback_models,
                                 logger=log,
                                 max_same_ai_attempts=eff_same_ai_attempts,
                             )
+                            if not is_err:
+                                _promote_session_ai_if_switched(used_lbl, "screening")
                         except Exception as scr_err:
                             is_pass, filter_reason, is_err, used_lbl = False, f"AI選別例外のため安全スキップ ({scr_err})", True, "error"
+                        if not eff_headless_mode:
+                            try:
+                                browser_ctrl.activate_window(force=True)
+                                time.sleep(0.55)
+                            except Exception:
+                                pass
 
                         session_filter_decisions[scr_cache_key] = (is_pass, filter_reason, is_err)
                         if not is_pass:
@@ -2569,6 +2896,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 log(f"   ⏩ [連動いいね] 対象ポスト ({like_url}) は過去にいいね済みのためスキップ")
                             else:
                                 check_pause_state(f"連動いいね @{target_screen_name} 実行前")
+                                browser_ctrl.activate_window(force=True)
                                 l_st, l_det = browser_ctrl.like_recent_post(target_screen_name, tweet_url=like_url)
                                 log(f"   ❤️ [連動いいね結果] {l_st} ({l_det})")
                                 eff_like_url = normalize_tweet_url(getattr(browser_ctrl, "last_acted_tweet_url", "") or like_url) or like_url
@@ -2586,6 +2914,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 log(f"   ⏩ [連動フォロー] @{target_screen_name} は過去にフォロー済みのためスキップ")
                             else:
                                 check_pause_state(f"連動フォロー @{target_screen_name} 実行前")
+                                browser_ctrl.activate_window(force=True)
                                 f_st, f_det = browser_ctrl.follow_user(target_screen_name)
                                 log(f"   👤 [連動フォロー結果] {f_st} ({f_det})")
                                 db_mgr.record_sent(target_screen_name, account_id, "FOLLOW", f_st, f_det)
@@ -2599,6 +2928,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
                 try:
                     if act_key == "follow":
+                        browser_ctrl.activate_window(force=True)
                         st, det = browser_ctrl.follow_user(target_screen_name)
                         log(f"   👤 [フォロー結果] {st} ({det})")
                         get_target_name()
@@ -2616,6 +2946,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         return False, st
 
                     elif act_key == "like":
+                        browser_ctrl.activate_window(force=True)
                         st, det = browser_ctrl.like_recent_post(target_screen_name, tweet_url=target_tweet_url)
                         log(f"   ❤️ [いいね結果] {st} ({det})")
                         get_target_name()
@@ -2658,6 +2989,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         preview_name = resolved_disp or "相手のアカウント名"
                         preview_log = format_template_message(rep_msg, preview_name, target_screen_name, preserve_unresolved=False)
                         log(f"   💬 [リプライ送信中] 「{preview_log[:35]}...」")
+                        browser_ctrl.activate_window(force=True)
                         st, det = browser_ctrl.send_reply(target_screen_name, rep_msg, tweet_url=target_tweet_url)
                         log(f"   💬 [リプライ結果] {st} ({det})")
                         eff_rep_url = normalize_tweet_url(getattr(browser_ctrl, "last_acted_tweet_url", "") or target_tweet_url) or target_tweet_url
@@ -2715,6 +3047,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         effective_pass = dm_passcode or browser_ctrl.current_passcode
                         if effective_pass:
                             log(f"      🔑 登録済みDMパスコード (**** {len(effective_pass)}桁) を適用して暗号化解除・送信を実行します")
+                        browser_ctrl.activate_window(force=True)
                         st, det = browser_ctrl.send_direct_message(target_screen_name, dm_msg, passcode=effective_pass)
                         log(f"   ✉️ [DM結果] {st} ({det})")
 
@@ -2731,16 +3064,18 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             processed_count += 1
                             return True, "SUCCESS"
                         elif st in ["INBOX_CLOSED", "DM_REJECTED", "LOCKED_ACCOUNT", "SUSPENDED"]:
-                            if st == "SUSPENDED":
-                                db_mgr.record_sent(target_screen_name, account_id, "DM", st, det, target_url=target_tweet_url)
-                            elif record_db_on_skip:
-                                db_mgr.record_sent(target_screen_name, account_id, "DM", st, det, target_url=target_tweet_url)
+                            db_mgr.record_sent(target_screen_name, account_id, "DM", st, det, target_url=target_tweet_url)
                             session_skipped_targets.add((db_action_type, target_screen_name.lower()))
                             is_inbox_closed = (st == "INBOX_CLOSED") or ("受信トレイ" in det) or ("Xナンバー" in det)
-                            status_label = "アカウント凍結/削除済み" if st == "SUSPENDED" else ("受信トレイ閉鎖(DM不可)" if is_inbox_closed else f"DMスキップ({det})")
+                            is_verified_only = ("認証" in det) or ("Plus" in det)
+                            status_label = (
+                                "アカウント凍結/削除済み"
+                                if st == "SUSPENDED"
+                                else ("受信トレイ閉鎖(DM不可)" if is_inbox_closed else ("認証限定(DM不可)" if is_verified_only else f"DMスキップ({det})"))
+                            )
                             config_mgr.update_target_status(target_screen_name, status_label, target_path_override=acc_target_path)
                             trigger_rate_limit_abort_if_needed(st, det, "DM")
-                            log(f"   ⏩ 【送信カウント除外】@{target_screen_name} は送信不可（{det}）のためスキップします（{skip_db_tag}・{skip_wait_tag} / 現在の成功: {current_success_count}/{target_batch_goal}件）")
+                            log(f"   ⏩ 【送信カウント除外・DB登録・待機なし次へ】@{target_screen_name} は送信不可（{det}）のためDB登録のみ行い、待機なしで次のターゲットへ進みます（現在の成功: {current_success_count}/{target_batch_goal}件）")
                             return False, "SUSPENDED" if st == "SUSPENDED" else "SKIPPED_INBOX_CLOSED"
                         else:
                             db_mgr.record_sent(target_screen_name, account_id, "DM", st, det, target_url=target_tweet_url)
@@ -2774,6 +3109,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         preview_name = resolved_disp or "相手のアカウント名"
                         preview_log = format_template_message(q_msg, preview_name, target_screen_name, preserve_unresolved=False)
                         log(f"   🔁 [引用RT実行中] 「{preview_log[:35]}...」")
+                        browser_ctrl.activate_window(force=True)
                         st, det = browser_ctrl.quote_tweet(target_screen_name, q_msg, tweet_url=target_tweet_url)
                         log(f"   🔁 [引用RT結果] {st} ({det})")
                         eff_quote_url = normalize_tweet_url(getattr(browser_ctrl, "last_acted_tweet_url", "") or target_tweet_url) or target_tweet_url
@@ -2819,6 +3155,9 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
                 return False, "NO_ACTION"
 
+            class _WaitResetInterrupt(Exception):
+                pass
+
             def wait_between_targets(wait_time: float, label_prefix: str, cur_cnt: int, goal_cnt: int, act_min: float, act_max: float, wait_kind: str = "ランダムインターバル", yield_cursor: tuple[str, int] | None = None):
                 nonlocal acquired_semaphore
                 # 1窓モードで他のアカウントが待機している場合、長時間待機はブラウザを閉じて他アカウントへ1窓枠を即譲歩する
@@ -2837,6 +3176,18 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
                 log(f"☕ [{label_prefix}] 次のターゲットまで {wait_time:.1f} 秒待機します（{wait_kind} {act_min:.0f}秒〜{act_max:.0f}秒 / 進捗: {cur_cnt}/{goal_cnt}件）...")
                 start_wait = time.time()
+                account_pending_waits[clean_account_id] = {
+                    "wake_at": start_wait + wait_time,
+                    "started_at": start_wait,
+                    "wait_kind": wait_kind,
+                    "label_prefix": label_prefix,
+                    "min_sec": float(act_min),
+                    "max_sec": float(act_max),
+                    "cur_cnt": int(cur_cnt),
+                    "goal_cnt": int(goal_cnt),
+                }
+                persist_recovery_checkpoint(base_dir, cycle_count, account_ready_times, active_account_id=clean_account_id)
+
                 close_threshold = 60.0 if low_spec_mode else 300.0
                 yield_threshold = 15.0
                 has_other_accounts_waiting = (total_acc_count > global_max_concurrent) or (slot_waiters_count > 0)
@@ -2869,23 +3220,40 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         except Exception:
                             pass
 
-                if (not close_during_wait) and (wait_time >= 8.0) and (eff_warmup_mode in ("always", "wait_only")):
-                    try:
-                        browser_ctrl.perform_wait_warmup(
-                            deadline_ts=start_wait + wait_time,
-                            account_id=clean_account_id,
-                            stop_checker=lambda: check_app_termination(base_dir, browser_ctrl),
-                            pause_checker=lambda: check_pause_state("ターゲット間待機中", browser_ctrl),
-                            logger=log,
-                        )
-                    except Exception as wu_err:
-                        log(f"   ℹ️ 待機中ウォームアップ通知: {wu_err}")
+                was_reset_mid_wait = False
+                try:
+                    if (not close_during_wait) and (wait_time >= 8.0) and (eff_warmup_mode in ("always", "wait_only")):
+                        def _warmup_stop_or_reset():
+                            check_app_termination(base_dir, browser_ctrl)
+                            if was_wait_reset_since(base_dir, start_wait, account_ready_times):
+                                raise _WaitResetInterrupt()
+                        try:
+                            browser_ctrl.perform_wait_warmup(
+                                deadline_ts=start_wait + wait_time,
+                                account_id=clean_account_id,
+                                stop_checker=_warmup_stop_or_reset,
+                                pause_checker=lambda: check_pause_state("ターゲット間待機中", browser_ctrl),
+                                logger=log,
+                            )
+                        except _WaitResetInterrupt:
+                            was_reset_mid_wait = True
+                            log(f"⚡ 【待機時間リセット検知】@{clean_account_id} の待機中ウォームアップを中断し、直ちに次へ進みます。")
+                        except Exception as wu_err:
+                            log(f"   ℹ️ 待機中ウォームアップ通知: {wu_err}")
 
-                while time.time() - start_wait < wait_time:
-                    ctrl_ref = None if close_during_wait else browser_ctrl
-                    check_app_termination(base_dir, ctrl_ref)
-                    check_pause_state("ターゲット間待機中", ctrl_ref)
-                    time.sleep(min(0.5, max(0.1, wait_time - (time.time() - start_wait))))
+                    while (not was_reset_mid_wait) and (time.time() - start_wait < wait_time):
+                        if was_wait_reset_since(base_dir, start_wait, account_ready_times):
+                            was_reset_mid_wait = True
+                            log(f"⚡ 【待機時間リセット検知】@{clean_account_id} の「{wait_kind}」を解除し、直ちに次の処理を再開します。")
+                            break
+                        touch_runtime_activity("waiting", f"{clean_account_id}:{label_prefix}待機")
+                        ctrl_ref = None if close_during_wait else browser_ctrl
+                        check_app_termination(base_dir, ctrl_ref)
+                        check_pause_state("ターゲット間待機中", ctrl_ref)
+                        time.sleep(min(0.5, max(0.1, wait_time - (time.time() - start_wait))))
+                finally:
+                    account_pending_waits.pop(clean_account_id, None)
+                    persist_recovery_checkpoint(base_dir, cycle_count, account_ready_times, active_account_id=clean_account_id)
 
                 if yield_slot_during_wait and slot_semaphore is not None:
                     acquired_semaphore = acquire_slot_with_abort(slot_semaphore, clean_account_id, active_slot, reason_label="待機終了後の再開")
@@ -2903,7 +3271,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 except Exception:
                     pass
 
-            SKIP_PRECHECK_NO_WAIT_CODES = {"UNAVAILABLE_USER", "ALREADY_REGISTERED", "ALREADY_EXTRACTED", "ALREADY_IN_SHEET", "INVALID_TARGET"}
+            SKIP_PRECHECK_NO_WAIT_CODES = {"UNAVAILABLE_USER", "ALREADY_REGISTERED", "ALREADY_EXTRACTED", "ALREADY_IN_SHEET", "INVALID_TARGET", "SKIPPED_INBOX_CLOSED", "INBOX_CLOSED", "DM_REJECTED", "LOCKED_ACCOUNT", "SUSPENDED"}
 
             def wait_after_skip_if_configured(skip_code: str, label_prefix: str, cur_cnt: int, goal_cnt: int, yield_cursor: tuple[str, int] | None = None):
                 if skip_code in SKIP_PRECHECK_NO_WAIT_CODES:
@@ -2957,14 +3325,69 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     log(f"   ℹ️ [寄り道行動通知] {dt_err}")
 
             resume_cursor = account_resume_state.pop(clean_account_id, None)
-            resume_act_key = resume_cursor[0] if (isinstance(resume_cursor, tuple) and len(resume_cursor) >= 2) else ""
-            resume_mode_0idx = int(resume_cursor[1]) if (isinstance(resume_cursor, tuple) and len(resume_cursor) >= 2) else 0
+            resume_act_key = resume_cursor[0] if (isinstance(resume_cursor, (list, tuple)) and len(resume_cursor) >= 2) else ""
+            resume_mode_0idx = int(resume_cursor[1]) if (isinstance(resume_cursor, (list, tuple)) and len(resume_cursor) >= 2) else 0
             resume_act_found = False
             if resume_act_key:
                 resume_act_found = any(ak == resume_act_key for ak, _, _ in active_action_jobs)
                 if not resume_act_found:
                     resume_act_key = ""
                     resume_mode_0idx = 0
+
+            saved_prog = dict(account_mode_progress.get(clean_account_id) or {})
+            saved_pending_wait = account_pending_waits.pop(clean_account_id, None)
+            saved_pending_wait_handled = False
+            if isinstance(saved_pending_wait, dict) and float(saved_pending_wait.get("wake_at") or 0.0) > time.time():
+                rem_pw = float(saved_pending_wait.get("wake_at") or 0.0) - time.time()
+                pw_lbl = str(saved_pending_wait.get("label_prefix") or "前回待機")
+                pw_kind = str(saved_pending_wait.get("wait_kind") or "引継ぎ待機")
+                pw_min = float(saved_pending_wait.get("min_sec") or target_min_sec)
+                pw_max = float(saved_pending_wait.get("max_sec") or target_max_sec)
+                pw_cur = int(saved_pending_wait.get("cur_cnt") or 0)
+                pw_goal = int(saved_pending_wait.get("goal_cnt") or 1)
+                log(f"⏰ 【待機時間引継ぎ】@{clean_account_id} の前回途中待機（{pw_kind}）残り {rem_pw:.1f}秒 を引き継いで再開します。")
+                wait_between_targets(
+                    rem_pw,
+                    pw_lbl,
+                    pw_cur,
+                    pw_goal,
+                    pw_min,
+                    pw_max,
+                    wait_kind=f"引継ぎ:{pw_kind}",
+                    yield_cursor=resume_cursor,
+                )
+                saved_pending_wait_handled = True
+
+            if saved_prog:
+                batch_cooldown_pending = saved_prog.get("batch_cooldown_pending")
+                target_wait_pending = bool(saved_prog.get("target_wait_pending", False))
+                skip_wait_pending = saved_prog.get("skip_wait_pending")
+                if saved_pending_wait_handled:
+                    batch_cooldown_pending = None
+                    target_wait_pending = False
+                    skip_wait_pending = None
+
+            def _persist_mode_progress_snapshot(
+                act_key_val: str,
+                mode_0_val: int,
+                b_goal: int,
+                s_cnt: int,
+                sent_flag: bool,
+                rem_tgts: list,
+            ):
+                account_mode_progress[clean_account_id] = {
+                    "act_key": str(act_key_val),
+                    "mode_0idx": int(mode_0_val),
+                    "batch_target_count": int(b_goal),
+                    "mode_success_count": int(s_cnt),
+                    "did_send_action": bool(sent_flag),
+                    "remaining_targets": list(rem_tgts or [])[:100],
+                    "batch_cooldown_pending": list(batch_cooldown_pending) if isinstance(batch_cooldown_pending, (list, tuple)) else batch_cooldown_pending,
+                    "target_wait_pending": bool(target_wait_pending),
+                    "skip_wait_pending": list(skip_wait_pending) if isinstance(skip_wait_pending, (list, tuple)) else skip_wait_pending,
+                    "updated_at": time.time(),
+                }
+                persist_recovery_checkpoint(base_dir, cycle_count, account_ready_times, active_account_id=clean_account_id)
 
             # --- 各アクションを「アクションごとに設定されたモード」で順番実行 ---
             for act_key, act_title, a_cfg in active_action_jobs:
@@ -2999,52 +3422,91 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     if mode_idx < start_mode_1idx:
                         continue
                     cur_cursor = (act_key, mode_idx - 1)
-                    batch_target_count = random.randint(act_min_b, act_max_b)
+                    account_resume_state[clean_account_id] = cur_cursor
+                    persist_recovery_checkpoint(base_dir, cycle_count, account_ready_times, active_account_id=clean_account_id)
+
+                    resuming_this_mode = (
+                        isinstance(saved_prog, dict)
+                        and saved_prog.get("act_key") == act_key
+                        and int(saved_prog.get("mode_0idx", -1)) == (mode_idx - 1)
+                    )
+                    restored_rem_targets = []
+                    if resuming_this_mode and isinstance(saved_prog.get("remaining_targets"), list) and saved_prog.get("remaining_targets"):
+                        chk_db_act = db_action_map.get(act_key, "DM")
+                        for rt in saved_prog.get("remaining_targets") or []:
+                            if not isinstance(rt, dict):
+                                continue
+                            rt_u = normalize_screen_name(rt.get("アカウント名") or rt.get("ターゲットURL") or "")
+                            rt_tu = normalize_tweet_url(rt.get("ツイートURL") or rt.get("ターゲットURL") or "")
+                            if not rt_u or is_placeholder_target(rt_u) or db_mgr.is_user_unavailable(rt_u):
+                                continue
+                            if (chk_db_act, rt_u.lower()) in session_skipped_targets:
+                                continue
+                            if db_mgr.is_registered_in_db(rt_u, action_type=chk_db_act, target_url=rt_tu):
+                                continue
+                            restored_rem_targets.append(rt)
+
+                    if resuming_this_mode and restored_rem_targets:
+                        batch_target_count = max(act_min_b, min(act_max_b, int(saved_prog.get("batch_target_count") or random.randint(act_min_b, act_max_b))))
+                        mode_success_count = int(saved_prog.get("mode_success_count") or 0)
+                        did_send_action = bool(saved_prog.get("did_send_action", False))
+                    else:
+                        batch_target_count = random.randint(act_min_b, act_max_b)
+                        mode_success_count = 0
+                        did_send_action = False
+                    if resuming_this_mode:
+                        saved_prog = {}
 
                     # 前のモード・アクションから持ち越された待機があれば、次モードの収集前に消化または1窓譲歩する
                     if batch_cooldown_pending is not None:
                         cd_title, cd_min, cd_max, cd_done, cd_goal = batch_cooldown_pending
-                        batch_wait = random.uniform(cd_min, cd_max)
-                        log(f"⏸️ [{cd_title}] 連続処理 {cd_done}件完了のため、次の処理前に実行間隔 {batch_wait:.1f} 秒待機します（実行間隔 {cd_min:.0f}秒〜{cd_max:.0f}秒）...")
-                        wait_between_targets(batch_wait, cd_title, cd_done, cd_goal, cd_min, cd_max, wait_kind="連続処理後・実行間隔", yield_cursor=cur_cursor)
                         batch_cooldown_pending = None
                         target_wait_pending = False
                         skip_wait_pending = None
+                        _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, restored_rem_targets)
+                        batch_wait = random.uniform(float(cd_min), float(cd_max))
+                        log(f"⏸️ [{cd_title}] 連続処理 {cd_done}件完了のため、次の処理前に実行間隔 {batch_wait:.1f} 秒待機します（実行間隔 {float(cd_min):.0f}秒〜{float(cd_max):.0f}秒）...")
+                        wait_between_targets(batch_wait, str(cd_title), int(cd_done), int(cd_goal), float(cd_min), float(cd_max), wait_kind="連続処理後・実行間隔", yield_cursor=cur_cursor)
                     elif skip_wait_pending is not None:
                         sw_code, sw_title, sw_done, sw_goal = skip_wait_pending
-                        wait_after_skip_if_configured(sw_code, sw_title, sw_done, sw_goal, yield_cursor=cur_cursor)
                         skip_wait_pending = None
                         target_wait_pending = False
+                        _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, restored_rem_targets)
+                        wait_after_skip_if_configured(str(sw_code), str(sw_title), int(sw_done), int(sw_goal), yield_cursor=cur_cursor)
                     elif target_wait_pending:
-                        t_wait = random.uniform(target_min_sec, target_max_sec)
-                        wait_between_targets(t_wait, act_title, 0, batch_target_count, target_min_sec, target_max_sec, wait_kind="ランダムインターバル", yield_cursor=cur_cursor)
                         target_wait_pending = False
+                        _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, restored_rem_targets)
+                        t_wait = random.uniform(target_min_sec, target_max_sec)
+                        wait_between_targets(t_wait, act_title, mode_success_count, batch_target_count, target_min_sec, target_max_sec, wait_kind="ランダムインターバル", yield_cursor=cur_cursor)
 
                     check_pause_state(f"{act_title} モード [{mode_idx}/{len(act_modes)}: {m_label}] 開始前")
                     eff_fetch_limit = max(target_read_limit * 4, batch_target_count * 6, 40) if (tf_mode != "off" and m_type != "LIST" and target_read_limit > 0) else 0
-                    mode_targets = collect_targets_for_mode(m_type, m_label, act_key=act_key, collect_limit_override=eff_fetch_limit)
-                    if not mode_targets and m_type != "LIST":
-                        log(f"🔄 [{act_title} / {m_label}] ターゲットを取得できなかったため、ページを再読み込みして再探索します...")
-                        _rw_start = time.time()
-                        while time.time() - _rw_start < 3.0:
-                            check_app_termination(base_dir, browser_ctrl)
-                            check_pause_state("ターゲット再探索待機中", browser_ctrl)
-                            time.sleep(0.5)
-                        try:
-                            browser_ctrl.recover_if_stuck("", f"{m_label}ターゲット未取得のため再読み込み")
-                        except Exception:
-                            pass
-                        mode_targets = collect_targets_for_mode(m_type, m_label, act_key=act_key, force_refresh=True, collect_limit_override=eff_fetch_limit)
+                    if restored_rem_targets:
+                        mode_targets = restored_rem_targets
+                        log(f"📋 【途中ターゲット引継ぎ】@{clean_account_id} [{act_title} / {m_label}] 前回残ターゲット {len(mode_targets)}件 / 成功済み {mode_success_count}/{batch_target_count}件 から再開します！")
+                    else:
+                        mode_targets = collect_targets_for_mode(m_type, m_label, act_key=act_key, collect_limit_override=eff_fetch_limit)
+                        if not mode_targets and m_type != "LIST":
+                            log(f"🔄 [{act_title} / {m_label}] ターゲットを取得できなかったため、ページを再読み込みして再探索します...")
+                            _rw_start = time.time()
+                            while time.time() - _rw_start < 3.0:
+                                check_app_termination(base_dir, browser_ctrl)
+                                check_pause_state("ターゲット再探索待機中", browser_ctrl)
+                                time.sleep(0.5)
+                            try:
+                                browser_ctrl.recover_if_stuck("", f"{m_label}ターゲット未取得のため再読み込み")
+                            except Exception:
+                                pass
+                            mode_targets = collect_targets_for_mode(m_type, m_label, act_key=act_key, force_refresh=True, collect_limit_override=eff_fetch_limit)
                     if not mode_targets:
                         log(f"ℹ️ [{act_title} / {m_label}] 完全新規の有効ターゲットが0件でした。次のモードへ進みます。")
                         continue
 
-                    log(f"📋 [{act_title} / {m_label}] 取得新規ターゲット: {len(mode_targets)}件 / 目標連続処理数: {batch_target_count}件")
+                    log(f"📋 [{act_title} / {m_label}] 取得新規ターゲット: {len(mode_targets)}件 / 目標連続処理数: {batch_target_count}件 (現在成功: {mode_success_count}件)")
+                    _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, mode_targets)
 
-                    mode_success_count = 0
                     max_replenish_rounds = 2 if (tf_mode != "off" and m_type != "LIST") else 0
                     replenish_round = 0
-                    did_send_action = False
                     last_target_was_skip = False
                     last_skip_res_code = ""
 
@@ -3065,7 +3527,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 do_like=do_like,
                                 do_follow=do_follow
                             )
-                            if res_code in ("SKIPPED_NG_WORD", "SKIPPED_AI_FILTER", "SKIPPED_AI_RULE", "AI_ERROR_SKIP", "ALREADY_IN_SHEET", "ALREADY_EXTRACTED"):
+                            rem_after_t = mode_targets[t_idx:]
+                            if res_code in ("SKIPPED_NG_WORD", "SKIPPED_AI_FILTER", "SKIPPED_AI_RULE", "AI_ERROR_SKIP", "ALREADY_IN_SHEET", "ALREADY_EXTRACTED", "SKIPPED_INBOX_CLOSED", "SUSPENDED"):
                                 round_filter_skips += 1
                             if is_ok:
                                 last_target_was_skip = False
@@ -3081,6 +3544,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                     except Exception:
                                         pass
                                     maybe_perform_organic_detour()
+                                _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, rem_after_t)
                                 if mode_success_count < batch_target_count and t_idx < len(mode_targets):
                                     if res_code == "EXTRACTED":
                                         time.sleep(random.uniform(1.2, 2.5))
@@ -3093,10 +3557,13 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 has_more_in_round = (t_idx < len(mode_targets)) and (mode_success_count < batch_target_count)
                                 will_replenish = (not has_more_in_round) and (mode_success_count < batch_target_count) and (replenish_round < max_replenish_rounds) and (round_filter_skips > 0)
                                 if has_more_in_round or will_replenish:
-                                    wait_after_skip_if_configured(res_code, act_title, mode_success_count, batch_target_count, yield_cursor=cur_cursor)
                                     skip_wait_pending = None
-                                elif res_code not in SKIP_PRECHECK_NO_WAIT_CODES:
-                                    skip_wait_pending = (res_code, act_title, mode_success_count, batch_target_count)
+                                    _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, rem_after_t)
+                                    wait_after_skip_if_configured(res_code, act_title, mode_success_count, batch_target_count, yield_cursor=cur_cursor)
+                                else:
+                                    if res_code not in SKIP_PRECHECK_NO_WAIT_CODES:
+                                        skip_wait_pending = (res_code, act_title, mode_success_count, batch_target_count)
+                                    _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, rem_after_t)
 
                         if mode_success_count >= batch_target_count or replenish_round >= max_replenish_rounds or round_filter_skips == 0:
                             break
@@ -3111,6 +3578,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 skip_wait_pending = (last_skip_res_code, act_title, mode_success_count, batch_target_count)
                             break
                         mode_targets = next_targets
+                        _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, mode_targets)
 
                     if did_send_action:
                         if mode_success_count >= batch_target_count:
@@ -3122,6 +3590,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         else:
                             target_wait_pending = False
 
+                    _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, 0, False, [])
                     log(f"✅ [{act_title} / {m_label}] 完了 (成功: {mode_success_count}件 / 目標: {batch_target_count}件)")
 
             # --- 全アクション終了後のフォールバック＆新規アカウント救済 ---
@@ -3199,6 +3668,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         except OneWindowYieldToOtherAccount as yld_err:
             yielded_for_other_account = True
             yield_override_wait_sec = yld_err.wait_sec
+            account_pending_waits.pop(clean_account_id, None)
             if yld_err.resume_act_key:
                 account_resume_state[clean_account_id] = (yld_err.resume_act_key, yld_err.resume_mode_idx)
         except Exception as e:
@@ -3237,6 +3707,11 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             log(f"   ✨ メモリ完全開放完了（スロット{active_slot}解放 / 低スペックPC対応）")
             set_current_logger(None)
 
+            if not yielded_for_other_account and not delete_only_mode:
+                account_resume_state.pop(clean_account_id, None)
+                account_mode_progress.pop(clean_account_id, None)
+                account_pending_waits.pop(clean_account_id, None)
+
             # 通常実行完了時のみ次回周回待機時刻を更新（自動削除専用起動では本来の通常周回時刻を維持）
             if yielded_for_other_account and yield_override_wait_sec > 0.0:
                 account_ready_times[clean_account_id] = time.time() + yield_override_wait_sec
@@ -3245,6 +3720,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 next_interval = random.uniform(account_min_sec, account_max_sec)
                 account_ready_times[clean_account_id] = time.time() + next_interval
                 log(f"⏰ 次回のアカウント [{account_id}] 実行可能時間: 約{next_interval:.1f}秒後 (実行間隔設定: {account_min_sec:.0f}秒 〜 {account_max_sec:.0f}秒)")
+            persist_recovery_checkpoint(base_dir, cycle_count, account_ready_times, active_account_id="")
 
     # === 実行モード判定 (1窓〜最大20窓同時並列実行 / 低スペPC超軽量モード時は1窓固定) ===
     env_concurrent = os.environ.get("TOOL_MAX_CONCURRENT", "").strip()
@@ -3334,8 +3810,17 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             if not eligible:
                 break
 
-            # 準備完了済み (ready_at <= now) を最優先。無ければ最短待ち時刻のアカウントを選択
-            chosen_ready_at, chosen_idx, chosen_item = select_ready_first_candidate(eligible, now_ts)
+            # 準備完了済み (ready_at <= now) を最優先。自動リカバリ再開対象があれば最優先で続きから再開
+            recovery_priority_id = str(account_ready_times.pop("__recovery_priority_account__", "") or "")
+            chosen_tuple = None
+            if recovery_priority_id:
+                for cand in eligible:
+                    if cand[2]["clean_id"] == recovery_priority_id and cand[0] <= now_ts:
+                        chosen_tuple = cand
+                        break
+            if chosen_tuple is None:
+                chosen_tuple = select_ready_first_candidate(eligible, now_ts)
+            chosen_ready_at, chosen_idx, chosen_item = chosen_tuple
             chosen_is_del_only = bool(delete_only_flags.get((chosen_item["clean_id"], chosen_idx), False))
             remaining_wait = chosen_ready_at - time.time()
 
@@ -3370,7 +3855,15 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             if remaining_wait > 0:
                 wait_ctx = f"第{cycle_count}周回 自動削除期限待機" if chosen_is_del_only else f"第{cycle_count}周回 最短待ち優先"
                 log(f"⏳ [{'自動削除期限待機' if chosen_is_del_only else '最短待ち優先'}] 実行可能な他アカウントがないため、最短待機アカウント [@{chosen_item['clean_id']}] の{'自動削除予定時刻' if chosen_is_del_only else '準備完了'}まで {remaining_wait:.1f} 秒待機します...")
-                wait_for_account_interval(chosen_item["clean_id"], remaining_wait, chosen_item["min_sec"], chosen_item["max_sec"], base_dir, wait_ctx)
+                wait_for_account_interval(
+                    chosen_item["clean_id"],
+                    remaining_wait,
+                    chosen_item["min_sec"],
+                    chosen_item["max_sec"],
+                    base_dir,
+                    wait_ctx,
+                    account_ready_times=account_ready_times,
+                )
             else:
                 log(f"⚡ [{'自動削除即時起動' if chosen_is_del_only else '即時起動'}] アカウント [@{chosen_item['clean_id']}] は準備完了済みのため待ち時間0秒で開始します（残り待機キュー: {len(pending) - 1}件）")
 
@@ -3444,6 +3937,7 @@ def main():
     print("=" * 65)
 
     base_dir = get_base_dir()
+    _start_heartbeat_writer_thread(base_dir)
     os.makedirs(os.path.join(base_dir, "スクショフォルダ"), exist_ok=True)
     account_config_path = os.path.join(base_dir, "アカウント情報.xlsx")
     default_target_path = os.path.join(base_dir, "アカウント名.xlsx")
@@ -3477,6 +3971,95 @@ def main():
 
     account_ready_times = {}
     cycle_count = 0
+    is_recovery_boot = os.environ.get("TOOL_RESUMED_FROM_RECOVERY", "").strip() == "1"
+    rec_state = load_runtime_recovery_state(base_dir)
+    rec_updated = float(rec_state.get("updated_at") or 0.0) if isinstance(rec_state, dict) else 0.0
+    now_boot = time.time()
+    should_restore = isinstance(rec_state, dict) and bool(rec_state) and (
+        (rec_updated <= 0.0) or ((now_boot - rec_updated) < 7 * 86400.0)
+    )
+    if should_restore:
+        try:
+            saved_cyc = int(rec_state.get("cycle_count") or 0)
+            restored_waits = 0
+            for rk, rv in (rec_state.get("account_ready_times") or {}).items():
+                if isinstance(rv, (int, float)) and float(rv) > now_boot:
+                    account_ready_times[str(rk)] = float(rv)
+                    restored_waits += 1
+            restored_pending_waits = {}
+            for pk, pv in (rec_state.get("pending_waits") or {}).items():
+                if isinstance(pv, dict) and float(pv.get("wake_at") or 0.0) > now_boot:
+                    restored_pending_waits[str(pk)] = dict(pv)
+            if restored_pending_waits:
+                account_ready_times["__pending_waits__"] = restored_pending_waits
+            restored_cursors = {}
+            for ck, cv in (rec_state.get("resume_cursors") or {}).items():
+                if isinstance(cv, (list, tuple)) and len(cv) >= 2:
+                    restored_cursors[str(ck)] = (str(cv[0]), int(cv[1]))
+            if restored_cursors:
+                account_ready_times["__resume_cursors__"] = restored_cursors
+            restored_progress = {}
+            for mk, mv in (rec_state.get("mode_progress") or {}).items():
+                if isinstance(mv, dict):
+                    restored_progress[str(mk)] = dict(mv)
+            if restored_progress:
+                account_ready_times["__mode_progress__"] = restored_progress
+            active_rec_acc = str(rec_state.get("active_account_id") or "")
+            if active_rec_acc and (is_recovery_boot or (not rec_state.get("clean_stopped", True)) or (active_rec_acc in restored_cursors) or (active_rec_acc in restored_progress)):
+                account_ready_times["__recovery_priority_account__"] = active_rec_acc
+
+            if saved_cyc > 0:
+                if is_recovery_boot or (not rec_state.get("clean_stopped", True)) or restored_cursors or restored_progress or restored_pending_waits:
+                    cycle_count = max(0, saved_cyc - 1)
+                else:
+                    cycle_count = max(0, saved_cyc)
+
+            if restored_waits or restored_pending_waits or restored_cursors or restored_progress or is_recovery_boot:
+                boot_kind = "自動リカバリ再開" if (is_recovery_boot or not rec_state.get("clean_stopped", True)) else "状態引継ぎ再開"
+                details = []
+                if restored_waits:
+                    details.append(f"アカウント実行待機: {restored_waits}件")
+                if restored_pending_waits:
+                    details.append(f"ターゲット/連続待機引継ぎ: {len(restored_pending_waits)}件")
+                if restored_cursors or restored_progress:
+                    details.append(f"途中モード/残ターゲット引継ぎ: {max(len(restored_cursors), len(restored_progress))}件")
+                log(
+                    f"🔄 【{boot_kind}】前回の待機時間・再開位置を引き継ぎます（"
+                    + (" / ".join(details) if details else f"第{max(1, saved_cyc)}周回")
+                    + " / 送信済みDB自動除外・URL/検索履歴DBも維持）。"
+                )
+        except Exception as rec_err:
+            log(f"ℹ️ 状態復元スキップ（通常開始）: {rec_err}")
+
+    sync_wait_reset_from_disk(base_dir, account_ready_times=account_ready_times, force=True)
+
+    # 起動時に保存されている自動削除・解除の待機対象も確認・ログ表示
+    try:
+        db_dir_boot = get_db_dir(base_dir)
+        pending_del_total = 0
+        nearest_del_at = None
+        if os.path.isdir(db_dir_boot):
+            for fname in sorted(os.listdir(db_dir_boot)):
+                if fname.lower().endswith(".db"):
+                    try:
+                        adm = DatabaseManager(os.path.join(db_dir_boot, fname))
+                        rows = adm.fetch_pending_auto_delete_summary(limit=200)
+                        pending_del_total += len(rows)
+                        for dr in rows:
+                            sat = float(dr.get("scheduled_delete_at") or 0.0)
+                            if sat > 0.0 and (nearest_del_at is None or sat < nearest_del_at):
+                                nearest_del_at = sat
+                    except Exception:
+                        pass
+        if pending_del_total > 0:
+            rem_near = max(0, int(round((nearest_del_at or now_boot) - now_boot)))
+            near_lbl = "期限到来済み(即時対象)" if rem_near <= 0 else f"最短あと{rem_near}秒"
+            log(f"🧹 【削除予約引継ぎ】自動削除・解除の待機対象 {pending_del_total}件 をDBから引き継ぎました（{near_lbl}）。")
+    except Exception:
+        pass
+
+    persist_recovery_checkpoint(base_dir, max(1, cycle_count + 1), account_ready_times, active_account_id="")
+
     while True:
         cycle_count += 1
         log("")
@@ -3497,6 +4080,10 @@ def main():
             log(f"💤 現在稼働可能なアカウントがない（稼働時間外または自動休止中）ため、CPU負荷0%で {idle_sec:.0f}秒後に再チェックします...")
             idle_start = time.time()
             while time.time() - idle_start < idle_sec:
+                if was_wait_reset_since(base_dir, idle_start, account_ready_times):
+                    log("⚡ 【待機時間リセット検知】アイドル待機を終了して即座に次の確認へ進みます。")
+                    break
+                touch_runtime_activity("waiting", "アイドル待機中")
                 check_app_termination(base_dir)
                 check_pause_state("アイドル待機中")
                 time.sleep(1.0)

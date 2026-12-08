@@ -281,6 +281,78 @@ def cleanup_profile_cache(profile_dir: str, logger=None) -> tuple[int, int]:
     return freed_bytes, deleted_files
 
 
+def sanitize_chrome_profile_exit_state(profile_dir: str):
+    """Chrome再起動時に右上の『Restore pages? / ページを復元しますか？』が出ないようにPreferencesおよびLocal Stateの終了状態をNormalへ正規化"""
+    if not profile_dir or not os.path.isdir(profile_dir):
+        return
+    pref_candidates = [
+        os.path.join(profile_dir, "Preferences"),
+        os.path.join(profile_dir, "Default", "Preferences"),
+    ]
+    try:
+        for entry in os.listdir(profile_dir):
+            if entry.startswith("Profile "):
+                pref_candidates.append(os.path.join(profile_dir, entry, "Preferences"))
+    except Exception:
+        pass
+    seen_prefs = set()
+    for pref_path in pref_candidates:
+        if pref_path in seen_prefs or not os.path.isfile(pref_path):
+            continue
+        seen_prefs.add(pref_path)
+        try:
+            with open(pref_path, "r", encoding="utf-8", errors="ignore") as f:
+                raw_txt = f.read()
+            if not raw_txt.strip():
+                continue
+            data = json.loads(raw_txt)
+            if not isinstance(data, dict):
+                continue
+            changed = False
+            prof_obj = data.get("profile")
+            if not isinstance(prof_obj, dict):
+                prof_obj = {}
+                data["profile"] = prof_obj
+            if prof_obj.get("exit_type") != "Normal":
+                prof_obj["exit_type"] = "Normal"
+                changed = True
+            if prof_obj.get("exited_cleanly") is not True:
+                prof_obj["exited_cleanly"] = True
+                changed = True
+            if changed:
+                tmp_path = f"{pref_path}.tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+                os.replace(tmp_path, pref_path)
+        except Exception:
+            pass
+
+    local_state_path = os.path.join(profile_dir, "Local State")
+    if os.path.isfile(local_state_path):
+        try:
+            with open(local_state_path, "r", encoding="utf-8", errors="ignore") as f:
+                raw_ls = f.read()
+            if raw_ls.strip():
+                ls_data = json.loads(raw_ls)
+                if isinstance(ls_data, dict):
+                    uem = ls_data.get("user_experience_metrics")
+                    if not isinstance(uem, dict):
+                        uem = {}
+                        ls_data["user_experience_metrics"] = uem
+                    stab = uem.get("stability")
+                    if not isinstance(stab, dict):
+                        stab = {}
+                        uem["stability"] = stab
+                    if stab.get("exited_cleanly") is not True:
+                        stab["exited_cleanly"] = True
+                        tmp_ls = f"{local_state_path}.tmp"
+                        with open(tmp_ls, "w", encoding="utf-8") as f:
+                            json.dump(ls_data, f, ensure_ascii=False, separators=(",", ":"))
+                        os.replace(tmp_ls, local_state_path)
+        except Exception:
+            pass
+
+
 def cleanup_all_profiles_cache(base_dir: str, logger=None) -> tuple[int, int, int]:
     """browser_profiles 配下の全アカウントキャッシュを一括掃除 -> (アカウント数, 合計解放バイト, 合計ファイル数)"""
     profiles_root = os.path.join(base_dir, "browser_profiles")
@@ -890,6 +962,7 @@ class XBrowserController:
         self.rate_limit_reason = ""
         self.rate_limit_detected_at = 0.0
         self._safety_hooked_pages = set()
+        self._last_window_activate_ts = 0.0
 
     def reset_rate_limit_flag(self):
         """セッション開始時等にレート制限検知フラグをリセット"""
@@ -1203,8 +1276,13 @@ class XBrowserController:
         args = [
             "--disable-blink-features=AutomationControlled",
             "--no-default-browser-check",
+            "--no-first-run",
+            "--hide-crash-restore-bubble",
+            "--disable-session-crashed-bubble",
             "--disable-infobars",
         ]
+        if not self.headless:
+            args.append("--start-maximized")
         if self.stealth_mode:
             args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
         if self.low_spec_mode:
@@ -1238,6 +1316,7 @@ class XBrowserController:
                 raise RuntimeError(f"SIMULTANEOUS_GUARD_BLOCKED:{lock_msg}")
             self._terminate_zombie_browsers()
             self._cleanup_profile_locks()
+            sanitize_chrome_profile_exit_state(self.user_data_dir)
             rebind_prepared, rebind_reason = prepare_profile_rebind_if_needed(self.user_data_dir)
             if self.auto_cache_cleanup:
                 freed_b, freed_cnt = cleanup_profile_cache(self.user_data_dir)
@@ -1250,14 +1329,18 @@ class XBrowserController:
                 )
                 try:
                     self._cleanup_profile_locks()
+                    sanitize_chrome_profile_exit_state(self.user_data_dir)
                     launch_kwargs = {
                         "user_data_dir": self.user_data_dir,
                         "headless": self.headless,
                         "args": args,
                         "ignore_default_args": ["--enable-automation"],
-                        "viewport": eff_viewport,
                         "locale": "ja-JP",
                     }
+                    if self.headless:
+                        launch_kwargs["viewport"] = eff_viewport
+                    else:
+                        launch_kwargs["no_viewport"] = True
                     if self.stealth_mode:
                         launch_kwargs["timezone_id"] = "Asia/Tokyo"
                     if ch:
@@ -1347,9 +1430,12 @@ class XBrowserController:
                 raise RuntimeError(f"ブラウザの起動に失敗しました: {last_error}")
 
             ctx_kwargs = {
-                "viewport": eff_viewport,
                 "locale": "ja-JP",
             }
+            if self.headless:
+                ctx_kwargs["viewport"] = eff_viewport
+            else:
+                ctx_kwargs["no_viewport"] = True
             if self.stealth_mode:
                 ctx_kwargs["timezone_id"] = "Asia/Tokyo"
             if not self.active_channel or (self.stealth_mode and self.headless):
@@ -1369,6 +1455,7 @@ class XBrowserController:
         # 2. メインページ生成完了後にのみ、別タブ・ポップアップ抑止リスナー＆レート制限検知リスナーを登録
         self.context.on("page", self._on_new_page)
         self._attach_safety_listeners(self.page)
+        self.activate_window(force=True)
 
         # ★ 通信軽量化・ブロック方式 (2=安全軽量 / 1=全遮断 / 0=通常読込)
         eff_bm_mode = getattr(self, "block_media_mode", "2" if self.block_media else "0")
@@ -1831,6 +1918,7 @@ class XBrowserController:
         page = self.ensure_page()
         if page is None or page.is_closed():
             return False
+        self.activate_window()
 
         if has_migration_flag:
             scroll_rounds = random.randint(4, 5)
@@ -2045,6 +2133,7 @@ class XBrowserController:
         page = self.ensure_page()
         if page is None or page.is_closed():
             return False
+        self.activate_window()
 
         acc_label = normalize_screen_name(account_id or self.current_account_id or "") or "account"
         scenario = random.choice(["home_scroll", "notifications", "thread_peek"])
@@ -2161,6 +2250,150 @@ class XBrowserController:
             except Exception:
                 pass
         return self.page
+
+    def activate_window(self, force: bool = False) -> bool:
+        """表示モードで稼働中のXブラウザウィンドウを最前面（アクティブ）かつ最大化にする"""
+        if getattr(self, "headless", False):
+            return False
+        page = getattr(self, "page", None)
+        if page is None:
+            return False
+        try:
+            if page.is_closed():
+                return False
+        except Exception:
+            return False
+        now = time.time()
+        if not force and (now - float(getattr(self, "_last_window_activate_ts", 0.0) or 0.0)) < 1.2:
+            return True
+        self._last_window_activate_ts = now
+        try:
+            try:
+                if self.context is not None:
+                    cdp = self.context.new_cdp_session(page)
+                    win_info = cdp.send("Browser.getWindowForTarget")
+                    win_id = win_info.get("windowId") if isinstance(win_info, dict) else None
+                    bounds = win_info.get("bounds") if isinstance(win_info, dict) else None
+                    if win_id is not None:
+                        cur_state = bounds.get("windowState") if isinstance(bounds, dict) else ""
+                        if cur_state == "minimized":
+                            cdp.send("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "normal"}})
+                            time.sleep(0.05)
+                        if cur_state != "maximized":
+                            cdp.send("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "maximized"}})
+                    try:
+                        cdp.detach()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+            if sys.platform == "win32":
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+
+                    user32 = ctypes.windll.user32
+                    kernel32 = ctypes.windll.kernel32
+                    try:
+                        user32.AllowSetForegroundWindow(-1)
+                    except Exception:
+                        pass
+
+                    try:
+                        page_title = (page.title() or "").strip()
+                    except Exception:
+                        page_title = ""
+                    title_key = page_title[:22].lower() if page_title else ""
+
+                    matched_hwnds = []
+                    fallback_hwnds = []
+                    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+                    def _enum_cb(hwnd, lparam):
+                        try:
+                            if not user32.IsWindowVisible(hwnd):
+                                return True
+                            if user32.GetWindow(hwnd, 4):  # GW_OWNER != 0 はサブウィンドウ
+                                return True
+                            cls_buf = ctypes.create_unicode_buffer(128)
+                            user32.GetClassNameW(hwnd, cls_buf, 128)
+                            if cls_buf.value != "Chrome_WidgetWin_1":
+                                return True
+                            t_len = user32.GetWindowTextLengthW(hwnd)
+                            t_buf = ctypes.create_unicode_buffer(t_len + 2)
+                            user32.GetWindowTextW(hwnd, t_buf, t_len + 2)
+                            w_title = (t_buf.value or "").strip()
+                            w_lower = w_title.lower()
+                            if not w_title:
+                                return True
+                            # AI生成用の別ウィンドウは対象外
+                            if any(ai_k in w_lower for ai_k in ("duck.ai", "duckduckgo", "gemini", "chatgpt", "claude", "grok.com")):
+                                return True
+                            if title_key and title_key in w_lower:
+                                matched_hwnds.append(hwnd)
+                            elif any(br_k in w_lower for br_k in (" / x", "x - ", "google chrome", "microsoft edge", "chromium")):
+                                fallback_hwnds.append(hwnd)
+                        except Exception:
+                            pass
+                        return True
+
+                    cb = WNDENUMPROC(_enum_cb)
+                    user32.EnumWindows(cb, 0)
+                    target_hwnd = matched_hwnds[0] if matched_hwnds else (fallback_hwnds[0] if fallback_hwnds else 0)
+                    if target_hwnd:
+                        if user32.IsIconic(target_hwnd):
+                            user32.ShowWindow(target_hwnd, 9)  # SW_RESTORE
+                        if not user32.IsZoomed(target_hwnd):
+                            user32.ShowWindow(target_hwnd, 3)  # SW_MAXIMIZE
+                        fg_hwnd = user32.GetForegroundWindow()
+                        cur_tid = kernel32.GetCurrentThreadId()
+                        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+                        tgt_tid = user32.GetWindowThreadProcessId(target_hwnd, None)
+                        attached_fg = False
+                        attached_tgt = False
+                        if fg_tid and cur_tid and fg_tid != cur_tid:
+                            try:
+                                attached_fg = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+                            except Exception:
+                                attached_fg = False
+                        if tgt_tid and cur_tid and tgt_tid != cur_tid:
+                            try:
+                                attached_tgt = bool(user32.AttachThreadInput(cur_tid, tgt_tid, True))
+                            except Exception:
+                                attached_tgt = False
+                        try:
+                            user32.BringWindowToTop(target_hwnd)
+                            ok_fg = bool(user32.SetForegroundWindow(target_hwnd))
+                            if not ok_fg:
+                                try:
+                                    user32.SwitchToThisWindow(target_hwnd, True)
+                                except Exception:
+                                    pass
+                            if not user32.IsZoomed(target_hwnd):
+                                user32.ShowWindow(target_hwnd, 3)
+                        finally:
+                            if attached_tgt:
+                                try:
+                                    user32.AttachThreadInput(cur_tid, tgt_tid, False)
+                                except Exception:
+                                    pass
+                            if attached_fg:
+                                try:
+                                    user32.AttachThreadInput(cur_tid, fg_tid, False)
+                                except Exception:
+                                    pass
+                except Exception:
+                    pass
+
+            page.bring_to_front()
+            try:
+                page.evaluate("() => { try { window.focus(); } catch (e) {} }")
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
 
     def is_passcode_prompt_active(self) -> bool:
         """パスコード入力画面・暗号化解除モーダルが現在表示されているかを厳密に判定"""
@@ -2873,6 +3106,7 @@ class XBrowserController:
         self.last_login_failure_reason = ""
         self.last_login_failure_critical = False
         self.current_account_id = account_id
+        self.activate_window()
         if passcode:
             self.current_passcode = str(passcode).strip()
         elif not self.current_passcode:
@@ -3192,6 +3426,7 @@ class XBrowserController:
         プロフィールのReactハイドレーション・ヘッダーボタン（フォロー/DM等）の描画完了を確実に待機 (表示ラグ完全吸収)
         """
         page = self.ensure_page()
+        self.activate_window()
         self.last_unavailable_reason = ""
         clean_target = normalize_screen_name(target_screen_name)
         if not clean_target:
@@ -3712,6 +3947,7 @@ class XBrowserController:
             return cur_snap
 
         try:
+            self.activate_window()
             self.wait_for_profile_ready(clean_target, timeout=14.0)
             unavail = getattr(self, "last_unavailable_reason", "") or ""
             if unavail:
@@ -3746,6 +3982,7 @@ class XBrowserController:
         STATUS: 'SUCCESS' | 'DM_REJECTED' | 'LOCKED_ACCOUNT' | 'FAILED'
         """
         page = self.ensure_page()
+        self.activate_window()
         clean_target = normalize_screen_name(target_screen_name)
         rl_pre = self.detect_rate_limit_warning(page)
         if rl_pre:
@@ -3882,36 +4119,104 @@ class XBrowserController:
                 if rl_hit:
                     return True, f"RATE_LIMITED:{rl_hit}"
 
-                # 1. 受信トレイ閉鎖 (Xナンバー要求) 特化検知 (相手側設定)
+                def _click_visible_dismiss(loc) -> bool:
+                    try:
+                        cnt = loc.count()
+                        for bi in range(min(cnt, 6)):
+                            btn = loc.nth(bi)
+                            try:
+                                if btn.is_visible():
+                                    btn.click(force=True)
+                                    return True
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+                    return False
+
+                # 0.5. XChat「この会話は現在読み取り専用モードです」の即座検知（改行・空白除去でも照合）
+                try:
+                    body_text = page.locator("body").inner_text()
+                except Exception:
+                    body_text = ""
+                body_compact = re.sub(r"\s+", "", body_text or "")
+
+                def _has_any_marker(keywords) -> bool:
+                    return any((k in body_text) or (re.sub(r"\s+", "", k) in body_compact) for k in keywords)
+
+                def _has_visible_modal_dialog() -> bool:
+                    try:
+                        dlgs = page.locator('div[role="dialog"], div[aria-modal="true"], [data-testid="sheetDialog"], [data-testid="confirmationSheetDialog"]')
+                        for di in range(min(dlgs.count(), 4)):
+                            if dlgs.nth(di).is_visible():
+                                return True
+                    except Exception:
+                        pass
+                    return False
+
+                if _has_any_marker((
+                    "この会話は現在読み取り専用モードです",
+                    "読み取り専用モードです",
+                    "read-only mode",
+                    "currently in read-only",
+                )):
+                    print("   🚫 XChat読み取り専用モード（送信不可）を検知しました。待機なしで次へ進みます。", flush=True)
+                    return True, "DM読み取り専用モード (送信不可)"
+
+                # 1. 受信トレイ閉鎖 (Xナンバー要求) 特化検知 (相手側設定・XChat下部インライン表示含む)
                 closed_inbox_keywords = [
                     "受信トレイは閉じられています",
+                    "受信トレイは閉じられて",
                     "受信トレイが閉じられています",
+                    "受信トレイが閉じられて",
                     "相手のXナンバー",
                     "Xナンバーを使用する",
                     "Xナンバーが分かっている場合は",
-                    "相手のXナンバーが分かっている場合は、メッセージを送信できます"
+                    "相手のXナンバーが分かっている場合は、メッセージを送信できます",
+                    "inbox is closed",
+                    "know their x number",
                 ]
-                has_closed_inbox = False
-                try:
-                    body_text = page.locator("body").inner_text()
-                    if any(k in body_text for k in closed_inbox_keywords):
-                        has_closed_inbox = True
-                except Exception:
-                    pass
+                has_closed_inbox = _has_any_marker(closed_inbox_keywords)
 
                 if has_closed_inbox:
-                    print("   ⚠️ 受信トレイ閉鎖ダイアログ（相手のXナンバー要求）を検知しました。", flush=True)
+                    print("   ⚠️ 受信トレイ閉鎖画面（相手のXナンバー要求）を検知しました。待機なしで次へ進みます。", flush=True)
                     try:
-                        dismiss_loc = page.locator('button:has-text("今はしない"), [role="button"]:has-text("今はしない"), span:has-text("今はしない"), [data-testid="confirmationSheetCancel"], text="今はしない"')
-                        if dismiss_loc.count() > 0:
-                            dismiss_loc.first.click(force=True)
+                        dismiss_loc = page.locator('button:has-text("今はしない"), [role="button"]:has-text("今はしない"), span:has-text("今はしない"), button:has-text("いいえ"), [role="button"]:has-text("いいえ"), [data-testid="confirmationSheetCancel"], text="今はしない"')
+                        if _click_visible_dismiss(dismiss_loc):
                             print("   👉 モーダルの「今はしない」をクリックしてダイアログを閉じました。", flush=True)
-                            time.sleep(0.5)
-                        else:
+                            time.sleep(0.3)
+                        elif _has_visible_modal_dialog():
                             page.keyboard.press("Escape")
                     except Exception:
-                        page.keyboard.press("Escape")
+                        if _has_visible_modal_dialog():
+                            page.keyboard.press("Escape")
                     return True, "受信トレイ閉鎖 (相手のXナンバー要求)"
+
+                # 1.5. 認証必須 / Plusにアップグレード DM制限モーダル検知（「いいえ」をクリックして閉じる）
+                has_verified_dm_modal = (
+                    _has_any_marker((
+                        "ダイレクトメッセージリクエストを送信できるのは、認証済みユーザーのみ",
+                        "メッセージリクエストを送信できるのは、認証済みユーザーのみ",
+                    ))
+                    or (
+                        _has_any_marker(("Plusにアップグレード",))
+                        and _has_any_marker(("認証を受けて", "ダイレクトメッセージ", "メッセージを送信"))
+                    )
+                )
+
+                if has_verified_dm_modal:
+                    print("   ⚠️ 認証限定DMモーダル（認証済みユーザーのみ / Plusにアップグレード）を検知しました。", flush=True)
+                    try:
+                        no_btn = page.locator('button:has-text("いいえ"), [role="button"]:has-text("いいえ"), span:has-text("いいえ"), button:has-text("今はしない"), [role="button"]:has-text("今はしない"), span:has-text("今はしない"), [data-testid="confirmationSheetCancel"], [aria-label="閉じる"], [aria-label="Close"]')
+                        if _click_visible_dismiss(no_btn):
+                            print("   👉 モーダルの「いいえ」をクリックしてダイアログを閉じました。", flush=True)
+                            time.sleep(0.3)
+                        elif _has_visible_modal_dialog():
+                            page.keyboard.press("Escape")
+                    except Exception:
+                        if _has_visible_modal_dialog():
+                            page.keyboard.press("Escape")
+                    return True, "認証限定DM (認証済みユーザーのみ/Plusにアップグレード)"
 
                 # 2. その他の各種相手側送信不可・拒否ダイアログ
                 rej_dialogs = page.locator('div[role="dialog"], div[aria-modal="true"], [data-testid="sheetDialog"], [data-testid="confirmationSheetDialog"], [data-testid="toast"]')
@@ -3921,13 +4226,17 @@ class XBrowserController:
                         try:
                             if d.is_visible():
                                 d_text = d.inner_text()
+                                d_compact = re.sub(r"\s+", "", d_text or "")
                                 for kw in [
+                                    "フォローされていないユーザーにダイレクトメッセージリクエストを送信できるのは、認証済みユーザーのみ",
+                                    "ダイレクトメッセージリクエストを送信できるのは、認証済みユーザーのみ",
                                     "認証済みユーザーのみがこのアカウントにダイレクトメッセージを送信できます",
                                     "認証済みユーザーのみがこのアカウントにメッセージリクエストを送信できます",
                                     "このアカウントにメッセージリクエストを送信できるのは、認証済みユーザーのみです",
                                     "メッセージリクエストを送信するには、認証を受けるか、Premiumに登録してください",
                                     "メッセージリクエストを送信するにはPremiumに登録してください",
                                     "認証済みユーザーのみ",
+                                    "Plusにアップグレード",
                                     "Only verified users",
                                     "Premiumに登録",
                                     "プレミアムに登録",
@@ -3947,15 +4256,15 @@ class XBrowserController:
                                     "リクエストを送信できません",
                                     "ブロックされています",
                                 ]:
-                                    if kw in d_text:
+                                    if kw in d_text or re.sub(r"\s+", "", kw) in d_compact:
                                         print(f"   🚫 送信不可ダイアログ（{kw}）を検知しました。", flush=True)
                                         try:
-                                            d_close = d.locator('button:has-text("今はしない"), [role="button"]:has-text("今はしない"), span:has-text("今はしない"), button:has-text("閉じる"), button:has-text("キャンセル"), button:has-text("OK"), button:has-text("Not now"), [aria-label="閉じる"], [aria-label="Close"], [data-testid="app-bar-close"]').first
-                                            if d_close.count() > 0 and d_close.is_visible():
-                                                d_close.click(force=True)
+                                            d_close = d.locator('button:has-text("いいえ"), [role="button"]:has-text("いいえ"), span:has-text("いいえ"), button:has-text("今はしない"), [role="button"]:has-text("今はしない"), span:has-text("今はしない"), button:has-text("閉じる"), button:has-text("キャンセル"), button:has-text("OK"), button:has-text("Not now"), [aria-label="閉じる"], [aria-label="Close"], [data-testid="app-bar-close"]')
+                                            if _click_visible_dismiss(d_close):
+                                                pass
                                             else:
                                                 page.keyboard.press("Escape")
-                                            time.sleep(0.5)
+                                            time.sleep(0.3)
                                         except Exception:
                                             page.keyboard.press("Escape")
                                         return True, f"送信不可ダイアログ検知 ({kw})"
@@ -3976,8 +4285,14 @@ class XBrowserController:
             'div[role="dialog"] textarea',
             'div[data-testid="messageEntry"] div[role="textbox"]',
             'div[data-testid="messageEntry"] textarea',
+            'textarea[placeholder*="暗号化されていないメッセージ"]',
+            'div[aria-label*="暗号化されていないメッセージ"]',
+            'input[placeholder*="暗号化されていないメッセージ"]',
+            'input[aria-label*="暗号化されていないメッセージ"]',
             'div[aria-label*="新しいメッセージを入力"]',
             'div[aria-label*="メッセージを入力"]',
+            'div[aria-label*="メッセージを作成"]',
+            'div[role="textbox"][aria-label*="メッセージ"]',
             'div[aria-label*="Start a new message"]',
             'div[aria-label*="Direct message text"]',
             'textarea[placeholder*="メッセージ"]',
@@ -3986,8 +4301,96 @@ class XBrowserController:
             'textarea[aria-label*="Message" i]',
             'aside[aria-label*="メッセージ"] div[role="textbox"]',
             'aside[aria-label*="メッセージ"] textarea',
-            'div[role="textbox"][contenteditable="true"]',
         ]
+
+        def _is_valid_dm_composer_el(cand) -> bool:
+            try:
+                if not cand.is_visible():
+                    return False
+                return bool(
+                    cand.evaluate(
+                        """(node) => {
+                            if (!node) return false;
+                            const tag = (node.tagName || '').toLowerCase();
+                            const style = window.getComputedStyle(node);
+                            if (!style || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                            const rect = node.getBoundingClientRect();
+                            if (!rect || rect.width < 80 || rect.height < 14) return false;
+                            if (node.disabled || node.getAttribute('disabled') !== null || node.getAttribute('aria-disabled') === 'true' || node.readOnly) return false;
+
+                            // ページ全体が送信不可(受信トレイ閉鎖/読み取り専用)状態なら絶対に入力欄として認めない
+                            const rootText = ((document.body && (document.body.innerText || document.body.textContent)) || '').replace(/\\s+/g, '');
+                            if (
+                                rootText.includes('受信トレイは閉じられて') ||
+                                rootText.includes('受信トレイが閉じられて') ||
+                                rootText.includes('相手のXナンバーが分かっている場合') ||
+                                rootText.includes('この会話は現在読み取り専用モードです') ||
+                                rootText.includes('読み取り専用モードです')
+                            ) {
+                                return false;
+                            }
+
+                            const ownMeta = [
+                                node.getAttribute('data-testid') || '',
+                                node.getAttribute('aria-label') || '',
+                                node.getAttribute('placeholder') || '',
+                                node.getAttribute('name') || '',
+                                node.getAttribute('type') || ''
+                            ].join(' ').toLowerCase();
+                            if (/(search|検索|filter|絞り込|lookup)/i.test(ownMeta)) return false;
+
+                            const inModalOrDrawer = !!node.closest('div[data-testid="DMDrawer"], div[role="dialog"], aside[aria-label*="メッセージ"], aside[aria-label*="Message" i]');
+                            const testId = (node.getAttribute('data-testid') || '').toLowerCase();
+                            const isStrictExplicitTestId = testId === 'dmcomposertextinput';
+
+                            // <input> は原則検索欄として除外し、DM明示属性かつ検索でない場合のみ許容
+                            if (tag === 'input') {
+                                const inpType = (node.getAttribute('type') || 'text').toLowerCase();
+                                if (inpType !== 'text' && inpType !== '') return false;
+                                const hasDmHint = isStrictExplicitTestId || /(暗号化されていないメッセージ|メッセージを入力|新しいメッセージ|メッセージを作成|direct message|send a message)/i.test(ownMeta);
+                                if (!hasDmHint && !inModalOrDrawer) return false;
+                            }
+
+                            const ancSearch = node.closest('nav, header, [data-testid*="search" i], [role="search"], form[role="search"], [aria-label*="検索"], [aria-label*="Search" i]');
+                            if (ancSearch) return false;
+
+                            // XChat左カラム上部などの「🔍 検索」プレースホルダ（兄弟span等）を持つラッパーを確実に除外
+                            let p = node.parentElement;
+                            for (let depth = 0; depth < 4 && p; depth += 1) {
+                                const pr = p.getBoundingClientRect ? p.getBoundingClientRect() : null;
+                                const pMeta = [
+                                    p.getAttribute('data-testid') || '',
+                                    p.getAttribute('aria-label') || '',
+                                    p.getAttribute('role') || ''
+                                ].join(' ').toLowerCase();
+                                if (/(search|検索|filter|絞り込)/i.test(pMeta)) return false;
+                                if (pr && pr.height <= 140) {
+                                    const pTxt = (p.innerText || '').trim();
+                                    if (pTxt.length > 0 && pTxt.length <= 40 && /(^|\\s)(検索|チャットを検索|メッセージを検索|Search|Search Direct Messages|Search people)(\\s|$)/i.test(pTxt)) {
+                                        return false;
+                                    }
+                                }
+                                p = p.parentElement;
+                            }
+
+                            if (!inModalOrDrawer && !isStrictExplicitTestId) {
+                                // 画面上部の検索バー帯域は除外（通常DMコンポーザは画面下部にある）
+                                if (rect.top < Math.max(260, window.innerHeight * 0.36)) return false;
+                                // XChat分割ペインの左サイドバー/チャット一覧側（検索窓など）を除外
+                                const curPath = (window.location && window.location.pathname ? window.location.pathname : '').toLowerCase();
+                                const isSplitChat = curPath.includes('/chat') || curPath.includes('/messages');
+                                if (isSplitChat && window.innerWidth >= 600 && rect.left < window.innerWidth * 0.34) return false;
+                            }
+                            return true;
+                        }"""
+                    )
+                )
+            except Exception:
+                return False
+
+        def _resolve_exact_editable_locator(cand):
+            """ラッパーdivを掴んだ場合でも内部の実際の入力要素(textarea / input / contenteditable)へ解決して返す"""
+            return self._resolve_editable_locator(page, cand)
 
         def _find_visible_dm_composer():
             for c_sel in composer_selectors:
@@ -3997,11 +4400,11 @@ class XBrowserController:
                     if cnt > 0:
                         for ci in range(cnt):
                             c_cand = c_loc.nth(ci)
-                            try:
-                                if c_cand.is_visible():
-                                    return c_cand
-                            except Exception:
-                                pass
+                            if _is_valid_dm_composer_el(c_cand):
+                                resolved = _resolve_exact_editable_locator(c_cand)
+                                if _is_valid_dm_composer_el(resolved):
+                                    return resolved
+                                return c_cand
                 except Exception:
                     pass
             # /messages や /chat (XChat) 遷移済みまたはDMコンテナ表示済み時の汎用テキスト欄チェック
@@ -4012,17 +4415,132 @@ class XBrowserController:
                     page.locator('div[data-testid="DMDrawer"], div[role="dialog"], [data-testid="messageEntry"], aside[aria-label*="メッセージ"], aside[aria-label*="Message" i]').count() > 0
                 )
                 if has_dm_container:
-                    gen_loc = page.locator('div[role="textbox"]:not([data-testid*="Search"]), textarea:not([data-testid*="Search"])')
-                    for gi in range(min(gen_loc.count(), 4)):
+                    gen_loc = page.locator(
+                        'div[role="textbox"]:not([data-testid*="Search"]):not([aria-label*="検索"]):not([placeholder*="検索"]), '
+                        'textarea:not([data-testid*="Search"]):not([aria-label*="検索"]):not([placeholder*="検索"]), '
+                        '[contenteditable="true"]:not([data-testid*="Search"]):not([aria-label*="検索"]), '
+                        '[contenteditable="plaintext-only"]:not([data-testid*="Search"]):not([aria-label*="検索"]), '
+                        'input[placeholder*="暗号化されていないメッセージ"], input[aria-label*="暗号化されていないメッセージ"], '
+                        'input[placeholder*="メッセージ"]:not([placeholder*="検索"]), input[aria-label*="メッセージ"]:not([aria-label*="検索"])'
+                    )
+                    for gi in range(min(gen_loc.count(), 6)):
                         g_cand = gen_loc.nth(gi)
-                        try:
-                            if g_cand.is_visible():
-                                return g_cand
-                        except Exception:
-                            pass
+                        if _is_valid_dm_composer_el(g_cand):
+                            resolved = _resolve_exact_editable_locator(g_cand)
+                            if _is_valid_dm_composer_el(resolved):
+                                return resolved
+                            return g_cand
+
+                    # XChat特有のShadow/無印editable要素を含めたランキング探索フォールバック
+                    try:
+                        picked = bool(
+                            page.evaluate(
+                                """() => {
+                                    document.querySelectorAll('[data-xauto-dm-target]').forEach((el) => el.removeAttribute('data-xauto-dm-target'));
+                                    const rootText = ((document.body && (document.body.innerText || document.body.textContent)) || '').replace(/\\s+/g, '');
+                                    if (
+                                        rootText.includes('受信トレイは閉じられて') ||
+                                        rootText.includes('受信トレイが閉じられて') ||
+                                        rootText.includes('相手のXナンバーが分かっている場合') ||
+                                        rootText.includes('この会話は現在読み取り専用モードです') ||
+                                        rootText.includes('読み取り専用モードです')
+                                    ) {
+                                        return false;
+                                    }
+                                    const curPath = (window.location && window.location.pathname ? window.location.pathname : '').toLowerCase();
+                                    const isSplitChat = curPath.includes('/chat') || curPath.includes('/messages');
+                                    const candidates = [];
+                                    const rawEls = document.querySelectorAll('textarea, input, [contenteditable], [role="textbox"]');
+                                    for (const el of rawEls) {
+                                        const tag = (el.tagName || '').toLowerCase();
+                                        const isEditable = (tag === 'textarea')
+                                            || (tag === 'input' && !['button','submit','reset','checkbox','radio','file','hidden','image','search'].includes((el.getAttribute('type') || 'text').toLowerCase()))
+                                            || !!el.isContentEditable;
+                                        if (!isEditable) continue;
+                                        if (el.disabled || el.getAttribute('disabled') !== null || el.getAttribute('aria-disabled') === 'true' || el.readOnly) continue;
+                                        const st = window.getComputedStyle(el);
+                                        if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                                        const r = el.getBoundingClientRect();
+                                        if (!r || r.width < 80 || r.height < 14 || r.height > 280) continue;
+                                        const meta = [
+                                            el.getAttribute('data-testid') || '',
+                                            el.getAttribute('aria-label') || '',
+                                            el.getAttribute('placeholder') || '',
+                                            el.getAttribute('name') || '',
+                                            el.getAttribute('type') || ''
+                                        ].join(' ').toLowerCase();
+                                        if (/(search|検索|filter|絞り込|lookup|gif|emoji|絵文字)/i.test(meta)) continue;
+                                        if (el.closest('nav, header, [data-testid*="search" i], [role="search"], form[role="search"], [aria-label*="検索"], [aria-label*="Search" i]')) continue;
+                                        let badParent = false;
+                                        let p = el.parentElement;
+                                        let hintText = meta;
+                                        for (let d = 0; d < 4 && p; d += 1) {
+                                            const pm = [p.getAttribute('data-testid') || '', p.getAttribute('aria-label') || '', p.getAttribute('role') || ''].join(' ').toLowerCase();
+                                            if (/(search|検索|filter|絞り込)/i.test(pm)) { badParent = true; break; }
+                                            const pr = p.getBoundingClientRect ? p.getBoundingClientRect() : null;
+                                            if (pr && pr.height <= 140) {
+                                                const pt = (p.innerText || '').trim();
+                                                if (pt.length > 0 && pt.length <= 40 && /(^|\\s)(検索|チャットを検索|メッセージを検索|Search|Search Direct Messages|Search people)(\\s|$)/i.test(pt)) {
+                                                    badParent = true;
+                                                    break;
+                                                }
+                                                hintText += ' ' + pt.toLowerCase();
+                                            }
+                                            p = p.parentElement;
+                                        }
+                                        if (badParent) continue;
+                                        const inDrawer = !!el.closest('div[data-testid="DMDrawer"], div[role="dialog"], aside[aria-label*="メッセージ"]');
+                                        const tid = (el.getAttribute('data-testid') || '').toLowerCase();
+                                        if (!inDrawer && tid !== 'dmcomposertextinput') {
+                                            if (r.top < Math.max(260, window.innerHeight * 0.36)) continue;
+                                            if (isSplitChat && window.innerWidth >= 600 && r.left < window.innerWidth * 0.34) continue;
+                                        }
+                                        let score = 0;
+                                        if (tid === 'dmcomposertextinput') score += 100;
+                                        if (inDrawer) score += 60;
+                                        if (/(暗号化されていないメッセージ|メッセージを入力|新しいメッセージ|メッセージを作成|direct message|send a message)/i.test(hintText)) score += 50;
+                                        if (r.top >= window.innerHeight * 0.5) score += 30;
+                                        if (r.left >= window.innerWidth * 0.34) score += 20;
+                                        candidates.push({ el, score, top: r.top });
+                                    }
+                                    if (!candidates.length) return false;
+                                    candidates.sort((a, b) => (b.score - a.score) || (b.top - a.top));
+                                    candidates[0].el.setAttribute('data-xauto-dm-target', '1');
+                                    return true;
+                                }"""
+                            )
+                        )
+                        if picked:
+                            stamped = page.locator('[data-xauto-dm-target="1"]')
+                            if stamped.count() > 0:
+                                return stamped.first
+                    except Exception:
+                        pass
             except Exception:
                 pass
             return None
+
+        def _is_empty_unsendable_chat_pane() -> bool:
+            """XChat(/i/chat等)が開いているが、入力欄・次へ・パスコード等がなく「プロフィールを表示」のみの送信不可画面か判定"""
+            try:
+                cur_u = (page.url or "").lower()
+                if "/chat" not in cur_u and "/messages" not in cur_u:
+                    return False
+                if self.is_passcode_prompt_active():
+                    return False
+                has_action_btn = page.locator(
+                    '[data-testid="nextButton"], [role="button"]:has-text("次へ"), button:has-text("次へ"), '
+                    '[data-testid="startConversationButton"], button:has-text("会話を開始"), '
+                    'button:has-text("チャットを開始"), button:has-text("メッセージを作成")'
+                ).count() > 0
+                if has_action_btn:
+                    return False
+                has_prof_card = page.locator('button:has-text("プロフィールを表示"), [role="button"]:has-text("プロフィールを表示"), a:has-text("プロフィールを表示"), button:has-text("View profile"), a:has-text("View profile")').count() > 0
+                if has_prof_card:
+                    return True
+            except Exception:
+                pass
+            return False
 
         def _is_dm_ui_open() -> bool:
             if _find_visible_dm_composer() is not None:
@@ -4039,10 +4557,12 @@ class XBrowserController:
                 pass
             return False
 
-        # クリック直後に即チェック：既に開いていれば待機・再クリックを行わずそのまま送信へ進む
-        time.sleep(0.6)
+        # クリック直後に即チェック：XChat右ペイン描画の遅延による誤判定を防ぐため少し待機しつつ確認
+        time.sleep(0.8)
         is_rej_now, rej_msg_now = check_and_dismiss_rejection_dialog()
         if is_rej_now:
+            if rej_msg_now.startswith("RATE_LIMITED:"):
+                return "RATE_LIMITED", rej_msg_now.split(":", 1)[1].strip()
             is_closed_inbox = "受信トレイ閉鎖" in rej_msg_now or "Xナンバー" in rej_msg_now
             status_code = "INBOX_CLOSED" if is_closed_inbox else "DM_REJECTED"
             print(f"   ⏩ [スキップ実行] {rej_msg_now} のため、送信カウントに含めず次のターゲットへ進みます。", flush=True)
@@ -4050,8 +4570,21 @@ class XBrowserController:
 
         composer = _find_visible_dm_composer()
         if composer:
-            print("   ✨ DMチャット画面（入力欄）の展開を確認しました。", flush=True)
+            # XChat切り替え直後の場合、右ペイン下部の「受信トレイは閉じられています」が数百ミリ秒遅れて出ることがあるため再確認
             time.sleep(0.5)
+            is_rej_settle, rej_msg_settle = check_and_dismiss_rejection_dialog()
+            if is_rej_settle:
+                if rej_msg_settle.startswith("RATE_LIMITED:"):
+                    return "RATE_LIMITED", rej_msg_settle.split(":", 1)[1].strip()
+                is_closed_settle = "受信トレイ閉鎖" in rej_msg_settle or "Xナンバー" in rej_msg_settle
+                status_code = "INBOX_CLOSED" if is_closed_settle else "DM_REJECTED"
+                print(f"   ⏩ [スキップ実行] {rej_msg_settle} のため、送信カウントに含めず次のターゲットへ進みます。", flush=True)
+                return status_code, rej_msg_settle
+            if not _is_valid_dm_composer_el(composer):
+                composer = None
+
+        if composer:
+            print("   ✨ DMチャット画面（入力欄）の展開を確認しました。", flush=True)
         else:
             print("   ⏳ DM画面が開いていないため表示を待機しています（最大30秒）...", flush=True)
             start_wait = time.time()
@@ -4059,6 +4592,7 @@ class XBrowserController:
             passcode_handled = False
             has_retried_click = False
             has_reloaded_for_dm = False
+            empty_pane_since = None
 
             while time.time() - start_wait < timeout:
                 # 0. DM拒否 / 送信不可ダイアログの高速検知＆スキップ
@@ -4075,8 +4609,18 @@ class XBrowserController:
                 composer = _find_visible_dm_composer()
                 if composer:
                     print("   ✨ 【表示完了】DMチャット画面（入力欄）の展開を確認しました！（待機完了）", flush=True)
-                    time.sleep(0.8)
+                    time.sleep(0.5)
                     break
+
+                # 1.5. XChatで入力欄が出ない空ペイン（「プロフィールを表示」のみ・入力欄なし）が続いた場合は即スキップ
+                if _is_empty_unsendable_chat_pane():
+                    if empty_pane_since is None:
+                        empty_pane_since = time.time()
+                    elif time.time() - empty_pane_since >= 2.0:
+                        print("   ⏩ [チャット入力欄なし検知] XChat画面にメッセージ入力欄が表示されない（受信制限・送信不可状態）ため、待機せず次のターゲットへ進みます。", flush=True)
+                        return "INBOX_CLOSED", "DMチャット入力欄なし (送信不可画面)"
+                else:
+                    empty_pane_since = None
 
                 # 2. 「新しいメッセージを送信」画面の「次へ」ボタン自動進行
                 try:
@@ -4174,10 +4718,16 @@ class XBrowserController:
 
                 time.sleep(0.4)
 
-        if not composer or not composer.is_visible():
+        if not composer or not _is_valid_dm_composer_el(composer):
             composer = _find_visible_dm_composer()
 
-        if not composer or not composer.is_visible():
+        if not composer or not _is_valid_dm_composer_el(composer):
+            is_rej_end, rej_msg_end = check_and_dismiss_rejection_dialog()
+            if is_rej_end:
+                if rej_msg_end.startswith("RATE_LIMITED:"):
+                    return "RATE_LIMITED", rej_msg_end.split(":", 1)[1].strip()
+                is_closed_end = "受信トレイ閉鎖" in rej_msg_end or "Xナンバー" in rej_msg_end
+                return ("INBOX_CLOSED" if is_closed_end else "DM_REJECTED"), rej_msg_end
             print("   🚫 DMテキスト入力欄が表示されません (DM拒否設定 または 読み込みタイムアウト)。")
             try:
                 close_btn = page.locator('button[aria-label="閉じる"], button[aria-label="Close"], [data-testid="app-bar-close"]')
@@ -4189,12 +4739,52 @@ class XBrowserController:
                 pass
             return "DM_REJECTED", "入力エリア非活性 (DM拒否またはタイムアウト)"
 
-        # 8. 入力エリアをクリック＆人間らしい1文字ずつのタイピング入力
-        c_box = composer.first.bounding_box()
+        # 送信直前の最終チェック（待機抜け後に受信トレイ閉鎖等の遅れ表示がないか必ず確認）
+        is_rej_pre, rej_msg_pre = check_and_dismiss_rejection_dialog()
+        if is_rej_pre:
+            if rej_msg_pre.startswith("RATE_LIMITED:"):
+                return "RATE_LIMITED", rej_msg_pre.split(":", 1)[1].strip()
+            is_closed_pre = "受信トレイ閉鎖" in rej_msg_pre or "Xナンバー" in rej_msg_pre
+            status_code = "INBOX_CLOSED" if is_closed_pre else "DM_REJECTED"
+            print(f"   ⏩ [スキップ実行] {rej_msg_pre} のため、送信カウントに含めず次のターゲットへ進みます。", flush=True)
+            return status_code, rej_msg_pre
+
+        if not _is_valid_dm_composer_el(composer):
+            print("   🚫 入力欄が送信可能なチャット入力欄ではないため、検索欄等への誤入力を防ぐため中断します。", flush=True)
+            return "DM_REJECTED", "DM入力欄検証失敗 (誤入力防止中断)"
+
+        # 8. Xウィンドウをアクティブ化＆入力エリアをクリックして人間らしい1文字ずつのタイピング入力
+        self.activate_window(force=True)
+        try:
+            c_box = composer.bounding_box(timeout=4000)
+        except Exception:
+            c_box = None
         if c_box:
-            self.bezier_mouse_move(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
-            page.mouse.click(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
-            time.sleep(0.5)
+            click_x = c_box["x"] + max(20.0, min(c_box["width"] * 0.5, c_box["width"] - 20.0))
+            click_y = c_box["y"] + c_box["height"] / 2
+            self.bezier_mouse_move(click_x, click_y)
+            page.mouse.click(click_x, click_y)
+            time.sleep(0.3)
+        else:
+            try:
+                composer.click(timeout=4000)
+                time.sleep(0.35)
+            except Exception:
+                is_rej_clk, rej_msg_clk = check_and_dismiss_rejection_dialog()
+                if is_rej_clk:
+                    is_closed_clk = "受信トレイ閉鎖" in rej_msg_clk or "Xナンバー" in rej_msg_clk
+                    return ("INBOX_CLOSED" if is_closed_clk else "DM_REJECTED"), rej_msg_clk
+                return "DM_REJECTED", "DM入力欄の操作不可 (送信不可画面)"
+
+        is_rej_type, rej_msg_type = check_and_dismiss_rejection_dialog()
+        if is_rej_type:
+            if rej_msg_type.startswith("RATE_LIMITED:"):
+                return "RATE_LIMITED", rej_msg_type.split(":", 1)[1].strip()
+            is_closed_type = "受信トレイ閉鎖" in rej_msg_type or "Xナンバー" in rej_msg_type
+            return ("INBOX_CLOSED" if is_closed_type else "DM_REJECTED"), rej_msg_type
+
+        if not _is_valid_dm_composer_el(composer):
+            return "DM_REJECTED", "DM入力欄検証失敗 (タイピング直前中断)"
 
         # 送信直前にも念のためテンプレート変数が残っていれば最終展開
         if any(tag in message_text for tag in ["{name}", "{名前}", "{アカウント名}", "{full_name}", "{表示名}"]):
@@ -4202,7 +4792,16 @@ class XBrowserController:
             message_text = format_template_message(message_text, p_name, clean_target, preserve_unresolved=False)
 
         print("   ⌨️ 人間らしいタイピングでDM本文を1文字ずつ入力中...")
-        self.human_type(composer.first, message_text)
+        typed_ok = self.human_type(composer, message_text, verify_focus=True)
+        if not typed_ok:
+            is_rej_fail, rej_msg_fail = check_and_dismiss_rejection_dialog()
+            if is_rej_fail:
+                if rej_msg_fail.startswith("RATE_LIMITED:"):
+                    return "RATE_LIMITED", rej_msg_fail.split(":", 1)[1].strip()
+                is_closed_fail = "受信トレイ閉鎖" in rej_msg_fail or "Xナンバー" in rej_msg_fail
+                return ("INBOX_CLOSED" if is_closed_fail else "DM_REJECTED"), rej_msg_fail
+            print("   🚫 入力欄へのフォーカス維持に失敗したため、ページ遷移/検索欄誤入力を防ぐため中断します。", flush=True)
+            return "DM_REJECTED", "DM入力欄フォーカス喪失 (誤入力防止中断)"
         time.sleep(random.uniform(1.0, 1.8))
 
         # 9. 送信ボタン (data-testid="dmComposerSendButton") の検出＆クリック
@@ -4226,6 +4825,26 @@ class XBrowserController:
                 except Exception:
                     pass
         if not sent:
+            if not _is_valid_dm_composer_el(composer):
+                is_rej_ent, rej_msg_ent = check_and_dismiss_rejection_dialog()
+                if is_rej_ent:
+                    is_closed_ent = "受信トレイ閉鎖" in rej_msg_ent or "Xナンバー" in rej_msg_ent
+                    return ("INBOX_CLOSED" if is_closed_ent else "DM_REJECTED"), rej_msg_ent
+                return "DM_REJECTED", "送信ボタン不在かつ入力欄無効 (送信中断)"
+            try:
+                composer_focused = bool(
+                    composer.evaluate(
+                        """(node) => {
+                            const ae = document.activeElement;
+                            return !!(node && ae && ae !== document.body && ae !== document.documentElement && (ae === node || node.contains(ae) || ae.contains(node)));
+                        }"""
+                    )
+                )
+            except Exception:
+                composer_focused = False
+            if not composer_focused:
+                print("   🚫 送信ボタンが見当たらず入力欄フォーカスも外れているため、Enter誤爆を防ぐため送信を中断します。", flush=True)
+                return "DM_REJECTED", "送信ボタン不在・フォーカス喪失 (送信中断)"
             print("   送信ボタンが見当たらない、または非活性のためEnterキーでの送信を試みます...")
             page.keyboard.press("Enter")
             time.sleep(2)
@@ -4638,6 +5257,7 @@ class XBrowserController:
         STATUS: 'SUCCESS' | 'NO_POSTS' | 'LOCKED_ACCOUNT' | 'FAILED'
         """
         page = self.ensure_page()
+        self.activate_window(force=True)
         self.last_acted_tweet_url = ""
         self.last_created_post_url = ""
         clean_target = normalize_screen_name(target_screen_name)
@@ -4687,22 +5307,28 @@ class XBrowserController:
                     pass
 
                 if composer.count() > 0 and composer.first.is_visible():
-                    c_box = composer.first.bounding_box()
-                    if c_box:
-                        self.bezier_mouse_move(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
-                        page.mouse.click(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
-                        time.sleep(0.4)
-
                     print("   ⌨️ 人間らしいタイピングで取得ツイートへリプライ文面を入力中...")
-                    self.human_type(composer.first, reply_text)
-                    time.sleep(random.uniform(1.0, 2.0))
+                    typed_ok, resolved_composer = self._prepare_and_type_into_composer(
+                        page, composer.first, reply_text, action_label="取得ツイートリプライ"
+                    )
+                    if not typed_ok:
+                        rl_comp = self.detect_rate_limit_warning(page)
+                        if rl_comp:
+                            return "RATE_LIMITED", rl_comp
+                        print("   🚫 リプライ入力欄へのフォーカス維持/DOM反映に失敗したため、ページ遷移/検索欄誤入力を防ぐため中断します。", flush=True)
+                        return "FAILED", "リプライ入力欄フォーカス/反映失敗 (誤爆防止中断)"
+                    time.sleep(random.uniform(0.9, 1.7))
+
+                    cur_u_pre = str(getattr(page, "url", "") or "").lower()
+                    if "/explore" in cur_u_pre or cur_u_pre.split("?")[0].rstrip("/").endswith("/search"):
+                        return "FAILED", "リプライ送信前に検索画面へ遷移したため中断"
 
                     send_btn = page.locator('button[data-testid="tweetButton"], button[data-testid="tweetButtonInline"]')
-                    if send_btn.count() > 0 and send_btn.first.is_enabled():
+                    if send_btn.count() > 0 and send_btn.first.is_visible() and send_btn.first.is_enabled():
                         s_box = send_btn.first.bounding_box()
                         if s_box:
                             self.bezier_mouse_move(s_box["x"] + s_box["width"] / 2, s_box["y"] + s_box["height"] / 2)
-                            time.sleep(random.uniform(0.4, 0.8))
+                            time.sleep(random.uniform(0.35, 0.7))
                             page.mouse.click(s_box["x"] + s_box["width"] / 2, s_box["y"] + s_box["height"] / 2)
                         else:
                             send_btn.first.click()
@@ -4716,7 +5342,7 @@ class XBrowserController:
                         if rl_post:
                             return "RATE_LIMITED", rl_post
                         return "SUCCESS", "取得ツイートにリプライ完了"
-                    else:
+                    elif self._is_composer_still_focused(resolved_composer):
                         page.keyboard.press("Control+Enter")
                         self._capture_created_post_url_after_submit(
                             page,
@@ -4728,6 +5354,11 @@ class XBrowserController:
                         if rl_post:
                             return "RATE_LIMITED", rl_post
                         return "SUCCESS", "取得ツイートにリプライ完了"
+                    else:
+                        rl_comp2 = self.detect_rate_limit_warning(page)
+                        if rl_comp2:
+                            return "RATE_LIMITED", rl_comp2
+                        return "FAILED", "リプライ送信ボタン非活性・入力欄フォーカス喪失"
                 else:
                     rl_comp = self.detect_rate_limit_warning(page)
                     if rl_comp:
@@ -4814,23 +5445,29 @@ class XBrowserController:
             print("   ⚠️ リプライ入力欄の起動に失敗しました。")
             return "FAILED", "入力欄起動失敗"
 
-        c_box = composer.first.bounding_box()
-        if c_box:
-            self.bezier_mouse_move(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
-            page.mouse.click(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
-            time.sleep(0.4)
-
         print("   ⌨️ 人間らしいタイピングでリプライ文面を入力中...")
-        self.human_type(composer.first, reply_text)
-        time.sleep(random.uniform(1.0, 2.0))
+        typed_ok2, resolved_composer2 = self._prepare_and_type_into_composer(
+            page, composer.first, reply_text, action_label="リプライ"
+        )
+        if not typed_ok2:
+            rl_comp3 = self.detect_rate_limit_warning(page)
+            if rl_comp3:
+                return "RATE_LIMITED", rl_comp3
+            print("   🚫 リプライ入力欄へのフォーカス維持/DOM反映に失敗したため、ページ遷移/検索欄誤入力を防ぐため中断します。", flush=True)
+            return "FAILED", "リプライ入力欄フォーカス/反映失敗 (誤爆防止中断)"
+        time.sleep(random.uniform(0.9, 1.7))
+
+        cur_u_pre2 = str(getattr(page, "url", "") or "").lower()
+        if "/explore" in cur_u_pre2 or cur_u_pre2.split("?")[0].rstrip("/").endswith("/search"):
+            return "FAILED", "リプライ送信前に検索画面へ遷移したため中断"
 
         # 送信ボタン (tweetButton または tweetButtonInline)
         send_btn = page.locator('button[data-testid="tweetButton"], button[data-testid="tweetButtonInline"]')
-        if send_btn.count() > 0 and send_btn.first.is_enabled():
+        if send_btn.count() > 0 and send_btn.first.is_visible() and send_btn.first.is_enabled():
             s_box = send_btn.first.bounding_box()
             if s_box:
                 self.bezier_mouse_move(s_box["x"] + s_box["width"] / 2, s_box["y"] + s_box["height"] / 2)
-                time.sleep(random.uniform(0.4, 0.8))
+                time.sleep(random.uniform(0.35, 0.7))
                 page.mouse.click(s_box["x"] + s_box["width"] / 2, s_box["y"] + s_box["height"] / 2)
             else:
                 send_btn.first.click()
@@ -4844,7 +5481,7 @@ class XBrowserController:
             if rl_post2:
                 return "RATE_LIMITED", rl_post2
             return "SUCCESS", "リプライ完了"
-        else:
+        elif self._is_composer_still_focused(resolved_composer2):
             page.keyboard.press("Control+Enter")
             self._capture_created_post_url_after_submit(
                 page,
@@ -4856,6 +5493,11 @@ class XBrowserController:
             if rl_post2:
                 return "RATE_LIMITED", rl_post2
             return "SUCCESS", "リプライ完了"
+        else:
+            rl_comp4 = self.detect_rate_limit_warning(page)
+            if rl_comp4:
+                return "RATE_LIMITED", rl_comp4
+            return "FAILED", "リプライ送信ボタン非活性・入力欄フォーカス喪失"
 
     def like_recent_post(self, target_screen_name: str, tweet_url: str = "") -> tuple[str, str]:
         """
@@ -4864,6 +5506,7 @@ class XBrowserController:
         - tweet_url が未指定または失敗時: プロフィール画面の最新ポストにいいね (フォールバック)
         """
         page = self.ensure_page()
+        self.activate_window(force=True)
         self.last_acted_tweet_url = ""
         clean_target = normalize_screen_name(target_screen_name)
         rl_pre = self.detect_rate_limit_warning(page)
@@ -5046,6 +5689,7 @@ class XBrowserController:
     def follow_user(self, target_screen_name: str) -> tuple[str, str]:
         """指定ユーザーをフォロー (プロフィール描画ラグ完全待機・リトライ付き)"""
         page = self.ensure_page()
+        self.activate_window(force=True)
         clean_target = normalize_screen_name(target_screen_name)
         rl_pre = self.detect_rate_limit_warning(page)
         if rl_pre:
@@ -5205,6 +5849,7 @@ class XBrowserController:
         - tweet_url が未指定または失敗時: プロフィール画面の最新ポストを引用RT (フォールバック)
         """
         page = self.ensure_page()
+        self.activate_window(force=True)
         self.last_acted_tweet_url = ""
         self.last_created_post_url = ""
         clean_target = normalize_screen_name(target_screen_name)
@@ -5255,26 +5900,34 @@ class XBrowserController:
                         else:
                             quote_menu.first.click()
                         time.sleep(random.uniform(1.2, 2.0))
-                        composer = page.locator('div[data-testid="tweetTextarea_0"]')
+                        composer = page.locator('div[data-testid="tweetTextarea_0"], div[role="textbox"][data-testid="tweetTextarea_0"]')
                         try:
                             composer.first.wait_for(timeout=6000)
                         except Exception:
                             pass
-                        if composer.count() > 0:
-                            c_box = composer.first.bounding_box()
-                            if c_box:
-                                self.bezier_mouse_move(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
-                                page.mouse.click(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
-                                time.sleep(0.4)
+                        if composer.count() > 0 and composer.first.is_visible():
                             print("   ⌨️ 人間らしいタイピングで取得ツイートへの引用文面を1文字ずつ入力中...")
-                            self.human_type(composer.first, quote_text)
-                            time.sleep(random.uniform(1.0, 2.0))
-                            send_btn = page.locator('button[data-testid="tweetButton"]')
-                            if send_btn.count() > 0:
+                            typed_q1, _ = self._prepare_and_type_into_composer(
+                                page, composer.first, quote_text, action_label="取得ツイート引用RT"
+                            )
+                            if not typed_q1:
+                                rl_qf1 = self.detect_rate_limit_warning(page)
+                                if rl_qf1:
+                                    return "RATE_LIMITED", rl_qf1
+                                print("   🚫 引用RT入力欄へのフォーカス維持/DOM反映に失敗したため、ページ遷移/検索欄誤入力を防ぐため中断します。", flush=True)
+                                return "FAILED", "引用RT入力欄フォーカス/反映失敗 (誤爆防止中断)"
+                            time.sleep(random.uniform(0.9, 1.7))
+
+                            cur_uq1 = str(getattr(page, "url", "") or "").lower()
+                            if "/explore" in cur_uq1 or cur_uq1.split("?")[0].rstrip("/").endswith("/search"):
+                                return "FAILED", "引用RT送信前に検索画面へ遷移したため中断"
+
+                            send_btn = page.locator('button[data-testid="tweetButton"], button[data-testid="tweetButtonInline"]')
+                            if send_btn.count() > 0 and send_btn.first.is_visible() and send_btn.first.is_enabled():
                                 s_box = send_btn.first.bounding_box()
                                 if s_box:
                                     self.bezier_mouse_move(s_box["x"] + s_box["width"] / 2, s_box["y"] + s_box["height"] / 2)
-                                    time.sleep(random.uniform(0.4, 0.8))
+                                    time.sleep(random.uniform(0.35, 0.7))
                                     page.mouse.click(s_box["x"] + s_box["width"] / 2, s_box["y"] + s_box["height"] / 2)
                                 else:
                                     send_btn.first.click()
@@ -5288,6 +5941,11 @@ class XBrowserController:
                                 if rl_q1:
                                     return "RATE_LIMITED", rl_q1
                                 return "SUCCESS", "取得ツイートに引用RT完了"
+                            else:
+                                rl_qbtn1 = self.detect_rate_limit_warning(page)
+                                if rl_qbtn1:
+                                    return "RATE_LIMITED", rl_qbtn1
+                                return "FAILED", "引用RT送信ボタン非活性"
                 else:
                     print("   ⚠️ 取得ツイートにリツイートボタンが見つかりません。")
             else:
@@ -5357,26 +6015,34 @@ class XBrowserController:
             else:
                 quote_menu.first.click()
             time.sleep(random.uniform(1.2, 2.0))
-            composer = page.locator('div[data-testid="tweetTextarea_0"]')
+            composer = page.locator('div[data-testid="tweetTextarea_0"], div[role="textbox"][data-testid="tweetTextarea_0"]')
             try:
                 composer.first.wait_for(timeout=6000)
             except Exception:
                 pass
-            if composer.count() > 0:
-                c_box = composer.first.bounding_box()
-                if c_box:
-                    self.bezier_mouse_move(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
-                    page.mouse.click(c_box["x"] + 20, c_box["y"] + c_box["height"] / 2)
-                    time.sleep(0.4)
+            if composer.count() > 0 and composer.first.is_visible():
                 print("   ⌨️ 人間らしいタイピングで引用文面を1文字ずつ入力中...")
-                self.human_type(composer.first, quote_text)
-                time.sleep(random.uniform(1.0, 2.0))
-                send_btn = page.locator('button[data-testid="tweetButton"]')
-                if send_btn.count() > 0:
+                typed_q2, _ = self._prepare_and_type_into_composer(
+                    page, composer.first, quote_text, action_label="引用RT"
+                )
+                if not typed_q2:
+                    rl_qf2 = self.detect_rate_limit_warning(page)
+                    if rl_qf2:
+                        return "RATE_LIMITED", rl_qf2
+                    print("   🚫 引用RT入力欄へのフォーカス維持/DOM反映に失敗したため、ページ遷移/検索欄誤入力を防ぐため中断します。", flush=True)
+                    return "FAILED", "引用RT入力欄フォーカス/反映失敗 (誤爆防止中断)"
+                time.sleep(random.uniform(0.9, 1.7))
+
+                cur_uq2 = str(getattr(page, "url", "") or "").lower()
+                if "/explore" in cur_uq2 or cur_uq2.split("?")[0].rstrip("/").endswith("/search"):
+                    return "FAILED", "引用RT送信前に検索画面へ遷移したため中断"
+
+                send_btn = page.locator('button[data-testid="tweetButton"], button[data-testid="tweetButtonInline"]')
+                if send_btn.count() > 0 and send_btn.first.is_visible() and send_btn.first.is_enabled():
                     s_box = send_btn.first.bounding_box()
                     if s_box:
                         self.bezier_mouse_move(s_box["x"] + s_box["width"] / 2, s_box["y"] + s_box["height"] / 2)
-                        time.sleep(random.uniform(0.4, 0.8))
+                        time.sleep(random.uniform(0.35, 0.7))
                         page.mouse.click(s_box["x"] + s_box["width"] / 2, s_box["y"] + s_box["height"] / 2)
                     else:
                         send_btn.first.click()
@@ -5390,6 +6056,11 @@ class XBrowserController:
                     if rl_q2:
                         return "RATE_LIMITED", rl_q2
                     return "SUCCESS", "引用RT完了"
+                else:
+                    rl_qbtn2 = self.detect_rate_limit_warning(page)
+                    if rl_qbtn2:
+                        return "RATE_LIMITED", rl_qbtn2
+                    return "FAILED", "引用RT送信ボタン非活性"
         rl_qend = self.detect_rate_limit_warning(page)
         if rl_qend:
             return "RATE_LIMITED", rl_qend
@@ -5836,38 +6507,282 @@ class XBrowserController:
                 pass
             time.sleep(random.uniform(0.008, 0.025))
 
-    def input_message_safely(self, composer_locator, text: str):
+    def _resolve_editable_locator(self, page, cand):
+        """ラッパーdivを掴んだ場合でも内部の実際の入力要素(textarea / input / contenteditable / Shadow DOM)へ解決して返す"""
+        if cand is None or page is None:
+            return cand
+        try:
+            resolved = bool(
+                cand.evaluate(
+                    """(node) => {
+                        if (!node) return false;
+                        document.querySelectorAll('[data-xauto-dm-target]').forEach((el) => el.removeAttribute('data-xauto-dm-target'));
+                        const isTrulyEditable = (el) => {
+                            if (!el) return false;
+                            const tag = (el.tagName || '').toLowerCase();
+                            if (tag === 'textarea') return true;
+                            if (tag === 'input') {
+                                const t = (el.getAttribute('type') || 'text').toLowerCase();
+                                return !['button','submit','reset','checkbox','radio','file','hidden','image','search'].includes(t);
+                            }
+                            if (el.isContentEditable) return true;
+                            const ce = (el.getAttribute('contenteditable') || '').toLowerCase();
+                            return ce === 'true' || ce === 'plaintext-only' || ce === '';
+                        };
+                        let target = null;
+                        if (isTrulyEditable(node)) {
+                            target = node;
+                        } else {
+                            const roots = [];
+                            if (node.querySelectorAll) roots.push(node);
+                            if (node.shadowRoot && node.shadowRoot.querySelectorAll) roots.push(node.shadowRoot);
+                            for (const root of roots) {
+                                const inners = root.querySelectorAll('textarea, input, [contenteditable]:not([contenteditable="false"]), [role="textbox"]');
+                                for (const el of inners) {
+                                    if (!isTrulyEditable(el)) continue;
+                                    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                                    if (r && r.width >= 60 && r.height >= 14) {
+                                        target = el;
+                                        break;
+                                    }
+                                }
+                                if (target) break;
+                            }
+                        }
+                        if (!target) return false;
+                        target.setAttribute('data-xauto-dm-target', '1');
+                        return true;
+                    }"""
+                )
+            )
+            if resolved:
+                stamped = page.locator('[data-xauto-dm-target="1"]')
+                if stamped.count() > 0:
+                    return stamped.first
+        except Exception:
+            pass
+        return cand
+
+    def _is_composer_still_focused(self, composer_locator) -> bool:
+        """入力欄に現在もフォーカスが残っているか（検索誤爆/Control+Enter誤送信防止用）を確認"""
+        if composer_locator is None:
+            return False
+        try:
+            return bool(
+                composer_locator.evaluate(
+                    """(node) => {
+                        const curPath = (window.location && window.location.pathname ? window.location.pathname : '').toLowerCase();
+                        if (curPath.includes('/explore') || curPath.startsWith('/search')) return false;
+                        let ae = document.activeElement;
+                        while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) {
+                            ae = ae.shadowRoot.activeElement;
+                        }
+                        return !!(node && ae && ae !== document.body && ae !== document.documentElement && (ae === node || node.contains(ae) || ae.contains(node)));
+                    }"""
+                )
+            )
+        except Exception:
+            return False
+
+    def _prepare_and_type_into_composer(self, page, composer_locator, text: str, action_label: str = "入力欄") -> tuple[bool, object]:
+        """リプライ/引用RT等のコンポーザーを厳密編集ノードへ解決→アクティブ化→短落ち着き待機→verify_focus+1文字プローブ付き入力"""
+        resolved = self._resolve_editable_locator(page, composer_locator)
+        self.activate_window(force=True)
+        time.sleep(0.28)
+        cur_u = str(getattr(page, "url", "") or "").lower()
+        if "/explore" in cur_u or cur_u.split("?")[0].rstrip("/").endswith("/search"):
+            print(f"   ⚠️ [フォーカス診断] {action_label}入力前に検索画面へ遷移済みのため中断 (url={cur_u[:60]})", flush=True)
+            return False, resolved
+        try:
+            c_box = resolved.bounding_box(timeout=3500)
+        except Exception:
+            c_box = None
+        if c_box and c_box.get("width", 0) > 0 and c_box.get("height", 0) > 0:
+            click_x = c_box["x"] + max(20.0, min(c_box["width"] * 0.5, c_box["width"] - 20.0))
+            click_y = c_box["y"] + c_box["height"] / 2
+            self.bezier_mouse_move(click_x, click_y)
+            page.mouse.click(click_x, click_y)
+            time.sleep(0.32)
+        else:
+            try:
+                resolved.click(timeout=3500)
+                time.sleep(0.32)
+            except Exception:
+                pass
+        typed_ok = self.human_type(resolved, text, verify_focus=True)
+        return typed_ok, resolved
+
+    def input_message_safely(self, composer_locator, text: str, verify_focus: bool = True) -> bool:
         """
         Twitter(X)のcontenteditable入力欄 (Draft.js / Lexical) への人間らしいタイピング入力
-        - コピペ（ClipboardEvent / 一括insert_text）を使わず、human_type で1文字ずつ入力
+        - コピペ（ClipboardEvent / 一括insert_text）を使わず、human_type で1文字ずつ挿入
         - 途中送信（誤Enter）を完全防止（改行はShift+Enterで安全に挿入）
         """
         clean_text = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
         if not clean_text:
-            return
-        self.human_type(composer_locator, clean_text)
-        time.sleep(random.uniform(0.4, 0.9))
+            return True
+        ok = self.human_type(composer_locator, clean_text, verify_focus=verify_focus)
+        if ok:
+            time.sleep(random.uniform(0.4, 0.9))
+        return ok
 
-    def human_type(self, locator, text: str):
+    def human_type(self, locator, text: str, verify_focus: bool = False) -> bool:
         """
         人間らしいタイピング:
         - ターゲット要素の自然なクリック＆フォーカス
+        - shortcut誤爆（g+eで/explore、/で検索欄移動など）を防ぐため 1文字ずつの keyboard.insert_text を優先使用
+        - verify_focus=True の場合、入力前1文字目プローブでライブDOM反映を実測し、未反応なら再フォーカス/keyboard.typeへ安全切替、
+          検索欄への誤入力や X ショートカット誤爆（ページ遷移）を防止
         - 1文字ごとの打鍵間隔ゆらぎ + たまに入る呼吸/思考の間
         - 句読点（、。！？）やスペース・改行（Shift+Enter）での自然な小休止
-        - 全角文字/絵文字/特殊記号もコピペせず1文字ずつフォールバック入力
-        - 入力後の文字欠落チェック（欠落時のみ1文字ずつ再入力、コピペ不使用）
+        - 入力後の文字欠落チェック（欠落時のみ別入力方式で1文字ずつ再入力、コピペ不使用）
         """
         clean_text = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
         if not clean_text:
-            return
+            return True
 
         page = self.ensure_page()
-        if locator is not None:
+
+        def _is_search_focused() -> bool:
+            if locator is None:
+                return False
+            try:
+                return bool(
+                    locator.evaluate(
+                        """() => {
+                            let ae = document.activeElement;
+                            while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) {
+                                ae = ae.shadowRoot.activeElement;
+                            }
+                            const p = (window.location && window.location.pathname ? window.location.pathname : '').toLowerCase();
+                            if (p.includes('/explore') || p.startsWith('/search')) return true;
+                            if (!ae || ae === document.body || ae === document.documentElement) return false;
+                            const aeMeta = [
+                                ae.getAttribute ? (ae.getAttribute('data-testid') || '') : '',
+                                ae.getAttribute ? (ae.getAttribute('aria-label') || '') : '',
+                                ae.getAttribute ? (ae.getAttribute('placeholder') || '') : '',
+                                ae.getAttribute ? (ae.getAttribute('name') || '') : '',
+                                ae.getAttribute ? (ae.getAttribute('type') || '') : ''
+                            ].join(' ').toLowerCase();
+                            if (/(search|検索|filter|絞り込|lookup|gif|emoji|絵文字)/i.test(aeMeta)) return true;
+                            return !!(ae.closest && ae.closest('nav, header, [role="search"], form[role="search"], [data-testid*="search" i], [aria-label*="検索"], [aria-label*="Search" i]'));
+                        }"""
+                    )
+                )
+            except Exception:
+                return False
+
+        def _is_locator_focused() -> bool:
+            if locator is None:
+                return True
+            try:
+                return bool(
+                    locator.evaluate(
+                        """(node) => {
+                            const curPath = (window.location && window.location.pathname ? window.location.pathname : '').toLowerCase();
+                            if (curPath.includes('/explore') || curPath.startsWith('/search')) return false;
+                            let ae = document.activeElement;
+                            while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) {
+                                ae = ae.shadowRoot.activeElement;
+                            }
+                            if (!node || !ae) return false;
+                            if (ae === document.body || ae === document.documentElement) return false;
+                            const aeMeta = [
+                                ae.getAttribute ? (ae.getAttribute('data-testid') || '') : '',
+                                ae.getAttribute ? (ae.getAttribute('aria-label') || '') : '',
+                                ae.getAttribute ? (ae.getAttribute('placeholder') || '') : '',
+                                ae.getAttribute ? (ae.getAttribute('name') || '') : '',
+                                ae.getAttribute ? (ae.getAttribute('type') || '') : ''
+                            ].join(' ').toLowerCase();
+                            if (/(search|検索|filter|絞り込|lookup|gif|emoji|絵文字)/i.test(aeMeta)) return false;
+                            if (ae.closest && ae.closest('nav, header, [role="search"], form[role="search"], [data-testid*="search" i], [aria-label*="検索"], [aria-label*="Search" i]')) return false;
+                            const tag = (ae.tagName || '').toLowerCase();
+                            const inpType = (ae.getAttribute ? (ae.getAttribute('type') || 'text') : 'text').toLowerCase();
+                            const isInpText = (tag === 'input') && !['button','submit','reset','checkbox','radio','file','hidden','image','search'].includes(inpType);
+                            const ceAttr = ae.getAttribute ? (ae.getAttribute('contenteditable') || '').toLowerCase() : '';
+                            const isEditable = (tag === 'textarea') || isInpText || !!ae.isContentEditable || ceAttr === 'true' || ceAttr === 'plaintext-only';
+                            if (!isEditable) return false;
+                            if (ae === node || node.contains(ae) || ae.contains(node)) return true;
+                            if (node.getBoundingClientRect && ae.getBoundingClientRect) {
+                                const nr = node.getBoundingClientRect();
+                                const ar = ae.getBoundingClientRect();
+                                if (Math.abs(nr.top - ar.top) < 80 && Math.abs(nr.left - ar.left) < 120) {
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }"""
+                    )
+                )
+            except Exception:
+                return False
+
+        def _focus_diag_str() -> str:
+            if locator is None:
+                return ""
+            try:
+                return str(
+                    locator.evaluate(
+                        """(node) => {
+                            let ae = document.activeElement;
+                            while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) {
+                                ae = ae.shadowRoot.activeElement;
+                            }
+                            const aeTag = ae ? (ae.tagName || '') : 'none';
+                            const aePh = ae && ae.getAttribute ? (ae.getAttribute('placeholder') || ae.getAttribute('aria-label') || ae.getAttribute('data-testid') || '') : '';
+                            const aeCe = ae ? (ae.isContentEditable ? 'ce' : '') : '';
+                            const nTag = node ? (node.tagName || '') : 'none';
+                            const nPh = node && node.getAttribute ? (node.getAttribute('placeholder') || node.getAttribute('aria-label') || node.getAttribute('data-testid') || '') : '';
+                            return `hasFocus=${document.hasFocus()} path=${window.location.pathname} target=${nTag}[${nPh.slice(0, 20)}] active=${aeTag}${aeCe}[${aePh.slice(0, 20)}]`;
+                        }"""
+                    )
+                )
+            except Exception:
+                return ""
+
+        def _read_target_text():
+            if locator is None:
+                return None
+            try:
+                val = locator.evaluate(
+                    """(node) => {
+                        if (!node) return '';
+                        const readEl = (el) => {
+                            if (!el) return '';
+                            if (typeof el.value === 'string') return el.value;
+                            return (el.innerText || el.textContent || '');
+                        };
+                        let v = readEl(node);
+                        if (!v && node.querySelector) {
+                            const inp = node.querySelector('textarea, input:not([type="hidden"]), [contenteditable]:not([contenteditable="false"])');
+                            if (inp) v = readEl(inp);
+                        }
+                        return v || '';
+                    }"""
+                )
+                return val if isinstance(val, str) else None
+            except Exception:
+                return None
+
+        def _did_text_grow(before_s, after_s) -> bool:
+            if before_s is None or after_s is None:
+                return True
+            b_len = len(before_s.replace("\r", "").replace("\n", ""))
+            a_len = len(after_s.replace("\r", "").replace("\n", ""))
+            return a_len > b_len
+
+        def _focus_target_once():
+            if locator is None:
+                return
+            try:
+                locator.scroll_into_view_if_needed(timeout=2000)
+            except Exception:
+                pass
             focused = False
             try:
                 box = locator.bounding_box()
                 if box and box.get("width", 0) > 0 and box.get("height", 0) > 0:
-                    tx = box["x"] + min(28.0, box["width"] * 0.35) + random.uniform(-4.0, 4.0)
+                    tx = box["x"] + max(20.0, min(box["width"] * 0.5, box["width"] - 20.0)) + random.uniform(-4.0, 4.0)
                     ty = box["y"] + box["height"] / 2 + random.uniform(-3.0, 3.0)
                     self.bezier_mouse_move(tx, ty)
                     time.sleep(random.uniform(0.08, 0.2))
@@ -5878,44 +6793,129 @@ class XBrowserController:
             try:
                 if not focused:
                     locator.click(force=True, timeout=3000)
-                locator.focus()
-                time.sleep(random.uniform(0.12, 0.28))
+                did_inner = False
+                try:
+                    did_inner = bool(
+                        locator.evaluate(
+                            """(el) => {
+                                if (!el) return false;
+                                const isEd = (x) => {
+                                    if (!x) return false;
+                                    const t = (x.tagName || '').toLowerCase();
+                                    if (t === 'textarea' || t === 'input') return true;
+                                    if (x.isContentEditable) return true;
+                                    const ce = (x.getAttribute && x.getAttribute('contenteditable') || '').toLowerCase();
+                                    return ce === 'true' || ce === 'plaintext-only' || ce === '';
+                                };
+                                let inner = isEd(el)
+                                    ? el
+                                    : (el.querySelector ? el.querySelector('textarea, input:not([type="hidden"]), [contenteditable]:not([contenteditable="false"])') : null);
+                                if (!inner && el.shadowRoot) {
+                                    inner = el.shadowRoot.querySelector('textarea, input:not([type="hidden"]), [contenteditable]:not([contenteditable="false"])');
+                                }
+                                if (!inner) inner = el;
+                                try {
+                                    window.focus();
+                                    if (typeof inner.click === 'function') inner.click();
+                                    if (typeof inner.focus === 'function') {
+                                        inner.focus({ preventScroll: true });
+                                        return true;
+                                    }
+                                } catch (e) {}
+                                return false;
+                            }"""
+                        )
+                    )
+                except Exception:
+                    did_inner = False
+                if not did_inner:
+                    locator.focus()
+                time.sleep(random.uniform(0.12, 0.25))
             except Exception:
                 pass
 
-        def _type_chars_humanly(chars: str, use_insert_text: bool = False):
+        if locator is not None:
+            if verify_focus:
+                self.activate_window(force=True)
+            _focus_target_once()
+            if verify_focus and not _is_locator_focused():
+                if _is_search_focused():
+                    print(f"   ⚠️ [フォーカス診断] 検索欄フォーカスのため中止 ({_focus_diag_str()})", flush=True)
+                    return False
+                self.activate_window(force=True)
+                time.sleep(0.35)
+                try:
+                    locator.click(force=True, timeout=3000)
+                except Exception:
+                    pass
+                _focus_target_once()
+                if not _is_locator_focused():
+                    diag = _focus_diag_str()
+                    if diag:
+                        print(f"   ⚠️ [フォーカス診断] {diag}", flush=True)
+                    return False
+
+        def _send_single_char(ch: str, use_insert_text: bool = True) -> bool:
+            typed_ok = False
+            if use_insert_text:
+                try:
+                    page.keyboard.insert_text(ch)
+                    typed_ok = True
+                except Exception:
+                    typed_ok = False
+            if not typed_ok:
+                try:
+                    page.keyboard.type(ch)
+                    typed_ok = True
+                except Exception:
+                    typed_ok = False
+            if not typed_ok and not use_insert_text:
+                try:
+                    page.keyboard.insert_text(ch)
+                    typed_ok = True
+                except Exception:
+                    typed_ok = False
+            return typed_ok
+
+        def _type_chars_humanly(chars: str, use_insert_text: bool = True) -> bool:
+            if not chars:
+                return True
             burst_speed = random.uniform(0.85, 1.2)
             chars_since_pause = 0
+            chars_since_focus_check = 0
             next_pause_at = random.randint(12, 26)
 
             for ch in chars:
+                if verify_focus and (ord(ch) < 128 or chars_since_focus_check >= 4):
+                    cur_u_chk = str(getattr(page, "url", "") or "").lower()
+                    if "/explore" in cur_u_chk or cur_u_chk.split("?")[0].rstrip("/").endswith("/search"):
+                        print(f"   ⚠️ [フォーカス診断] 検索画面へ遷移を検知したためタイピング即中断 (url={cur_u_chk[:60]})", flush=True)
+                        return False
+                    if not _is_locator_focused():
+                        if _is_search_focused():
+                            print(f"   ⚠️ [フォーカス診断] 検索欄へフォーカス移動のため即中断 ({_focus_diag_str()})", flush=True)
+                            return False
+                        self.activate_window(force=True)
+                        _focus_target_once()
+                        if not _is_locator_focused():
+                            diag = _focus_diag_str()
+                            if diag:
+                                print(f"   ⚠️ [フォーカス診断] 入力中フォーカス喪失 ({diag})", flush=True)
+                            return False
+                    chars_since_focus_check = 0
+
                 if ch == "\n":
-                    # DM欄などで単なるEnterは途中送信になるため、必ずShift+Enterで改行
+                    # DM/リプライ欄などで単なるEnterは途中送信になるため、必ずShift+Enterで改行
                     page.keyboard.press("Shift+Enter")
                     time.sleep(random.uniform(0.32, 0.65))
                     chars_since_pause = 0
+                    chars_since_focus_check = 0
                     continue
 
-                typed_ok = False
-                if use_insert_text:
-                    try:
-                        page.keyboard.insert_text(ch)
-                        typed_ok = True
-                    except Exception:
-                        typed_ok = False
-                if not typed_ok:
-                    try:
-                        page.keyboard.type(ch)
-                        typed_ok = True
-                    except Exception:
-                        typed_ok = False
-                if not typed_ok:
-                    try:
-                        page.keyboard.insert_text(ch)
-                    except Exception:
-                        pass
+                _send_single_char(ch, use_insert_text=use_insert_text)
 
                 chars_since_pause += 1
+                chars_since_focus_check += 1
                 if ch in ["、", ",", "，"]:
                     time.sleep(random.uniform(0.20, 0.42))
                 elif ch in ["。", ".", "!", "?", "！", "？"]:
@@ -5931,22 +6931,91 @@ class XBrowserController:
                         next_pause_at = random.randint(12, 28)
                         burst_speed = random.uniform(0.82, 1.25)
                     time.sleep(delay)
+            return True
 
-        _type_chars_humanly(clean_text, use_insert_text=False)
+        # 入力方式はXショートカット(/ や g+e)誤爆しない 1文字ずつ insert_text を標準とし、
+        # verify_focus=True 時は1文字目プローブでライブDOM反映を検証した上で残り文字へ進む
+        preferred_insert_text = True
+        chars_to_type = clean_text
 
-        # Draft.js / Lexical 等で1文字打ちが欠落した場合の救済（コピペではなく1文字ずつ再入力）
+        if verify_focus and locator is not None:
+            first_ch = clean_text[0]
+            before_probe = _read_target_text()
+            if before_probe is not None:
+                cur_u_probe = str(getattr(page, "url", "") or "").lower()
+                if "/explore" in cur_u_probe or cur_u_probe.split("?")[0].rstrip("/").endswith("/search"):
+                    print(f"   ⚠️ [フォーカス診断] プローブ前に検索画面へ遷移済みのため中断 (url={cur_u_probe[:60]})", flush=True)
+                    return False
+
+                _send_single_char(first_ch, use_insert_text=True)
+                time.sleep(random.uniform(0.10, 0.16))
+                after_probe = _read_target_text()
+
+                if not _did_text_grow(before_probe, after_probe):
+                    # ウィンドウ/Reactフォーカス未定着の可能性を考慮し短待機後に1回だけ再フォーカス＋再プローブ
+                    time.sleep(0.40)
+                    after_wait = _read_target_text()
+                    if not _did_text_grow(before_probe, after_wait):
+                        cur_u_retry = str(getattr(page, "url", "") or "").lower()
+                        if "/explore" in cur_u_retry or cur_u_retry.split("?")[0].rstrip("/").endswith("/search") or _is_search_focused():
+                            print(f"   ⚠️ [フォーカス診断] プローブ中に検索欄/検索画面を検知したため中断 ({_focus_diag_str()})", flush=True)
+                            return False
+                        self.activate_window(force=True)
+                        _focus_target_once()
+                        if not _is_locator_focused():
+                            print(f"   ⚠️ [フォーカス診断] 再プローブ前フォーカス喪失 ({_focus_diag_str()})", flush=True)
+                            return False
+
+                        _send_single_char(first_ch, use_insert_text=True)
+                        time.sleep(0.15)
+                        after_retry = _read_target_text()
+                        if not _did_text_grow(before_probe, after_retry):
+                            # Legacy Draft.js 等で CDP insertText を無視する場合は、厳密フォーカス確認済み下でのみ keyboard.type を1回試す
+                            if _is_search_focused() or not _is_locator_focused():
+                                print(f"   ⚠️ [フォーカス診断] フォーカス非保持のためtype切替を中止 ({_focus_diag_str()})", flush=True)
+                                return False
+                            try:
+                                page.keyboard.type(first_ch)
+                            except Exception:
+                                pass
+                            time.sleep(0.15)
+                            after_type = _read_target_text()
+                            if _did_text_grow(before_probe, after_type):
+                                preferred_insert_text = False
+                                print("   🔄 [入力方式自動最適化] 1文字目プローブで keyboard.type 反映を確認したため継続入力します。", flush=True)
+                            else:
+                                print(f"   ⚠️ [フォーカス診断] 1文字目テスト入力がDOMへ反映されないため中断 ({_focus_diag_str()})", flush=True)
+                                return False
+
+                chars_to_type = clean_text[1:]
+                if chars_to_type:
+                    time.sleep(random.uniform(0.05, 0.14))
+
+        if not _type_chars_humanly(chars_to_type, use_insert_text=preferred_insert_text):
+            return False
+
+        # Draft.js / Lexical 等で文字欠落した場合の救済（コピペではなく1文字ずつ別入力方式で再入力）
         expected_non_nl = len(clean_text.replace("\n", ""))
         if expected_non_nl >= 4:
-            try:
-                cur_val = page.evaluate(
-                    "() => { const el = document.activeElement; if (!el) return ''; "
-                    "return (typeof el.value === 'string') ? el.value : (el.innerText || el.textContent || ''); }"
-                )
-            except Exception:
-                cur_val = None
+            cur_val = _read_target_text()
+            if not isinstance(cur_val, str) or not cur_val.strip():
+                try:
+                    cur_val = page.evaluate(
+                        "() => { const el = document.activeElement; if (!el) return ''; "
+                        "return (typeof el.value === 'string') ? el.value : (el.innerText || el.textContent || ''); }"
+                    )
+                except Exception:
+                    cur_val = None
             if isinstance(cur_val, str):
                 cur_non_nl = len(cur_val.replace("\n", "").replace("\r", "").strip())
                 if cur_non_nl < expected_non_nl * 0.7:
+                    if verify_focus and not _is_locator_focused():
+                        if _is_search_focused():
+                            return False
+                        self.activate_window(force=True)
+                        _focus_target_once()
+                        if not _is_locator_focused():
+                            return False
                     try:
                         page.keyboard.press("Control+A")
                         time.sleep(0.08)
@@ -5954,7 +7023,9 @@ class XBrowserController:
                         time.sleep(0.15)
                     except Exception:
                         pass
-                    _type_chars_humanly(clean_text, use_insert_text=True)
+                    if not _type_chars_humanly(clean_text, use_insert_text=not preferred_insert_text):
+                        return False
+        return True
 
     def _wait_for_page_render_or_reload(
         self,
@@ -6137,6 +7208,7 @@ class XBrowserController:
         """
         import urllib.parse
         page = self.ensure_page()
+        self.activate_window()
         clean_kw = str(keyword or "").strip()
         encoded_kw = urllib.parse.quote(clean_kw)
         is_latest = search_type in ["最新", "live", "Live"]
@@ -6440,6 +7512,7 @@ class XBrowserController:
         - out_parent_candidates が渡された場合: ホップ用の親ポストURL候補（DBスキップ済み含む）を順序付きで追記
         """
         page = self.ensure_page()
+        self.activate_window()
         self.last_unavailable_reason = ""
         print(f"💬 リプライURLへアクセス中: {replies_url}")
         try:
@@ -6780,6 +7853,7 @@ class XBrowserController:
         メインカラム上のユーザーセルのみを上から順に抽出
         """
         page = self.ensure_page()
+        self.activate_window()
         print(f"👥 フォロー一覧URLへアクセス中: {follow_url}")
         try:
             page.goto(follow_url, timeout=35000, wait_until="domcontentloaded")
@@ -7038,6 +8112,7 @@ class XBrowserController:
         HOMEタイムライン (おすすめ / フォロー中) からターゲットをスクロール収集
         """
         page = self.ensure_page()
+        self.activate_window()
         is_following = any(k in str(tab_type or "").lower() for k in ["フォロー中", "following"])
         tab_label = "HOMEフォロー中" if is_following else "HOMEおすすめ"
         target_tab_texts = ["フォロー中", "Following"] if is_following else ["おすすめ", "For you"]
@@ -7110,6 +8185,7 @@ class XBrowserController:
         import re
         import urllib.parse
         page = self.ensure_page()
+        self.activate_window()
         t_raw = str(tab_type or "").strip()
         t_lower = t_raw.lower()
         is_for_you = any(k in t_lower for k in ["話題", "for_you", "for you", "foryou"])
@@ -7436,6 +8512,10 @@ class XBrowserController:
                         cleanup_profile_cache(self.user_data_dir)
                     except Exception:
                         pass
+                try:
+                    sanitize_chrome_profile_exit_state(self.user_data_dir)
+                except Exception:
+                    pass
 
     def restart_browser(self):
         """ブラウザウィンドウを一度安全に閉じて、再起動（Cookie/ログインセッション完全維持）"""

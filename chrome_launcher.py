@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import traceback
+import json
 
 # Windows CP932 / Emoji UnicodeEncodeError 対策
 if sys.platform == "win32":
@@ -164,6 +165,41 @@ def _cleanup_profile_before_launch(profile_dir: str):
         except Exception:
             pass
 
+    pref_candidates = [
+        os.path.join(profile_dir, "Preferences"),
+        os.path.join(profile_dir, "Default", "Preferences"),
+    ]
+    try:
+        for entry in os.listdir(profile_dir):
+            if entry.startswith("Profile "):
+                pref_candidates.append(os.path.join(profile_dir, entry, "Preferences"))
+    except Exception:
+        pass
+    for pref_path in pref_candidates:
+        if not os.path.isfile(pref_path):
+            continue
+        try:
+            with open(pref_path, "r", encoding="utf-8", errors="ignore") as f:
+                raw_txt = f.read()
+            if not raw_txt.strip():
+                continue
+            data = json.loads(raw_txt)
+            if not isinstance(data, dict):
+                continue
+            prof_obj = data.get("profile")
+            if not isinstance(prof_obj, dict):
+                prof_obj = {}
+                data["profile"] = prof_obj
+            if prof_obj.get("exit_type") != "Normal" or prof_obj.get("exited_cleanly") is not True:
+                prof_obj["exit_type"] = "Normal"
+                prof_obj["exited_cleanly"] = True
+                tmp_path = f"{pref_path}.tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+                os.replace(tmp_path, pref_path)
+        except Exception:
+            pass
+
 
 def _has_saved_cookies(profile_dir: str) -> bool:
     cookie_candidates = [
@@ -203,6 +239,9 @@ def launch_chrome_profile(profile_name: str):
     cmd = [
         chrome_exe,
         f"--user-data-dir={profile_dir}",
+        "--hide-crash-restore-bubble",
+        "--disable-session-crashed-bubble",
+        "--no-first-run",
     ]
 
     try:

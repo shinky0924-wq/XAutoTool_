@@ -754,6 +754,55 @@ class DatabaseManager:
         except Exception:
             return False
 
+    def get_meta_json(self, key: str, default=None):
+        raw = self.get_meta(key, "")
+        if not raw:
+            return default
+        try:
+            return json.loads(raw)
+        except Exception:
+            return default
+
+    def set_meta_json(self, key: str, value) -> bool:
+        try:
+            return self.set_meta(key, json.dumps(value, ensure_ascii=False))
+        except Exception:
+            return False
+
+    def get_meta_history_list(self, key: str) -> list[str]:
+        val = self.get_meta_json(key, default=[])
+        if not isinstance(val, list):
+            return []
+        return [str(x).strip() for x in val if x is not None and str(x).strip()]
+
+    def record_meta_history_item(self, key: str, item_val: str, max_len: int = 120, max_items: int = None) -> bool:
+        """URL・検索キーワード・トピック等の使用履歴をLRU順序（古い順→最新が末尾）で永続記録"""
+        eff_max = int(max_items) if max_items is not None else int(max_len or 120)
+        clean_v = str(item_val or "").strip()
+        if not key or not clean_v:
+            return False
+        norm_v = clean_v.rstrip("/").lower()
+        cur = self.get_meta_history_list(key)
+        filtered = [x for x in cur if str(x).strip().rstrip("/").lower() != norm_v]
+        filtered.append(clean_v)
+        if eff_max > 0 and len(filtered) > eff_max:
+            filtered = filtered[-eff_max:]
+        return self.set_meta_json(key, filtered)
+
+    def clear_cursor_meta(self) -> int:
+        """URL・検索キーワード・親ホップ・テンプレートの巡回カーソル履歴をリセット"""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "DELETE FROM db_meta WHERE key LIKE 'last_used_%' OR key LIKE 'used_queue_%' OR key LIKE 'history_%' OR key LIKE 'url_reply_hop_state_%'"
+                )
+                cnt = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
+                conn.commit()
+                return cnt
+        except Exception:
+            return 0
+
     @staticmethod
     def list_account_dbs(base_dir: str) -> list[str]:
         """dbフォルダ内の全アカウントDBファイル一覧を取得"""
@@ -1147,6 +1196,83 @@ class DatabaseManager:
                 })
             return out
 
+    def fetch_pending_auto_delete_summary(self, limit: int = 50) -> list[dict]:
+        """待機中(PENDING)の自動削除・解除対象を削除予定時刻の早い順に取得"""
+        rows_out = []
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT id, action_type, target_key, target_screen_name, target_url, own_post_url,
+                       executed_at, delete_after_seconds, scheduled_delete_at, attempts
+                FROM auto_delete_queue
+                WHERE status = 'PENDING'
+                ORDER BY scheduled_delete_at ASC, id ASC
+                LIMIT ?
+                """,
+                (max(1, int(limit or 50)),),
+            )
+            for r in cursor.fetchall():
+                rows_out.append({
+                    "id": r[0],
+                    "action_type": r[1],
+                    "target_key": r[2],
+                    "target_screen_name": r[3],
+                    "target_url": r[4],
+                    "own_post_url": r[5],
+                    "executed_at": float(r[6] or 0.0),
+                    "delete_after_seconds": float(r[7] or 0.0),
+                    "scheduled_delete_at": float(r[8] or 0.0),
+                    "attempts": int(r[9] or 0),
+                })
+        return rows_out
+
+    def reset_pending_auto_delete_waits(self, now_ts: float = None, action_type: str = "") -> int:
+        """待機中(PENDING)の削除対象自体は保持したまま、削除待機時間だけを0秒（即時期限到来）へリセット"""
+        now = float(now_ts) if now_ts is not None else time.time()
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            if action_type:
+                act = normalize_action_type(action_type)
+                cursor.execute(
+                    """
+                    UPDATE auto_delete_queue
+                    SET delete_after_seconds = 0, scheduled_delete_at = ?
+                    WHERE status = 'PENDING' AND action_type = ?
+                    """,
+                    (now, act),
+                )
+            else:
+                cursor.execute(
+                    """
+                    UPDATE auto_delete_queue
+                    SET delete_after_seconds = 0, scheduled_delete_at = ?
+                    WHERE status = 'PENDING'
+                    """,
+                    (now,),
+                )
+            cnt = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
+            conn.commit()
+            return cnt
+
+    def clear_pending_auto_delete_targets(self, action_type: str = "") -> int:
+        """待機中(PENDING)の自動削除・解除対象キューをキャンセル（対象クリア）する"""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            if action_type:
+                act = normalize_action_type(action_type)
+                cursor.execute(
+                    "UPDATE auto_delete_queue SET status = 'CANCELLED', last_error = '手動リセット取消' WHERE status = 'PENDING' AND action_type = ?",
+                    (act,),
+                )
+            else:
+                cursor.execute(
+                    "UPDATE auto_delete_queue SET status = 'CANCELLED', last_error = '手動リセット取消' WHERE status = 'PENDING'"
+                )
+            cnt = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
+            conn.commit()
+            return cnt
+
 
 def load_launcher_prefs(base_dir: str) -> dict:
     """GUIランチャーのユーザー設定（低スペPC超軽量モード・検知対策トグル等）を読込"""
@@ -1159,6 +1285,8 @@ def load_launcher_prefs(base_dir: str) -> dict:
         "simultaneous_guard": True,
         "startup_warmup_mode": "always",
         "stealth_env_guard": True,
+        "auto_recover_enabled": True,
+        "freeze_timeout_sec": 300,
     }
     if os.path.exists(pref_file):
         try:
@@ -1346,3 +1474,259 @@ class AccountHealthManager:
             return cleared
 
 
+_RUNTIME_STATE_LOCK = threading.Lock()
+RUNTIME_RECOVERY_FILENAME = "runtime_recovery_state.json"
+WATCHDOG_HEARTBEAT_FILENAME = "watchdog_heartbeat.json"
+
+
+def _atomic_write_json(target_path: str, payload: dict) -> bool:
+    try:
+        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+        tmp_path = f"{target_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, target_path)
+        return True
+    except Exception:
+        return False
+
+
+def _safe_read_json(target_path: str) -> dict:
+    if not target_path or not os.path.isfile(target_path):
+        return {}
+    try:
+        with open(target_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_runtime_recovery_state(base_dir: str) -> dict:
+    """途中再開用の実行状態チェックポイント (account_ready_times / resume_cursors / active_account_id 等) を読込"""
+    db_dir = get_db_dir(base_dir)
+    path = os.path.join(db_dir, RUNTIME_RECOVERY_FILENAME)
+    with _RUNTIME_STATE_LOCK:
+        return _safe_read_json(path)
+
+
+def save_runtime_recovery_state(base_dir: str, state: dict, reset_guard_ts: float = None) -> bool:
+    """
+    途中再開用の実行状態チェックポイントを原子的書き込みで保存。
+    reset_guard_ts が指定されている場合、GUI側で待機時間リセット(wait_reset_at > reset_guard_ts)が
+    直前に実行されていたら古いメモリ上の待機時間で上書きしないよう保護する。
+    """
+    if not isinstance(state, dict):
+        return False
+    db_dir = get_db_dir(base_dir)
+    path = os.path.join(db_dir, RUNTIME_RECOVERY_FILENAME)
+    with _RUNTIME_STATE_LOCK:
+        cur = _safe_read_json(path)
+        payload = dict(state)
+        disk_wait_reset_at = float(cur.get("wait_reset_at") or 0.0)
+        disk_del_reset_at = float(cur.get("delete_wait_reset_at") or 0.0)
+        if disk_wait_reset_at > float(payload.get("wait_reset_at") or 0.0):
+            payload["wait_reset_at"] = disk_wait_reset_at
+        if disk_del_reset_at > float(payload.get("delete_wait_reset_at") or 0.0):
+            payload["delete_wait_reset_at"] = disk_del_reset_at
+        if reset_guard_ts is not None and disk_wait_reset_at > float(reset_guard_ts):
+            payload["account_ready_times"] = cur.get("account_ready_times", {})
+            payload["pending_waits"] = cur.get("pending_waits", {})
+        payload["updated_at"] = time.time()
+        return _atomic_write_json(path, payload)
+
+
+def mark_runtime_clean_stop(base_dir: str, clear_cursors: bool = False) -> bool:
+    """
+    ユーザーの手動停止・アプリ終了時に clean_stopped=True を記録。
+    デフォルトでは clear_cursors=False とし、再起動後も各待機時間・途中位置・URL/検索状態を確実に引き継ぐ。
+    """
+    db_dir = get_db_dir(base_dir)
+    path = os.path.join(db_dir, RUNTIME_RECOVERY_FILENAME)
+    with _RUNTIME_STATE_LOCK:
+        cur = _safe_read_json(path)
+        cur["clean_stopped"] = True
+        if clear_cursors:
+            cur["active_account_id"] = ""
+            cur["resume_cursors"] = {}
+            cur["mode_progress"] = {}
+        cur["updated_at"] = time.time()
+        return _atomic_write_json(path, cur)
+
+
+def reset_wait_times_state(
+    base_dir: str,
+    reset_account_waits: bool = True,
+    reset_delete_waits: bool = True,
+    reset_cursors: bool = False,
+    reset_health_pauses: bool = False,
+    clear_delete_targets: bool = False,
+) -> dict:
+    """
+    GUIまたは運用側から「待機時間リセット」を実行し、保存済みの待機タイマーや削除待機を即時リセットする。
+    """
+    now_ts = time.time()
+    db_dir = get_db_dir(base_dir)
+    path = os.path.join(db_dir, RUNTIME_RECOVERY_FILENAME)
+    cleared_acc_waits = 0
+    cleared_pending_waits = 0
+    reset_del_waits = 0
+    cleared_del_targets = 0
+    cleared_cursor_meta = 0
+    cleared_pauses = 0
+
+    with _RUNTIME_STATE_LOCK:
+        cur = _safe_read_json(path)
+        if reset_account_waits:
+            raw_ready = cur.get("account_ready_times") or {}
+            if isinstance(raw_ready, dict):
+                cleared_acc_waits = sum(1 for v in raw_ready.values() if isinstance(v, (int, float)) and float(v) > now_ts)
+            raw_pw = cur.get("pending_waits") or {}
+            if isinstance(raw_pw, dict):
+                cleared_pending_waits = sum(1 for v in raw_pw.values() if isinstance(v, dict) and float(v.get("wake_at") or 0.0) > now_ts)
+            cur["account_ready_times"] = {}
+            cur["pending_waits"] = {}
+            mp = cur.get("mode_progress") or {}
+            if isinstance(mp, dict):
+                for _acc_k, prog in mp.items():
+                    if isinstance(prog, dict):
+                        prog["batch_cooldown_pending"] = None
+                        prog["skip_wait_pending"] = None
+                        prog["target_wait_pending"] = False
+            cur["wait_reset_at"] = now_ts
+
+        if reset_delete_waits:
+            cur["delete_wait_reset_at"] = now_ts
+
+        if reset_cursors:
+            cur["cycle_count"] = 0
+            cur["active_account_id"] = ""
+            cur["resume_cursors"] = {}
+            cur["mode_progress"] = {}
+
+        cur["updated_at"] = now_ts
+        _atomic_write_json(path, cur)
+
+    if reset_delete_waits or reset_cursors or clear_delete_targets:
+        for db_path in DatabaseManager.list_account_dbs(base_dir):
+            try:
+                mgr = DatabaseManager(db_path)
+                if clear_delete_targets:
+                    cleared_del_targets += mgr.clear_pending_auto_delete_targets()
+                elif reset_delete_waits:
+                    reset_del_waits += mgr.reset_pending_auto_delete_waits(now_ts=now_ts)
+                if reset_cursors:
+                    cleared_cursor_meta += mgr.clear_cursor_meta()
+            except Exception:
+                pass
+
+    if reset_health_pauses:
+        try:
+            cleared_pauses = AccountHealthManager(base_dir).clear_all_pauses()
+        except Exception:
+            cleared_pauses = 0
+
+    return {
+        "wait_reset_at": now_ts,
+        "cleared_account_waits": cleared_acc_waits,
+        "cleared_pending_waits": cleared_pending_waits,
+        "reset_delete_waits": reset_del_waits,
+        "cleared_delete_targets": cleared_del_targets,
+        "cleared_cursors": bool(reset_cursors),
+        "cleared_cursor_meta": cleared_cursor_meta,
+        "cleared_pauses": cleared_pauses,
+    }
+
+
+def get_wait_status_summary(base_dir: str) -> dict:
+    """現在ディスク上に保持されている各待機時間・削除待機・再開位置のサマリーを返す"""
+    now_ts = time.time()
+    rec = load_runtime_recovery_state(base_dir)
+    ready_map = rec.get("account_ready_times") or {}
+    pw_map = rec.get("pending_waits") or {}
+    resume_cursors = rec.get("resume_cursors") or {}
+    mode_progress = rec.get("mode_progress") or {}
+
+    active_ready = {}
+    if isinstance(ready_map, dict):
+        for k, v in ready_map.items():
+            if isinstance(v, (int, float)) and float(v) > now_ts:
+                active_ready[str(k)] = float(v) - now_ts
+
+    active_pending_waits = {}
+    if isinstance(pw_map, dict):
+        for k, v in pw_map.items():
+            if isinstance(v, dict) and float(v.get("wake_at") or 0.0) > now_ts:
+                active_pending_waits[str(k)] = {
+                    "remaining_sec": float(v["wake_at"]) - now_ts,
+                    "wait_kind": str(v.get("wait_kind") or "待機"),
+                }
+
+    del_total = 0
+    del_due = 0
+    del_waiting = 0
+    earliest_del_rem = None
+    next_del_sample = ""
+    for db_path in DatabaseManager.list_account_dbs(base_dir):
+        try:
+            mgr = DatabaseManager(db_path)
+            pend = mgr.fetch_pending_auto_delete_summary(limit=200)
+            for row in pend:
+                del_total += 1
+                sched = float(row.get("scheduled_delete_at") or 0.0)
+                rem = sched - now_ts
+                if rem <= 0:
+                    del_due += 1
+                else:
+                    del_waiting += 1
+                    if earliest_del_rem is None or rem < earliest_del_rem:
+                        earliest_del_rem = rem
+                        next_del_sample = f"{row.get('action_type', '')}:@{row.get('target_screen_name', '')}"
+        except Exception:
+            pass
+
+    paused_accounts = 0
+    try:
+        hm = AccountHealthManager(base_dir)
+        for _k, info in (hm.get_all_health() or {}).items():
+            if isinstance(info, dict) and float(info.get("paused_until") or 0.0) > now_ts:
+                paused_accounts += 1
+    except Exception:
+        pass
+
+    return {
+        "cycle_count": int(rec.get("cycle_count") or 0),
+        "active_account_waits": active_ready,
+        "active_pending_waits": active_pending_waits,
+        "delete_pending_total": del_total,
+        "delete_due_now": del_due,
+        "delete_waiting": del_waiting,
+        "earliest_delete_remaining_sec": earliest_del_rem,
+        "next_delete_sample": next_del_sample,
+        "resume_cursor_count": len(resume_cursors) if isinstance(resume_cursors, dict) else 0,
+        "mode_progress_count": len(mode_progress) if isinstance(mode_progress, dict) else 0,
+        "paused_accounts": paused_accounts,
+    }
+
+
+def write_watchdog_heartbeat(base_dir: str, activity_ts: float, mode: str = "running", stage: str = "", pid: int = 0) -> bool:
+    """子プロセス生存・処理進行タイムスタンプを記録（ウォッチドッグがフリーズ vs 正常待機を識別するため）"""
+    db_dir = get_db_dir(base_dir)
+    path = os.path.join(db_dir, WATCHDOG_HEARTBEAT_FILENAME)
+    payload = {
+        "pid": int(pid or os.getpid()),
+        "activity_ts": float(activity_ts or time.time()),
+        "written_ts": time.time(),
+        "mode": str(mode or "running"),
+        "stage": str(stage or "")[:80],
+    }
+    with _RUNTIME_STATE_LOCK:
+        return _atomic_write_json(path, payload)
+
+
+def read_watchdog_heartbeat(base_dir: str) -> dict:
+    """最新のウォッチドッグハートビートを読込"""
+    db_dir = get_db_dir(base_dir)
+    path = os.path.join(db_dir, WATCHDOG_HEARTBEAT_FILENAME)
+    with _RUNTIME_STATE_LOCK:
+        return _safe_read_json(path)

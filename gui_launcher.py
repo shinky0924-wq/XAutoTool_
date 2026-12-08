@@ -270,12 +270,22 @@ try:
         AccountHealthManager,
         load_launcher_prefs,
         save_launcher_prefs,
+        read_watchdog_heartbeat,
+        mark_runtime_clean_stop,
+        load_runtime_recovery_state,
+        reset_wait_times_state,
+        get_wait_status_summary,
     )
 except Exception:
     DatabaseManager = None
     AccountHealthManager = None
     load_launcher_prefs = None
     save_launcher_prefs = None
+    read_watchdog_heartbeat = None
+    mark_runtime_clean_stop = None
+    load_runtime_recovery_state = None
+    reset_wait_times_state = None
+    get_wait_status_summary = None
 
 try:
     from config_manager import (
@@ -557,6 +567,20 @@ class AppLauncherGUI:
         )
         self.btn_build_dist.pack(side=tk.LEFT, padx=3)
 
+        self.btn_reset_waits = tk.Button(
+            row2,
+            text="⏱️ 待機時間リセット",
+            font=("Meiryo", 8, "bold"),
+            bg="#EA580C",
+            fg="white",
+            padx=10,
+            pady=4,
+            relief=tk.FLAT,
+            cursor="hand2",
+            command=self._reset_wait_times_dialog
+        )
+        self.btn_reset_waits.pack(side=tk.RIGHT, padx=3)
+
         # 3段目: 別PC / VPS アカウント引っ越しバー (画面幅内に確実に両方表示)
         row3 = tk.Frame(ctrl_box)
         row3.pack(fill=tk.X, pady=(4, 2))
@@ -638,11 +662,15 @@ class AppLauncherGUI:
             except Exception:
                 prefs = {}
 
-        self.var_concurrency = tk.IntVar(value=1)
+        saved_conc = int(prefs.get("max_concurrent", 1) or 1)
+        if saved_conc < 1 or saved_conc > 20:
+            saved_conc = 1
+        self.var_concurrency = tk.IntVar(value=saved_conc)
         lbl_mode = tk.Label(opt_row1, text="🪟 窓数 (1~20窓):", font=("Meiryo", 8, "bold"), fg="#1E293B")
         lbl_mode.pack(side=tk.LEFT, padx=3)
         self.cb_conc = ttk.Combobox(opt_row1, textvariable=self.var_concurrency, values=list(range(1, 21)), width=4, state="readonly")
         self.cb_conc.pack(side=tk.LEFT, padx=2)
+        self.cb_conc.bind("<<ComboboxSelected>>", self._on_change_concurrency)
         lbl_conc_sub = tk.Label(opt_row1, text="窓 (1=安全ローテ, 2〜20=同時並列・待機時枠譲渡)", font=("Meiryo", 8), fg="#475569")
         lbl_conc_sub.pack(side=tk.LEFT, padx=3)
 
@@ -720,6 +748,50 @@ class AppLauncherGUI:
         )
         self.cb_warmup.pack(side=tk.LEFT, padx=2)
         self.cb_warmup.bind("<<ComboboxSelected>>", self._on_change_warmup_mode)
+
+        # 3段目: フリーズ対策の自動リカバリ監視
+        opt_row3 = tk.Frame(self.opt_box)
+        opt_row3.pack(fill=tk.X, pady=(0, 2))
+
+        self.var_auto_recover = tk.BooleanVar(value=bool(prefs.get("auto_recover_enabled", True)))
+        chk_auto_recover = tk.Checkbutton(
+            opt_row3,
+            text="🛟 フリーズ・異常停止時の自動再起動＆続き再開 (低スペックPC保護)",
+            variable=self.var_auto_recover,
+            font=("Meiryo", 8, "bold"),
+            fg="#0369A1",
+            command=self._on_toggle_auto_recover,
+        )
+        chk_auto_recover.pack(side=tk.LEFT, padx=3)
+
+        self._freeze_label_to_sec = {
+            "180秒(3分)": 180,
+            "300秒(5分)": 300,
+            "600秒(10分)": 600,
+            "900秒(15分)": 900,
+        }
+        self._freeze_sec_to_label = {v: k for k, v in self._freeze_label_to_sec.items()}
+        saved_freeze_sec = int(prefs.get("freeze_timeout_sec", 300) or 300)
+        if saved_freeze_sec not in self._freeze_sec_to_label:
+            saved_freeze_sec = 300
+        self.var_freeze_timeout = tk.StringVar(value=self._freeze_sec_to_label[saved_freeze_sec])
+        lbl_freeze = tk.Label(opt_row3, text="無応答検知:", font=("Meiryo", 8, "bold"), fg="#334155")
+        lbl_freeze.pack(side=tk.LEFT, padx=(8, 2))
+        self.cb_freeze = ttk.Combobox(
+            opt_row3,
+            textvariable=self.var_freeze_timeout,
+            values=list(self._freeze_label_to_sec.keys()),
+            width=12,
+            state="readonly",
+        )
+        self.cb_freeze.pack(side=tk.LEFT, padx=2)
+        self.cb_freeze.bind("<<ComboboxSelected>>", self._on_change_freeze_timeout)
+        lbl_rec_note = tk.Label(opt_row3, text="(正常待機・一時停止中は誤検知なし / 送信済みはDB自動スキップ)", font=("Meiryo", 8), fg="#64748B")
+        lbl_rec_note.pack(side=tk.LEFT, padx=4)
+
+        self._manual_stop_requested = False
+        self._auto_recover_generation = 0
+        self._recovery_history = []
 
         # リアルタイムログターミナル
         log_box = tk.LabelFrame(self.tab_run, text=" 📜 リアルタイム実行ログ (GUI表示上限自動管理・全ログはlogフォルダに保存) ", font=("Meiryo", 9, "bold"), padx=6, pady=4)
@@ -847,6 +919,218 @@ class AppLauncherGUI:
                 save_launcher_prefs(self.base_dir, {"low_spec_mode": enabled})
             except Exception:
                 pass
+
+    def _on_toggle_auto_recover(self):
+        enabled = bool(self.var_auto_recover.get())
+        if enabled:
+            sec = self._get_freeze_timeout_sec()
+            self.log(f"🛟 【自動リカバリ ON】 無応答（{sec}秒）または異常停止時に固まったブラウザごと強制終了→自動再起動します。", tag="INFO")
+        else:
+            self.log("ℹ️ 【自動リカバリ OFF】 フリーズ・異常停止時の自動再起動を無効化しました。", tag="WARN")
+        if save_launcher_prefs is not None:
+            try:
+                save_launcher_prefs(self.base_dir, {"auto_recover_enabled": enabled})
+            except Exception:
+                pass
+
+    def _on_change_concurrency(self, _event=None):
+        try:
+            conc = max(1, min(20, int(self.var_concurrency.get() or 1)))
+        except Exception:
+            conc = 1
+        self.log(f"🪟 【同時窓数変更】 {conc}窓モードに設定しました（次回起動時も引き継ぎます）。", tag="INFO")
+        if save_launcher_prefs is not None:
+            try:
+                save_launcher_prefs(self.base_dir, {"max_concurrent": conc, "max_concurrent_pinned": True})
+            except Exception:
+                pass
+
+    def _on_change_freeze_timeout(self, _event=None):
+        lbl = self.var_freeze_timeout.get()
+        sec = self._freeze_label_to_sec.get(lbl, 300)
+        self.log(f"⏱️ 【無応答検知時間変更】 『{lbl}』に設定しました（正常待機・一時停止中は監視タイマーが自動リセットされます）。", tag="INFO")
+        if save_launcher_prefs is not None:
+            try:
+                save_launcher_prefs(self.base_dir, {"freeze_timeout_sec": sec})
+            except Exception:
+                pass
+
+    def _get_freeze_timeout_sec(self) -> int:
+        try:
+            lbl = getattr(self, "var_freeze_timeout", tk.StringVar(value="300秒(5分)")).get()
+            return int(getattr(self, "_freeze_label_to_sec", {}).get(lbl, 300))
+        except Exception:
+            return 300
+
+    def _reset_wait_times_dialog(self):
+        if reset_wait_times_state is None or get_wait_status_summary is None:
+            messagebox.showinfo("案内", "待機状態管理モジュールが見つかりません。", parent=self.root)
+            return
+
+        summary = {}
+        try:
+            summary = get_wait_status_summary(self.base_dir)
+        except Exception as e:
+            summary = {}
+            self.log(f"⚠️ 待機状態取得エラー: {e}", tag="WARN")
+
+        acc_waits = summary.get("active_account_waits") or {}
+        pend_waits = summary.get("active_pending_waits") or {}
+        all_wait_secs = [float(v) for v in acc_waits.values() if isinstance(v, (int, float))] + [
+            float(v.get("remaining_sec") or 0.0) for v in pend_waits.values() if isinstance(v, dict)
+        ]
+        near_wait = min(all_wait_secs) if all_wait_secs else None
+        del_cnt = int(summary.get("delete_pending_total") or 0)
+        del_due = int(summary.get("delete_due_now") or 0)
+        near_del = summary.get("earliest_delete_remaining_sec")
+        next_del_sample = str(summary.get("next_delete_sample") or "")
+        prog_cnt = int(summary.get("mode_progress_count") or 0)
+        cur_cnt = int(summary.get("resume_cursor_count") or 0)
+        paused_cnt = int(summary.get("paused_accounts") or 0)
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("⏱️ 待機時間リセット（再開引継ぎ状態の管理）")
+        dlg.geometry("560x430")
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        frm = tk.Frame(dlg, padx=16, pady=12)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            frm,
+            text="再起動時に自動引き継ぎされる待機時間・削除予約・途中再開位置を確認してリセットできます。",
+            font=("Meiryo", 9, "bold"),
+            wraplength=520,
+            justify=tk.LEFT,
+        ).pack(anchor="w", pady=(0, 8))
+
+        status_box = tk.LabelFrame(frm, text=" 📊 現在の保存済み引継ぎ状態 ", font=("Meiryo", 9, "bold"), padx=10, pady=8)
+        status_box.pack(fill=tk.X, pady=(0, 10))
+
+        near_w_txt = f"（最短あと{int(round(near_wait))}秒）" if near_wait is not None else ""
+        if del_due > 0:
+            near_d_txt = f"（期限到来 {del_due}件・即実行可能）"
+        elif near_del is not None:
+            sample_suf = f" / {next_del_sample}" if next_del_sample else ""
+            near_d_txt = f"（最短あと{int(round(near_del))}秒{sample_suf}）"
+        else:
+            near_d_txt = ""
+        status_lines = [
+            f"・アカウント実行間隔待機: {len(acc_waits)}件 / 送信間・連続待機引継ぎ: {len(pend_waits)}件 {near_w_txt}",
+            f"・途中モード/残ターゲット引継ぎ: {max(prog_cnt, cur_cnt)}件",
+            f"・自動削除/解除 待機対象: {del_cnt}件 {near_d_txt}",
+            f"・自動休止中アカウント: {paused_cnt}件",
+        ]
+        tk.Label(status_box, text="\n".join(status_lines), font=("Meiryo", 8), justify=tk.LEFT, fg="#1E293B").pack(anchor="w")
+
+        opt_box = tk.LabelFrame(frm, text=" 🔧 リセットする項目を選択 ", font=("Meiryo", 9, "bold"), padx=10, pady=8)
+        opt_box.pack(fill=tk.X, pady=(0, 10))
+
+        var_acc_wait = tk.BooleanVar(value=True)
+        var_del_wait = tk.BooleanVar(value=True)
+        var_cursors = tk.BooleanVar(value=False)
+        var_health = tk.BooleanVar(value=False)
+        var_clear_del_targets = tk.BooleanVar(value=False)
+
+        ttk.Checkbutton(
+            opt_box,
+            text="実行間隔・送信間ランダム待機・連続処理待機をリセット（待機0秒で即開始可能に）",
+            variable=var_acc_wait,
+        ).pack(anchor="w", pady=2)
+        ttk.Checkbutton(
+            opt_box,
+            text="削除待機時間のみリセット（削除対象は維持したまま待機時間を0秒＝即削除対象に）",
+            variable=var_del_wait,
+        ).pack(anchor="w", pady=2)
+        ttk.Checkbutton(
+            opt_box,
+            text="URL・検索・話題の巡回順や途中モード再開位置もリセット（最初から選び直す）",
+            variable=var_cursors,
+        ).pack(anchor="w", pady=2)
+        ttk.Checkbutton(
+            opt_box,
+            text="エラーによる自動休止状態（サーキットブレーカー）も解除",
+            variable=var_health,
+        ).pack(anchor="w", pady=2)
+        ttk.Checkbutton(
+            opt_box,
+            text="削除待機対象（自動削除・解除予約キュー）自体をすべて取り消す（※通常はOFF推奨）",
+            variable=var_clear_del_targets,
+        ).pack(anchor="w", pady=(6, 2))
+
+        note_lbl = tk.Label(
+            frm,
+            text="※ 実行中の待機ループ中にリセットすると、現在の待機を即中断して次の処理へ進みます。\n※ 送信履歴（重複防止DB）は維持されるため同じ相手への二重送信は起きません。",
+            font=("Meiryo", 8),
+            fg="#475569",
+            justify=tk.LEFT,
+        )
+        note_lbl.pack(anchor="w", pady=(0, 10))
+
+        btn_row = tk.Frame(frm)
+        btn_row.pack(fill=tk.X)
+
+        def _execute_reset():
+            do_acc = bool(var_acc_wait.get())
+            do_del = bool(var_del_wait.get())
+            do_cur = bool(var_cursors.get())
+            do_hp = bool(var_health.get())
+            do_clr_del = bool(var_clear_del_targets.get())
+            if not any([do_acc, do_del, do_cur, do_hp, do_clr_del]):
+                messagebox.showinfo("案内", "リセットする項目を1つ以上選択してください。", parent=dlg)
+                return
+            if do_clr_del:
+                if not messagebox.askyesno(
+                    "削除対象取り消し確認",
+                    "自動削除・解除の待機対象そのものをすべて取り消しますか？\n（対象を残したまま待機時間だけ0秒にしたい場合は「削除待機時間のみリセット」のみONにしてください）",
+                    parent=dlg,
+                ):
+                    return
+            try:
+                res = reset_wait_times_state(
+                    self.base_dir,
+                    reset_account_waits=do_acc,
+                    reset_delete_waits=do_del,
+                    reset_cursors=do_cur,
+                    reset_health_pauses=do_hp,
+                    clear_delete_targets=do_clr_del,
+                )
+            except Exception as exc:
+                messagebox.showerror("リセットエラー", f"待機時間リセットに失敗しました:\n{exc}", parent=dlg)
+                return
+
+            msg_parts = []
+            if do_acc:
+                msg_parts.append(f"アカウント・途中待機 {int(res.get('cleared_account_waits', 0)) + int(res.get('cleared_pending_waits', 0))}件リセット")
+            if do_del and not do_clr_del:
+                msg_parts.append(f"削除待機時間 {int(res.get('reset_delete_waits', 0))}件を0秒化(対象維持)")
+            if do_cur:
+                msg_parts.append(f"URL/検索・再開位置 {int(res.get('cleared_cursor_meta', 0))}件＋途中位置リセット")
+            if do_hp:
+                msg_parts.append(f"自動休止解除 {int(res.get('cleared_pauses', 0))}件")
+            if do_clr_del:
+                msg_parts.append(f"削除待機対象取り消し {int(res.get('cleared_delete_targets', 0))}件")
+
+            summary_msg = " / ".join(msg_parts) if msg_parts else "リセット完了"
+            self.log(f"⏱️ 【待機時間リセット実行】 {summary_msg}", tag="SUCCESS")
+            dlg.destroy()
+            self.reload_all_configs()
+            messagebox.showinfo("待機時間リセット完了", f"以下のリセットを完了しました:\n\n" + "\n".join(f"・{p}" for p in msg_parts), parent=self.root)
+
+        tk.Button(
+            btn_row,
+            text="⏱️ 選択項目をリセット実行",
+            font=("Meiryo", 9, "bold"),
+            bg="#EA580C",
+            fg="white",
+            padx=14,
+            pady=6,
+            relief=tk.FLAT,
+            cursor="hand2",
+            command=_execute_reset,
+        ).pack(side=tk.RIGHT, padx=4)
+        ttk.Button(btn_row, text="キャンセル", command=dlg.destroy).pack(side=tk.RIGHT, padx=4)
 
     def _clear_browser_cache(self):
         try:
@@ -1512,6 +1796,9 @@ class AppLauncherGUI:
 
         # テーブル更新
         health_mgr = AccountHealthManager(self.base_dir) if AccountHealthManager is not None else None
+        rec_state = load_runtime_recovery_state(self.base_dir) if load_runtime_recovery_state is not None else {}
+        rec_ready_map = (rec_state.get("account_ready_times") or {}) if isinstance(rec_state, dict) else {}
+        now_ui_ts = time.time()
         for item in self.tree_acc.get_children():
             self.tree_acc.delete(item)
         for acc in self.accounts_data:
@@ -1578,12 +1865,26 @@ class AppLauncherGUI:
                 try:
                     is_p, p_info = health_mgr.is_paused(clean_acc)
                     if is_p:
-                        rem_m = max(1, int((float(p_info.get("paused_until") or 0) - time.time()) // 60) + 1)
+                        rem_m = max(1, int((float(p_info.get("paused_until") or 0) - now_ui_ts) // 60) + 1)
                         status_disp = f"⛔ 休止 ({rem_m}分)"
                     else:
                         ok_hr, _ = is_within_active_hours(active_hours_val)
                         if not ok_hr:
                             status_disp = "🌙 時間外"
+                        else:
+                            wait_until = float(rec_ready_map.get(clean_acc) or 0.0)
+                            if wait_until > now_ui_ts:
+                                rem_s = int(round(wait_until - now_ui_ts))
+                                status_disp = f"⏳ 待機残 {rem_s}s"
+                except Exception:
+                    pass
+            if status_disp == "✅ 稼働可能" and DatabaseManager is not None and clean_acc:
+                try:
+                    adb_path = get_account_db_path(self.base_dir, clean_acc)
+                    if os.path.exists(adb_path):
+                        pend_d_cnt = len(DatabaseManager(adb_path).fetch_pending_auto_delete_summary(limit=50))
+                        if pend_d_cnt > 0:
+                            status_disp = f"🧹 削除待 {pend_d_cnt}件"
                 except Exception:
                     pass
 
@@ -1851,36 +2152,37 @@ class AppLauncherGUI:
 
         def _render_gui_prompt_block(title: str, cfg: dict, mode_kind: str):
             self.txt_messages.insert(tk.END, f"--- {title} ---\n")
+            p_lbl = "DMの目的" if mode_kind == "dm" else ("引用リツイートの目的" if mode_kind == "quote" else "リプライの目的")
+            tc_lbl = "ターゲット・送信対象の選定基準" if mode_kind == "dm" else ("ターゲット・引用対象の選定基準" if mode_kind == "quote" else "ターゲット・返信対象の選定基準")
+            i_lbl = "対象者の状況・心理分析" if mode_kind == "dm" else ("引用元の分析・意図の把握" if mode_kind == "quote" else "対象者の投稿内容・意図の分析")
+            s_lbl = "DM作成方針・自動選定" if mode_kind == "dm" else ("引用リツイート作成方針・自動選定" if mode_kind == "quote" else "リプライ作成方針・自動選定")
+            ng_lbl = "NGルール・送信しない条件" if mode_kind == "dm" else "NGルール"
+
             intro_val = str(cfg.get('intro', '') or '').strip()
-            if intro_val and intro_val != '__AUTO__':
-                self.txt_messages.insert(tk.END, f"【導入文】\n{intro_val}\n\n")
-            elif intro_val == '':
-                self.txt_messages.insert(tk.END, "【導入文】\n(OFF / 未使用)\n\n")
-            self.txt_messages.insert(tk.END, f"【あなたの役割】\n{cfg.get('role', '') or '(未設定 / OFF)'}\n\n")
-            self.txt_messages.insert(tk.END, f"【キャラ設定】\n{cfg.get('character', '') or '(未設定 / OFF)'}\n\n")
-            p_lbl = "【DMの目的】" if mode_kind == "dm" else ("【引用リツイートの目的】" if mode_kind == "quote" else "【リプライの目的】")
-            self.txt_messages.insert(tk.END, f"{p_lbl}\n{cfg.get('purpose', '') or '(未設定 / OFF)'}\n\n")
-            self.txt_messages.insert(tk.END, f"【具体的なCTA（行動喚起）】\n{cfg.get('cta', '') or '(未設定 / OFF)'}\n\n")
-            self.txt_messages.insert(tk.END, f"【アカウント知識DB】\n{cfg.get('knowledge_db', '') or '(未設定 / OFF)'}\n\n")
-            self.txt_messages.insert(tk.END, f"【口調・文体ルール】\n{cfg.get('tone_style', '') or '(未設定 / OFF)'}\n\n")
             pf_val = str(cfg.get('post_format', '') or '').strip()
-            pf_disp = '（既定の投稿情報ブロックを自動挿入）' if pf_val == '__AUTO__' else (pf_val or '(OFF / 未使用)')
-            if pf_disp.startswith(("【対象の投稿情報", "【取得情報", "【相手の投稿")):
-                self.txt_messages.insert(tk.END, f"{pf_disp}\n\n")
-            else:
-                self.txt_messages.insert(tk.END, f"【対象の投稿情報】\n{pf_disp}\n\n")
-            i_lbl = "【DM元の分析・文章作成指示】" if mode_kind == "dm" else ("【引用元の分析・文章作成指示】" if mode_kind == "quote" else "【リプライ元の分析・文章作成指示】")
-            self.txt_messages.insert(tk.END, f"{i_lbl}\n{cfg.get('instruction', '') or '(未設定 / OFF)'}\n\n")
-            if str(cfg.get('examples', '') or '').strip():
-                self.txt_messages.insert(tk.END, f"【お手本サンプル】\n{cfg.get('examples', '')}\n\n")
             sr_val = str(cfg.get('selection_rule', '') or '').strip()
-            sr_disp = '（既定の自動選定ルールを自動挿入）' if sr_val == '__AUTO__' else (sr_val or '(OFF / 未使用)')
-            if sr_disp.startswith("【作成方針"):
-                self.txt_messages.insert(tk.END, f"{sr_disp}\n\n")
+            ordered_items = [
+                ("導入文", '（自動挿入）' if intro_val == '__AUTO__' else intro_val),
+                ("あなたの役割", str(cfg.get('role', '') or '').strip()),
+                ("キャラ設定・発信スタンス", str(cfg.get('character', '') or '').strip()),
+                (p_lbl, str(cfg.get('purpose', '') or '').strip()),
+                (tc_lbl, str(cfg.get('target_criteria', '') or '').strip()),
+                ("アカウント知識DB・DB、情報の取り扱いルール", str(cfg.get('knowledge_db', '') or '').strip()),
+                ("口調・文体ルール", str(cfg.get('tone_style', '') or '').strip()),
+                ("対象の投稿情報", '（既定の投稿情報ブロックを自動挿入）' if pf_val == '__AUTO__' else pf_val),
+                (i_lbl, str(cfg.get('instruction', '') or '').strip()),
+                (s_lbl, '（既定の自動選定ルールを自動挿入）' if sr_val == '__AUTO__' else sr_val),
+                ("CTA（行動喚起）", str(cfg.get('cta', '') or '').strip()),
+                (ng_lbl, str(cfg.get('ng_rules', '') or '').strip()),
+                ("出力ルール", str(cfg.get('output_rule', '') or '').strip()),
+            ]
+            active_blocks = [(lbl, val) for (lbl, val) in ordered_items if val]
+            if active_blocks:
+                rendered_blocks = [f"{idx}.【{lbl}】\n{val}" for idx, (lbl, val) in enumerate(active_blocks, start=1)]
+                self.txt_messages.insert(tk.END, "\n\n\n\n".join(rendered_blocks) + "\n\n")
             else:
-                self.txt_messages.insert(tk.END, f"【作成方針（自動選定）】\n{sr_disp}\n\n")
-            self.txt_messages.insert(tk.END, f"【NGルール】\n{cfg.get('ng_rules', '') or '(未設定 / OFF)'}\n\n")
-            self.txt_messages.insert(tk.END, f"【出力ルール】\n{cfg.get('output_rule', '') or '(未設定 / OFF)'}\n\n")
+                self.txt_messages.insert(tk.END, "(全項目 未設定 / OFF)\n\n")
+
             ft_mode = str(cfg.get('fixed_text_mode', 'off') or 'off').strip().lower()
             ft_mode_disp = 'ON（順番）' if ft_mode == 'sequential' else ('ON（ランダム）' if ft_mode == 'random' else 'OFF')
             ft_items = [str(x).strip() for x in (cfg.get('fixed_texts') or []) if str(x or '').strip()]
@@ -1939,11 +2241,17 @@ class AppLauncherGUI:
         else:
             self.lbl_summary_acc.config(text="アカウント: 未設定")
 
-        # アカウント情報.xlsx の「窓数」シートから窓数をGUIコンボボックスへ反映
+        # 窓数設定反映（GUI保存済み優先、未保存時はExcelの「窓数」シート）
         try:
-            excel_conc = self.config_mgr.load_max_concurrent()
-            if hasattr(self, "var_concurrency") and 1 <= excel_conc <= 20:
-                self.var_concurrency.set(excel_conc)
+            prefs_now = load_launcher_prefs(self.base_dir) if load_launcher_prefs is not None else {}
+            if isinstance(prefs_now, dict) and prefs_now.get("max_concurrent_pinned"):
+                p_conc = int(prefs_now.get("max_concurrent", 1) or 1)
+                if hasattr(self, "var_concurrency") and 1 <= p_conc <= 20:
+                    self.var_concurrency.set(1 if (hasattr(self, "var_low_spec") and self.var_low_spec.get()) else p_conc)
+            else:
+                excel_conc = self.config_mgr.load_max_concurrent()
+                if hasattr(self, "var_concurrency") and 1 <= excel_conc <= 20:
+                    self.var_concurrency.set(1 if (hasattr(self, "var_low_spec") and self.var_low_spec.get()) else excel_conc)
         except Exception:
             pass
 
@@ -2306,7 +2614,7 @@ class AppLauncherGUI:
 
     def _start_main_process(self):
         script = os.path.join(self.script_dir, "main.py")
-        self._run_script_in_thread(script, "【本番自動実行】")
+        self._run_script_in_thread(script, "【本番自動実行】", is_main_auto=True, resume_mode=False)
 
     def _start_test_process(self):
         script = os.path.join(self.script_dir, "test_single.py")
@@ -2349,17 +2657,99 @@ class AppLauncherGUI:
     def _start_build_process(self):
         self._start_build_dist_process()
 
-    def _run_script_in_thread(self, script_path, label):
-        if self.running_process:
+    def _cleanup_tool_browsers_for_recovery(self):
+        """自動再起動前に本ツール専用の残留ブラウザプロセス・ロック・終了フラグを安全掃除（個人Chromeは保護）"""
+        if sys.platform == "win32":
+            try:
+                ps_env = os.environ.copy()
+                ps_env["X_CLEANUP_BASE"] = os.path.abspath(self.base_dir)
+                ps_cmd = (
+                    "$b = $env:X_CLEANUP_BASE; "
+                    "if ($b) { "
+                    "  $esc = [regex]::Escape($b); "
+                    "  Get-CimInstance Win32_Process | Where-Object { "
+                    "    ($_.Name -match 'chrome|msedge|chromium|chromedriver|playwright|node') -and "
+                    "    $_.CommandLine -and ($_.CommandLine -match $esc) "
+                    "  } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } "
+                    "}"
+                )
+                subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                    capture_output=True,
+                    timeout=8,
+                    env=ps_env,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            except Exception:
+                pass
+
+        try:
+            from browser_controller import sanitize_chrome_profile_exit_state
+        except Exception:
+            sanitize_chrome_profile_exit_state = None
+
+        profiles_root = os.path.join(self.base_dir, "browser_profiles")
+        if os.path.isdir(profiles_root):
+            try:
+                for entry in os.listdir(profiles_root):
+                    prof_dir = os.path.join(profiles_root, entry)
+                    if not os.path.isdir(prof_dir):
+                        continue
+                    for lname in ("SingletonLock", "SingletonCookie", "SingletonSocket", "lockfile", ".active_session.lock"):
+                        lp = os.path.join(prof_dir, lname)
+                        if os.path.exists(lp):
+                            try:
+                                os.remove(lp)
+                            except Exception:
+                                pass
+                    if sanitize_chrome_profile_exit_state is not None:
+                        try:
+                            sanitize_chrome_profile_exit_state(prof_dir)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+    def _kill_process_tree_for_recovery(self, proc):
+        """フリーズ検知時の安全強制終了（手動停止扱いにはせず、再開チェックポイントを保持したままブラウザ一式を終了）"""
+        if proc:
+            try:
+                pid = proc.pid
+                if sys.platform == "win32":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=6, creationflags=subprocess.CREATE_NO_WINDOW)
+                else:
+                    proc.terminate()
+                    proc.kill()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        time.sleep(0.8)
+        self._cleanup_tool_browsers_for_recovery()
+
+    def _run_script_in_thread(self, script_path, label, is_main_auto: bool = False, resume_mode: bool = False):
+        if self.running_process and not resume_mode:
             messagebox.showinfo("実行中", "すでにプロセスが実行中です。")
             return
 
+        if not resume_mode:
+            self._manual_stop_requested = False
+            self._auto_recover_generation = getattr(self, "_auto_recover_generation", 0) + 1
+            self._recovery_history = []
+        my_gen = getattr(self, "_auto_recover_generation", 0)
+
         self._set_ui_running(True)
-        self.log(f"\n{'='*60}\n>>> {label} を開始します...\n{'='*60}")
+        if resume_mode:
+            self.log(f"\n{'='*60}\n>>> 🔄 {label} を自動再起動し、前回の続きから再開します...\n{'='*60}", tag="INFO")
+        else:
+            self.log(f"\n{'='*60}\n>>> {label} を開始します...\n{'='*60}")
 
         def worker():
+            will_auto_restart = False
             try:
                 stop_file = os.path.join(self.base_dir, ".stop")
+                pause_file = os.path.join(self.base_dir, ".pause")
                 if os.path.exists(stop_file):
                     try:
                         os.remove(stop_file)
@@ -2383,10 +2773,10 @@ class AppLauncherGUI:
                 env["TOOL_STEALTH_ENV_GUARD"] = "1" if stealth_env_guard else "0"
                 env["TOOL_STARTUP_WARMUP_MODE"] = warmup_code
                 env["TOOL_MAX_CONCURRENT"] = "1" if low_spec_enabled else str(getattr(self, "var_concurrency", tk.IntVar(value=1)).get())
-                
+                env["TOOL_RESUMED_FROM_RECOVERY"] = "1" if resume_mode else "0"
+
                 # 他PC実行（PyInstaller EXE化環境）自動判定
                 if getattr(sys, 'frozen', False):
-                    # 外部python.exeが存在しない他PCでは、自身のEXEを引数付きでバックグラウンド実行
                     if "test_single.py" in script_path:
                         cmd = [sys.executable, "--cli-test"]
                     elif "edit_account.py" in script_path:
@@ -2399,7 +2789,7 @@ class AppLauncherGUI:
                     python_exe = sys.executable
                     cmd = [python_exe, script_path]
 
-                self.running_process = subprocess.Popen(
+                proc = subprocess.Popen(
                     cmd,
                     cwd=self.base_dir,
                     stdout=subprocess.PIPE,
@@ -2412,18 +2802,121 @@ class AppLauncherGUI:
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
                     env=env
                 )
+                self.running_process = proc
 
-                for line in self.running_process.stdout:
-                    self.log(line.rstrip())
+                activity_lock = threading.Lock()
+                state_track = {"last_log_ts": time.time()}
 
-                self.running_process.wait()
+                def _read_stdout():
+                    try:
+                        if proc.stdout is not None:
+                            for line in proc.stdout:
+                                with activity_lock:
+                                    state_track["last_log_ts"] = time.time()
+                                self.log(line.rstrip())
+                    except Exception:
+                        pass
+
+                reader_t = threading.Thread(target=_read_stdout, daemon=True)
+                reader_t.start()
+
+                proc_start_ts = time.time()
+                pause_grace_ts = time.time()
+                freeze_triggered = False
+
+                while proc.poll() is None:
+                    if getattr(self, "_manual_stop_requested", False) or getattr(self, "_auto_recover_generation", 0) != my_gen:
+                        break
+                    if os.path.exists(stop_file):
+                        break
+                    if os.path.exists(pause_file):
+                        pause_grace_ts = time.time()
+                        time.sleep(1.5)
+                        continue
+
+                    auto_rec_on = bool(getattr(self, "var_auto_recover", tk.BooleanVar(value=True)).get())
+                    if is_main_auto and auto_rec_on:
+                        with activity_lock:
+                            last_alive_ts = max(proc_start_ts, state_track["last_log_ts"], pause_grace_ts)
+                        if read_watchdog_heartbeat is not None:
+                            try:
+                                hb = read_watchdog_heartbeat(self.base_dir)
+                                if isinstance(hb, dict) and int(hb.get("pid") or 0) == proc.pid:
+                                    if str(hb.get("mode") or "") == "paused":
+                                        pause_grace_ts = time.time()
+                                        time.sleep(1.5)
+                                        continue
+                                    hb_ts = float(hb.get("activity_ts") or 0.0)
+                                    if hb_ts > last_alive_ts:
+                                        last_alive_ts = hb_ts
+                            except Exception:
+                                pass
+                        silent_sec = time.time() - last_alive_ts
+                        freeze_limit = float(self._get_freeze_timeout_sec())
+                        if silent_sec >= freeze_limit:
+                            freeze_triggered = True
+                            self.log(
+                                f"\n🚨 【フリーズ検知・自動リカバリ】 処理の進行が {silent_sec:.0f}秒間停止したため、"
+                                f"固まったブラウザごと安全に強制終了し、前回の続きから自動再起動します...",
+                                tag="WARN",
+                            )
+                            self._kill_process_tree_for_recovery(proc)
+                            break
+
+                    time.sleep(2.0)
+
+                try:
+                    ret_code = proc.wait(timeout=5)
+                except Exception:
+                    ret_code = -1
+                try:
+                    reader_t.join(timeout=2.0)
+                except Exception:
+                    pass
+
+                manual_stopped = (
+                    getattr(self, "_manual_stop_requested", False)
+                    or getattr(self, "_auto_recover_generation", 0) != my_gen
+                    or os.path.exists(stop_file)
+                )
+                auto_rec_on = bool(getattr(self, "var_auto_recover", tk.BooleanVar(value=True)).get())
+
+                if is_main_auto and auto_rec_on and not manual_stopped and (freeze_triggered or ret_code != 0):
+                    now_ts = time.time()
+                    self._recovery_history = [ts for ts in getattr(self, "_recovery_history", []) if (now_ts - ts) < 900.0]
+                    if len(self._recovery_history) >= 6:
+                        self.log("⛔ 【自動リカバリ上限】15分以内に再起動が6回続いたため、安全のため自動再起動を停止します。", tag="ERROR")
+                    else:
+                        self._recovery_history.append(now_ts)
+                        attempt_no = len(self._recovery_history)
+                        if not freeze_triggered:
+                            self.log(
+                                f"\n⚠️ 【異常終了検知・自動リカバリ ({attempt_no}/6)】 実行プロセスが予期せず終了 (code={ret_code}) したため、"
+                                f"残留ブラウザを整理して前回の続きから自動再起動します...",
+                                tag="WARN",
+                            )
+                            self._cleanup_tool_browsers_for_recovery()
+                        wait_sec = 3 if attempt_no <= 2 else 6
+                        self.log(f"⏳ {wait_sec}秒後に前回の続きから自動再開します...", tag="INFO")
+                        for _ in range(wait_sec * 2):
+                            if getattr(self, "_manual_stop_requested", False) or os.path.exists(stop_file):
+                                manual_stopped = True
+                                break
+                            time.sleep(0.5)
+                        if not manual_stopped:
+                            will_auto_restart = True
+                            self.running_process = None
+                            self.root.after(0, lambda sp=script_path, lb=label: self._run_script_in_thread(sp, lb, is_main_auto=True, resume_mode=True))
+                            return
+
                 self.log(f"\n<<< {label} が終了しました。\n")
             except Exception as e:
                 self.log(f"❌ エラーが発生しました: {e}", tag="ERROR")
             finally:
-                self.running_process = None
-                self.root.after(0, lambda: self._set_ui_running(False))
-                self.root.after(500, self.reload_all_configs)
+                if not will_auto_restart:
+                    self.running_process = None
+                    self.root.after(0, lambda: self._set_ui_running(False))
+                    self.root.after(500, self.reload_all_configs)
 
         t = threading.Thread(target=worker, daemon=True)
         t.start()
@@ -2605,6 +3098,13 @@ class AppLauncherGUI:
     def on_window_close(self):
         """アプリ終了ハンドラー: ウィンドウを閉じたら裏で動いている全処理・ブラウザ・サブプロセスを確実に全終了"""
         try:
+            self._manual_stop_requested = True
+            self._auto_recover_generation = getattr(self, "_auto_recover_generation", 0) + 1
+            if mark_runtime_clean_stop is not None:
+                try:
+                    mark_runtime_clean_stop(self.base_dir, clear_cursors=False)
+                except Exception:
+                    pass
             stop_file = os.path.join(self.base_dir, ".stop")
             try:
                 with open(stop_file, "w", encoding="utf-8") as f:
@@ -2630,6 +3130,13 @@ class AppLauncherGUI:
             os._exit(0)
 
     def _stop_process(self):
+        self._manual_stop_requested = True
+        self._auto_recover_generation = getattr(self, "_auto_recover_generation", 0) + 1
+        if mark_runtime_clean_stop is not None:
+            try:
+                mark_runtime_clean_stop(self.base_dir, clear_cursors=False)
+            except Exception:
+                pass
         pause_file = os.path.join(self.base_dir, ".pause")
         if os.path.exists(pause_file):
             try:
