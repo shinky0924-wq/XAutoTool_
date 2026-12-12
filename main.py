@@ -11,6 +11,7 @@ import re
 import time
 import random
 import difflib
+import hashlib
 import unicodedata
 import traceback
 import threading
@@ -229,12 +230,16 @@ def persist_recovery_checkpoint(base_dir: str, cycle_count: int, account_ready_t
                         mode_progress_map[str(mk)] = mp_copy
         with _WAIT_RESET_LOCK:
             guard_ts = _WAIT_RESET_STATE["wait_reset_at"]
+        excel_fp = ""
+        if isinstance(account_ready_times, dict):
+            excel_fp = str(account_ready_times.get("__excel_fingerprint__") or "")
         save_runtime_recovery_state(
             base_dir,
             {
                 "clean_stopped": False,
                 "cycle_count": int(cycle_count),
                 "active_account_id": str(active_account_id or ""),
+                "excel_fingerprint": excel_fp,
                 "account_ready_times": ready_map,
                 "pending_waits": pending_waits_map,
                 "resume_cursors": resume_map,
@@ -287,7 +292,8 @@ def check_app_termination(base_dir: str = "", browser_ctrl = None) -> bool:
 
     if should_stop:
         try:
-            print("🛑 アプリ画面の閉鎖または停止命令を検知しました。現在の待機時間・途中位置を保持したままプロセスおよびブラウザを安全停止します...", flush=True)
+            if sys.stdout and not sys.stdout.closed:
+                print("🛑 アプリ画面の閉鎖または停止命令を検知しました。現在の待機時間・途中位置を保持したままプロセスおよびブラウザを安全停止します...", flush=True)
         except Exception:
             pass
         try:
@@ -304,6 +310,13 @@ def check_app_termination(base_dir: str = "", browser_ctrl = None) -> bool:
                 browser_ctrl.close()
             except Exception:
                 pass
+        try:
+            if sys.stdout and not sys.stdout.closed:
+                sys.stdout.flush()
+            if sys.stderr and not sys.stderr.closed:
+                sys.stderr.flush()
+        except Exception:
+            pass
         os._exit(0)
     return False
 
@@ -946,9 +959,25 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
     if account_ready_times is None:
         account_ready_times = {}
     sync_wait_reset_from_disk(base_dir, account_ready_times=account_ready_times)
+    try:
+        config_mgr.repair_all_excel_styles_if_needed()
+    except Exception:
+        pass
     account_resume_state = account_ready_times.setdefault("__resume_cursors__", {})
     account_pending_waits = account_ready_times.setdefault("__pending_waits__", {})
     account_mode_progress = account_ready_times.setdefault("__mode_progress__", {})
+    try:
+        cur_global_excel_fp = config_mgr.compute_global_excel_fingerprint()
+        prev_global_excel_fp = str(account_ready_times.get("__excel_fingerprint__") or "")
+        if cur_global_excel_fp:
+            if prev_global_excel_fp and prev_global_excel_fp != cur_global_excel_fp:
+                log("🔄 【最新Excel検知】Excelファイルの更新・削除・切り抜き・移動を検出したため、前回引き継ぎキャッシュ（途中再開位置・残ターゲット）をクリアして最新Excelを読み込みます。")
+                account_resume_state.clear()
+                account_mode_progress.clear()
+                account_ready_times.pop("__recovery_priority_account__", None)
+            account_ready_times["__excel_fingerprint__"] = cur_global_excel_fp
+    except Exception:
+        pass
     cycle_min_sec = 60.0
     cycle_max_sec = 120.0
 
@@ -1115,9 +1144,145 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         auth_token = get_acc_val(acc, ["auth_token", "authtoken", "セッションid", "session_id", "token", "クッキー", "cookie"], "").strip()
         password = get_acc_val(acc, ["アカウントpw", "アカウントパスワード", "パスワード", "password", "pass", "pw"], "").strip()
 
-        # アカウント専用Excel (例: wqwq1320.xlsx) から個別動作設定 (動作設定シート・全体動作パラメータ) を読込
+        # アカウント専用Excel (例: wqwq1320.xlsx) から個別動作設定 (動作設定DM/リプライ/引用リツイート または 旧動作設定) を読込
         acc_target_path = config_mgr.get_target_path_for_account(clean_account_id)
         acc_settings = config_mgr.load_account_settings(clean_account_id, target_path_override=acc_target_path, fallback_acc=acc)
+        per_action_cfg = acc_settings.get("per_action") or {}
+        has_split_action_sheets = any(
+            k in per_action_cfg and isinstance(per_action_cfg[k], dict)
+            for k in ("dm", "reply", "quote")
+        )
+
+        def _action_domain_for_key(ak: str) -> str:
+            akl = str(ak or "").strip().lower()
+            if "dm" in akl:
+                return "dm"
+            if "quote" in akl or "引用" in akl:
+                return "quote"
+            if "reply" in akl or "リプライ" in akl:
+                return "reply"
+            return ""
+
+        def _pick_domain_source(domain_key: str) -> dict:
+            if domain_key and isinstance(per_action_cfg.get(domain_key), dict) and per_action_cfg[domain_key]:
+                return per_action_cfg[domain_key]
+            return acc_settings
+
+        def _resolve_domain_bundle(domain_key: str) -> dict:
+            src = _pick_domain_source(domain_key)
+            base_src = acc_settings
+
+            def _get(k: str, default=None):
+                v = src.get(k)
+                if v is None:
+                    v = base_src.get(k, default)
+                return default if v is None else v
+
+            t_min = float(_get("target_min_sec", 60.0))
+            t_max = float(_get("target_max_sec", 150.0))
+            if t_min > t_max:
+                t_min, t_max = t_max, t_min
+
+            tf_c = src.get("target_filter") if isinstance(src.get("target_filter"), dict) else (base_src.get("target_filter") or {})
+            sb_c = src.get("skip_behavior") if isinstance(src.get("skip_behavior"), dict) else (base_src.get("skip_behavior") or {})
+            sg_c = src.get("safety_guard") if isinstance(src.get("safety_guard"), dict) else (base_src.get("safety_guard") or {})
+            ad_c = src.get("anti_detection") if isinstance(src.get("anti_detection"), dict) else (base_src.get("anti_detection") or {})
+            del_c = src.get("auto_delete") if isinstance(src.get("auto_delete"), dict) else (base_src.get("auto_delete") or {})
+
+            sb_retry_en = bool(sb_c.get("retry_same_ai_enabled", True))
+            try:
+                sb_retry_cnt = max(1, int(sb_c.get("retry_same_ai_count", 3) or 1))
+            except Exception:
+                sb_retry_cnt = 3
+            try:
+                sw_min = max(0.0, float(sb_c.get("skip_wait_min_minutes", 0.0) or 0.0))
+            except Exception:
+                sw_min = 0.0
+            try:
+                sw_max = max(0.0, float(sb_c.get("skip_wait_max_minutes", 0.0) or 0.0))
+            except Exception:
+                sw_max = 0.0
+            if sw_min > sw_max:
+                sw_min, sw_max = sw_max, sw_min
+
+            try:
+                cd_hrs = max(0.0, float(sg_c.get("rate_limit_cooldown_hours", 12.0)))
+            except Exception:
+                cd_hrs = 12.0
+            try:
+                sb_days_val = sg_c.get("shadowban_cooldown_days", 7.0)
+                sb_days = max(0.0, float(7.0 if sb_days_val is None else sb_days_val))
+            except Exception:
+                sb_days = 7.0
+
+            ng_words_raw = base_src.get("ai_output_ng_words") if src.get("ai_output_ng_words") is None else src.get("ai_output_ng_words")
+            raw_ng_out = list(ng_words_raw or [])
+            ai_out_ng_en = bool(sb_c.get("ai_output_ng_check_enabled", True))
+
+            tf_m = normalize_target_filter_mode(tf_c.get("mode", "off"))
+            tf_tc = str(tf_c.get("target_condition") or "").strip()
+            tf_ec = str(tf_c.get("exclude_condition") or "").strip()
+            tf_ng = parse_ng_words_list(tf_c.get("ng_words", ""))
+            tf_fp = bool(tf_c.get("fetch_profile_and_posts", True))
+            tf_snf = bool(tf_c.get("strict_no_fallback", True))
+
+            dm_p = str(_get("dm_passcode", "") or "").strip()
+            if not dm_p:
+                dm_p = get_acc_val(acc, ["dmパスコード", "パスコード", "暗号化パスコード", "暗号化キー", "暗号化dm", "pin", "dmpin", "復号", "2fa", "認証コード", "dmpasscode", "passcode"], "").strip()
+            if not dm_p:
+                try:
+                    from db_manager import get_saved_passcodes
+                    saved_passes = get_saved_passcodes(base_dir)
+                    dm_p = saved_passes.get(clean_account_id, "") or saved_passes.get(normalize_screen_name(account_id), "") or saved_passes.get(str(account_id).strip(), "")
+                except Exception:
+                    pass
+
+            return {
+                "target_mode": _get("target_mode") or get_acc_val(acc, ["取得モード", "対象取得モード", "ターゲットモード", "検索モード", "モード", "抽出モード"], "").strip(),
+                "scroll_limit": int(_get("scroll_limit", 5)),
+                "target_read_limit": int(_get("target_count", 15)),
+                "reply_url_loop_limit": max(0, int(_get("reply_url_loop_limit", 0))),
+                "reply_parent_hop_limit": max(0, int(_get("reply_parent_hop_limit", 15))),
+                "block_media": "1" if low_spec_mode else normalize_media_block_mode(_get("block_media", "2"), default="2"),
+                "active_hours": str(_get("active_hours", "") or get_acc_val(acc, ["投稿時間", "稼働時間帯", "稼働時間", "営業時間", "実行時間帯", "activehours"], "") or "").strip(),
+                "memo": str(_get("memo", "") or "").strip(),
+                "fixed_daily_max": max(0, int(_get("fixed_daily_max", 0) or 0)),
+                "ai_daily_max": max(0, int(_get("ai_daily_max", 0) or 0)),
+                "dm_passcode": dm_p,
+                "ai_engine": _get("ai_engine", "gemini"),
+                "ai_model": str(_get("ai_model", "") or "").strip(),
+                "ai_fallback_models": str(_get("ai_fallback_models", "") or "").strip(),
+                "ai_dedicated_window": bool(_get("ai_dedicated_window", True)),
+                "ai_api_key": str(_get("ai_api_key", "") or ""),
+                "ai_prompt": str(_get("ai_prompt", "") or ""),
+                "target_min_sec": t_min,
+                "target_max_sec": t_max,
+                "anti_detection": ad_c,
+                "auto_delete": del_c,
+                "tf_mode": tf_m,
+                "tf_target_cond": tf_tc,
+                "tf_exclude_cond": tf_ec,
+                "tf_ng_words": tf_ng,
+                "tf_fetch_profile": tf_fp,
+                "tf_strict_no_fallback": tf_snf,
+                "tf_signature": (tf_m, tf_tc, tf_ec, tuple(tf_ng), tf_fp),
+                "skip_retry_enabled": sb_retry_en,
+                "skip_retry_count": sb_retry_cnt,
+                "eff_same_ai_attempts": sb_retry_cnt if sb_retry_en else 1,
+                "skip_wait_min_min": sw_min,
+                "skip_wait_max_min": sw_max,
+                "record_db_on_skip": bool(sb_c.get("record_db_on_skip", False)),
+                "ai_output_ng_check_enabled": ai_out_ng_en,
+                "eff_ai_output_ng_words": raw_ng_out if ai_out_ng_en else [],
+                "sg_rate_limit_stop": bool(sg_c.get("rate_limit_immediate_stop", True)),
+                "sg_cooldown_hours": cd_hrs,
+                "sg_organic_browsing": bool(sg_c.get("organic_browsing_enabled", True)),
+                "sg_duplicate_guard": bool(sg_c.get("duplicate_text_guard_enabled", True)),
+                "sg_shadowban_check": bool((base_src.get("safety_guard") or sg_c).get("shadowban_check_enabled", True)) if base_src.get("common_sheet_found") else bool(sg_c.get("shadowban_check_enabled", True)),
+                "sg_shadowban_days": sb_days,
+                "sg_shadowban_appeal": str((base_src.get("safety_guard") or sg_c).get("shadowban_appeal_text") or "").strip(),
+            }
+
         anti_det_cfg = acc_settings.get("anti_detection", {}) or {}
         _sb_override = anti_det_cfg.get("show_browser")
         eff_headless_mode = headless_mode if _sb_override is None else (not bool(_sb_override))
@@ -1128,30 +1293,21 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         _wu_override = str(anti_det_cfg.get("warmup_mode") or "").strip().lower()
         eff_warmup_mode = _wu_override if _wu_override in ("always", "startup_only", "wait_only", "migration", "off") else startup_warmup_mode
 
-        dm_passcode = str(acc_settings.get("dm_passcode", "") or "").strip()
-        if not dm_passcode:
-            dm_passcode = get_acc_val(acc, ["dmパスコード", "パスコード", "暗号化パスコード", "暗号化キー", "暗号化dm", "pin", "dmpin", "復号", "2fa", "認証コード", "dmpasscode", "passcode"], "").strip()
-        if not dm_passcode:
-            try:
-                from db_manager import get_saved_passcodes
-                saved_passes = get_saved_passcodes(base_dir)
-                dm_passcode = saved_passes.get(clean_account_id, "") or saved_passes.get(normalize_screen_name(account_id), "") or saved_passes.get(str(account_id).strip(), "")
-            except Exception:
-                pass
-
-        target_mode = acc_settings.get("target_mode") or get_acc_val(acc, ["取得モード", "対象取得モード", "ターゲットモード", "検索モード", "モード", "抽出モード"], "").strip()
-        scroll_limit = acc_settings.get("scroll_limit", 5)
-        target_read_limit = acc_settings.get("target_count", 15)
-        reply_url_loop_limit = max(0, int(acc_settings.get("reply_url_loop_limit", 0)))
-        reply_parent_hop_limit = max(0, int(acc_settings.get("reply_parent_hop_limit", 15)))
-        block_media = "1" if low_spec_mode else normalize_media_block_mode(acc_settings.get("block_media", "2"), default="2")
-        active_hours_spec = str(acc_settings.get("active_hours", "") or get_acc_val(acc, ["稼働時間帯", "稼働時間", "営業時間", "実行時間帯", "activehours"], "") or "").strip()
-        ai_engine = acc_settings.get("ai_engine", "gemini")
-        ai_model = str(acc_settings.get("ai_model", "") or "").strip()
-        ai_fallback_models = str(acc_settings.get("ai_fallback_models", "") or "").strip()
-        ai_dedicated_window = bool(acc_settings.get("ai_dedicated_window", True))
-        ai_api_key = acc_settings.get("ai_api_key", "")
-        ai_prompt_extra = acc_settings.get("ai_prompt", "")
+        _init_bundle = _resolve_domain_bundle("")
+        dm_passcode = _init_bundle["dm_passcode"]
+        target_mode = _init_bundle["target_mode"]
+        scroll_limit = _init_bundle["scroll_limit"]
+        target_read_limit = _init_bundle["target_read_limit"]
+        reply_url_loop_limit = _init_bundle["reply_url_loop_limit"]
+        reply_parent_hop_limit = _init_bundle["reply_parent_hop_limit"]
+        block_media = _init_bundle["block_media"]
+        active_hours_spec = _init_bundle["active_hours"]
+        ai_engine = _init_bundle["ai_engine"]
+        ai_model = _init_bundle["ai_model"]
+        ai_fallback_models = _init_bundle["ai_fallback_models"]
+        ai_dedicated_window = _init_bundle["ai_dedicated_window"]
+        ai_api_key = _init_bundle["ai_api_key"]
+        ai_prompt_extra = _init_bundle["ai_prompt"]
 
         # サーキットブレーカー / 稼働時間帯の事前チェック (Chrome起動前に判定して省メモリ)
         is_paused, pause_info = health_mgr.is_paused(clean_account_id)
@@ -1168,10 +1324,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             set_current_logger(None)
             return min_sec if 'min_sec' in locals() else 60.0, max_sec if 'max_sec' in locals() else 120.0
 
-        target_min_sec = float(acc_settings.get("target_min_sec", 60.0))
-        target_max_sec = float(acc_settings.get("target_max_sec", 150.0))
-        if target_min_sec > target_max_sec:
-            target_min_sec, target_max_sec = target_max_sec, target_min_sec
+        target_min_sec = _init_bundle["target_min_sec"]
+        target_max_sec = _init_bundle["target_max_sec"]
 
         # アクション個別設定の取得 (DM, いいね, フォロー, リプライ, 引用RT, リプライAI生成, 引用RT AI生成)
         actions_cfg = acc_settings.get("actions", {})
@@ -1183,14 +1337,74 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         reply_ai_cfg = actions_cfg.get("reply_ai", {})
         quote_ai_cfg = actions_cfg.get("quote_ai", {})
 
+        def _format_days_hours(rem_sec: float) -> str:
+            total_min = max(1, int(rem_sec // 60) + 1)
+            days_i = total_min // (24 * 60)
+            hrs_i = (total_min % (24 * 60)) // 60
+            mins_i = total_min % 60
+            if days_i > 0:
+                return f"{days_i}日{hrs_i}時間"
+            if hrs_i > 0:
+                return f"{hrs_i}時間{mins_i}分"
+            return f"{mins_i}分"
+
+        def _resolve_effective_shadowban_cfg() -> tuple[bool, float]:
+            if acc_settings.get("common_sheet_found"):
+                common_sg = acc_settings.get("safety_guard") or {}
+                chk = bool(common_sg.get("shadowban_check_enabled", True))
+                try:
+                    c_days_raw = common_sg.get("shadowban_cooldown_days", 7.0)
+                    c_days = max(0.0, float(7.0 if c_days_raw is None else c_days_raw))
+                except Exception:
+                    c_days = 7.0
+                return chk, c_days
+
+            enabled_chk_candidates = []
+            days_candidates = []
+            for dom_k in ("reply", "quote", "dm"):
+                p_dom = per_action_cfg.get(dom_k)
+                if not isinstance(p_dom, dict):
+                    continue
+                act_en = bool((p_dom.get("action") or {}).get("enabled", False))
+                sg_dom = p_dom.get("safety_guard") or {}
+                if act_en:
+                    if "shadowban_check_enabled" in sg_dom:
+                        enabled_chk_candidates.append(bool(sg_dom.get("shadowban_check_enabled", True)))
+                    if sg_dom.get("shadowban_cooldown_days") is not None:
+                        try:
+                            days_candidates.append(max(0.0, float(sg_dom.get("shadowban_cooldown_days", 7.0))))
+                        except Exception:
+                            pass
+            eff_chk = any(enabled_chk_candidates) if enabled_chk_candidates else bool(_init_bundle.get("sg_shadowban_check", True))
+            eff_days = days_candidates[0] if days_candidates else float(_init_bundle.get("sg_shadowban_days", 7.0))
+            return eff_chk, max(0.0, eff_days)
+
+        eff_sb_check_enabled, eff_sb_cooldown_days = _resolve_effective_shadowban_cfg()
+        dm_incoming_cfg = (per_action_cfg.get("dm") or {}).get("incoming_reply") or {}
+        reply_incoming_cfg = (per_action_cfg.get("reply") or {}).get("incoming_reply") or {}
+        dm_mode_is_on = bool(dm_cfg.get("enabled", False)) or bool(dm_incoming_cfg.get("enabled", False))
+        pre_sb_in_cooldown, pre_sb_info = health_mgr.get_shadowban_state(
+            clean_account_id,
+            cooldown_days_override=eff_sb_cooldown_days,
+        )
+        if pre_sb_in_cooldown and not dm_mode_is_on and not delete_only_mode:
+            rem_txt = _format_days_hours(float(pre_sb_info.get("remaining_sec") or 0.0))
+            log(f"🛡️ [シャドウバン放置スキップ] アカウント [@{clean_account_id}] はシャドウバン復旧待機期間中です（残り約{rem_txt} / DMモードOFFのためリプライ・いいね・フォローを停止して放置中）")
+            set_current_logger(None)
+            return min_sec if 'min_sec' in locals() else 60.0, max_sec if 'max_sec' in locals() else 120.0
+
         def parse_mode_list(raw_mode_val: str) -> list[tuple[str, str]]:
-            raw_s = str(raw_mode_val or "").strip()
-            mode_clean = raw_s.replace(chr(10), ",").replace(chr(13), ",").replace("　", " ")
+            raw_s = unicodedata.normalize("NFKC", str(raw_mode_val or "")).strip()
+            raw_s = raw_s.replace("\r\n", "\n").replace("\r", "\n")
+            raw_s = re.sub(r'\n+\s*(url)\b', r'\1', raw_s, flags=re.IGNORECASE)
+            mode_clean = raw_s.replace(chr(10), ",").replace("　", " ")
             parts = [p.strip() for p in re.split(r'[,、+/|]', mode_clean) if p.strip()]
             parsed = []
             for part in parts:
-                p_clean = part.replace(" ", "").replace("（", "(").replace("）", ")").lower()
-                if any(k in p_clean for k in ["リプライ", "reply"]):
+                p_clean = part.replace(" ", "").replace("(", "(").replace(")", ")").lower()
+                if p_clean == "url":
+                    continue
+                if any(k in p_clean for k in ["リプライ", "リプ", "reply", "with_replies"]):
                     parsed.append(("URL_REPLY", f"URLリスト（リプライ） ({part})"))
                 elif ("home" in p_clean or "ホーム" in p_clean) and any(k in p_clean for k in ["フォロー中", "following"]):
                     parsed.append(("HOME_FOLLOWING", f"HOMEフォロー中 ({part})"))
@@ -1206,17 +1420,17 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     parsed.append(("NEWS", f"ニュース ({part})"))
                 elif any(k in p_clean for k in ["トレンド", "trend"]):
                     parsed.append(("TRENDS", f"トレンド ({part})"))
-                elif p_clean in ["1", "1番", "１", "１番", "①", "01"] or any(k in p_clean for k in ["検索", "キーワード", "search", "keyword", "クエリ", "最新"]):
+                elif p_clean in ["1", "1番", "①", "01"] or any(k in p_clean for k in ["検索", "キーワード", "search", "keyword", "クエリ", "最新"]):
                     parsed.append(("SEARCH_LATEST", f"検索最新 ({part})"))
                 elif "おすすめ" in p_clean:
                     parsed.append(("HOME_FOR_YOU", f"HOMEおすすめ ({part})"))
-                elif p_clean in ["2", "2番", "２", "２番", "②", "02"]:
+                elif p_clean in ["2", "2番", "②", "02"]:
                     parsed.append(("URL_REPLY", f"URLリスト（リプライ） ({part})"))
-                elif p_clean in ["3", "3番", "３", "３番", "③", "03"]:
+                elif p_clean in ["3", "3番", "③", "03"]:
                     parsed.append(("URL_FOLLOW", f"URLリスト（フォロー） ({part})"))
-                elif p_clean in ["4", "4番", "４", "４番", "④", "04"] or any(k in p_clean for k in ["リスト", "ターゲット", "履歴", "list"]):
+                elif p_clean in ["4", "4番", "④", "04"] or any(k in p_clean for k in ["リスト", "ターゲット", "履歴", "list"]):
                     parsed.append(("LIST", f"リスト送信 ({part})"))
-                elif p_clean in ["5", "5番", "５", "５番", "⑤", "05"] or any(k in p_clean for k in ["相互フォロー", "相互", "mutual"]):
+                elif p_clean in ["5", "5番", "⑤", "05"] or any(k in p_clean for k in ["相互フォロー", "相互", "mutual"]):
                     parsed.append(("MUTUAL", f"相互フォロー検索 ({part})"))
                 else:
                     parsed.append(("SEARCH_LATEST", f"検索最新 ({part})"))
@@ -1241,9 +1455,14 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         cycle_min_sec, cycle_max_sec = account_min_sec, account_max_sec
         processed_count = 0
 
-        acc_dm_templates = config_mgr.load_dm_templates(target_path_override=acc_target_path) or dm_templates
-        acc_reply_templates = config_mgr.load_reply_templates(target_path_override=acc_target_path) or reply_templates
-        acc_quote_templates = config_mgr.load_quote_templates(target_path_override=acc_target_path) or quote_templates
+        acc_fixed_text_cfg_map = {
+            "dm": config_mgr.load_fixed_text_settings(target_path_override=acc_target_path, action_type="dm"),
+            "reply": config_mgr.load_fixed_text_settings(target_path_override=acc_target_path, action_type="reply"),
+            "quote": config_mgr.load_fixed_text_settings(target_path_override=acc_target_path, action_type="quote"),
+        }
+        acc_dm_templates = acc_fixed_text_cfg_map["dm"].get("fixed_texts") or config_mgr.load_dm_templates(target_path_override=acc_target_path) or dm_templates
+        acc_reply_templates = acc_fixed_text_cfg_map["reply"].get("fixed_texts") or config_mgr.load_reply_templates(target_path_override=acc_target_path) or reply_templates
+        acc_quote_templates = acc_fixed_text_cfg_map["quote"].get("fixed_texts") or config_mgr.load_quote_templates(target_path_override=acc_target_path) or quote_templates
         acc_search_keywords_map = {
             "dm": config_mgr.load_search_keywords(target_path_override=acc_target_path, action_type="dm"),
             "reply": config_mgr.load_search_keywords(target_path_override=acc_target_path, action_type="reply"),
@@ -1267,44 +1486,57 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         acc_quote_prompt_cfg = config_mgr.load_ai_prompt_config(target_path_override=acc_target_path, legacy_extra_prompt=ai_prompt_extra, action_type="quote")
         acc_prompt_setting = str(acc_reply_prompt_cfg.get("instruction") or "").strip()
 
-        target_filter_cfg = acc_settings.get("target_filter", {}) or {}
-        tf_mode = normalize_target_filter_mode(target_filter_cfg.get("mode", "off"))
-        tf_target_cond = str(target_filter_cfg.get("target_condition") or "").strip()
-        tf_exclude_cond = str(target_filter_cfg.get("exclude_condition") or "").strip()
-        tf_ng_words = parse_ng_words_list(target_filter_cfg.get("ng_words", ""))
-        tf_fetch_profile = bool(target_filter_cfg.get("fetch_profile_and_posts", True))
-        tf_strict_no_fallback = bool(target_filter_cfg.get("strict_no_fallback", True))
+        def _sync_acc_excel_fingerprint() -> str:
+            try:
+                cur_fp = config_mgr.compute_account_excel_fingerprint(clean_account_id, target_path_override=acc_target_path)
+                if cur_fp:
+                    db_mgr.set_meta("excel_fingerprint", cur_fp)
+                return cur_fp
+            except Exception:
+                return ""
 
-        skip_behavior_cfg = acc_settings.get("skip_behavior", {}) or {}
-        skip_retry_enabled = bool(skip_behavior_cfg.get("retry_same_ai_enabled", True))
+        acc_excel_fp = config_mgr.compute_account_excel_fingerprint(clean_account_id, target_path_override=acc_target_path)
+        prev_acc_excel_fp = db_mgr.get_meta("excel_fingerprint", "")
+        if acc_excel_fp and prev_acc_excel_fp != acc_excel_fp:
+            if prev_acc_excel_fp:
+                log(f"🔄 【最新Excel再読込】@{clean_account_id} のExcel変更（行・ログの削除・切り抜き・移動等）を検知したため、前回の残ターゲット・リプライ親ホップ・再開位置を引き継がずリセットします。")
+            account_resume_state.pop(clean_account_id, None)
+            account_mode_progress.pop(clean_account_id, None)
+            db_mgr.clear_url_reply_hop_state()
+            db_mgr.set_meta("excel_fingerprint", acc_excel_fp)
         try:
-            skip_retry_count = max(1, int(skip_behavior_cfg.get("retry_same_ai_count", 3) or 1))
+            db_mgr.prune_cursor_meta_against_excel(
+                keywords_by_kind=acc_search_keywords_map,
+                reply_urls_by_kind=acc_reply_urls_map,
+                follow_urls_by_kind=acc_follow_urls_map,
+            )
         except Exception:
-            skip_retry_count = 3
-        eff_same_ai_attempts = skip_retry_count if skip_retry_enabled else 1
-        try:
-            skip_wait_min_min = max(0.0, float(skip_behavior_cfg.get("skip_wait_min_minutes", 0.0) or 0.0))
-        except Exception:
-            skip_wait_min_min = 0.0
-        try:
-            skip_wait_max_min = max(0.0, float(skip_behavior_cfg.get("skip_wait_max_minutes", 0.0) or 0.0))
-        except Exception:
-            skip_wait_max_min = 0.0
-        if skip_wait_min_min > skip_wait_max_min:
-            skip_wait_min_min, skip_wait_max_min = skip_wait_max_min, skip_wait_min_min
-        record_db_on_skip = bool(skip_behavior_cfg.get("record_db_on_skip", False))
-        ai_output_ng_check_enabled = bool(skip_behavior_cfg.get("ai_output_ng_check_enabled", True))
-        raw_ai_output_ng_words = list(acc_settings.get("ai_output_ng_words") or [])
-        eff_ai_output_ng_words = raw_ai_output_ng_words if ai_output_ng_check_enabled else []
+            pass
 
-        safety_guard_cfg = acc_settings.get("safety_guard", {}) or {}
-        sg_rate_limit_stop = bool(safety_guard_cfg.get("rate_limit_immediate_stop", True))
-        try:
-            sg_cooldown_hours = max(0.0, float(safety_guard_cfg.get("rate_limit_cooldown_hours", 12.0)))
-        except Exception:
-            sg_cooldown_hours = 12.0
-        sg_organic_browsing = bool(safety_guard_cfg.get("organic_browsing_enabled", True))
-        sg_duplicate_guard = bool(safety_guard_cfg.get("duplicate_text_guard_enabled", True))
+        tf_mode = _init_bundle["tf_mode"]
+        tf_target_cond = _init_bundle["tf_target_cond"]
+        tf_exclude_cond = _init_bundle["tf_exclude_cond"]
+        tf_ng_words = _init_bundle["tf_ng_words"]
+        tf_fetch_profile = _init_bundle["tf_fetch_profile"]
+        tf_strict_no_fallback = _init_bundle["tf_strict_no_fallback"]
+        active_filter_signature = _init_bundle["tf_signature"]
+
+        skip_retry_enabled = _init_bundle["skip_retry_enabled"]
+        skip_retry_count = _init_bundle["skip_retry_count"]
+        eff_same_ai_attempts = _init_bundle["eff_same_ai_attempts"]
+        skip_wait_min_min = _init_bundle["skip_wait_min_min"]
+        skip_wait_max_min = _init_bundle["skip_wait_max_min"]
+        record_db_on_skip = _init_bundle["record_db_on_skip"]
+        ai_output_ng_check_enabled = _init_bundle["ai_output_ng_check_enabled"]
+        eff_ai_output_ng_words = _init_bundle["eff_ai_output_ng_words"]
+
+        sg_rate_limit_stop = _init_bundle["sg_rate_limit_stop"]
+        sg_cooldown_hours = _init_bundle["sg_cooldown_hours"]
+        sg_organic_browsing = _init_bundle["sg_organic_browsing"]
+        sg_duplicate_guard = _init_bundle["sg_duplicate_guard"]
+        cur_action_memo = str(_init_bundle.get("memo", "") or "")
+        cur_fixed_daily_max = int(_init_bundle.get("fixed_daily_max", 0) or 0)
+        cur_ai_daily_max = int(_init_bundle.get("ai_daily_max", 0) or 0)
 
         def match_fast_ng_word(*texts) -> str:
             if not tf_ng_words:
@@ -1326,7 +1558,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         log(f"\n{'='*58}")
         log(f"🚀 アカウント [{account_id}] ({acc_idx}/{total_acc_count}件目) のスロット{active_slot}セッションを開始します")
         log(f"   📂 ターゲット/設定ファイル: {os.path.basename(acc_target_path)} (個別動作設定シート適用)")
-        log(f"   ⏰ 稼働時間帯: {active_hours_spec or '24時間 (終日稼働)'}")
+        log(f"   ⏰ 稼働時間帯(投稿時間): {active_hours_spec or '24時間 (終日稼働)'}")
         _bm_label_map = {
             "2": "2=安全軽量 (タイムライン画像・動画のみ遮断 / フォント・UI維持・推奨)",
             "1": "1=全遮断 (画像・動画・フォント全ブロック / 超高速)",
@@ -1336,7 +1568,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         log(f"   スクロール上限: {scroll_limit}回 / 読み込みターゲット件数上限: {target_read_limit}件 / URLリプライ巡回上限: {'全件' if reply_url_loop_limit == 0 else str(reply_url_loop_limit) + '件'} / 親ホップ上限: {reply_parent_hop_limit}回")
         log(f"   AIエンジン: {ai_engine}" + (f" (固定モデル: {ai_model})" if ai_model else " (モデル: 既定自動)") + (f" | フォールバック: {ai_fallback_models}" if ai_fallback_models else " | フォールバック: 自動切替ON"))
         log(f"   AI専用ウィンドウ連携: {'ON (専用ウィンドウ起動・連携)' if ai_dedicated_window else 'OFF (API直接生成)'}")
-        log(f"   📋 アクション個別設定 (アカウント名.xlsx「動作設定」シート準拠):")
+        log(f"   📋 アクション個別設定 ({'DM / リプライ / 引用リツイート シート準拠' if has_split_action_sheets else '「動作設定」シート準拠'}):")
         action_label_map = {
             "dm": "命令実行 DM",
             "like": "命令実行 いいね",
@@ -1357,28 +1589,40 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 like_flag_lbl = 'ON' if a_cfg.get('like_enabled') else 'OFF'
                 follow_flag_lbl = 'ON' if a_cfg.get('follow_enabled') else 'OFF'
                 log(f"      ・{act_title}: モード=[{act_mode_str}], 間隔={a_cfg.get('min_interval', 0):.0f}〜{a_cfg.get('max_interval', 0):.0f}秒, 連続={a_cfg.get('min_batch', 1)}〜{a_cfg.get('max_batch', 1)}件, AI生成={ai_flag_lbl}, いいね={like_flag_lbl}, フォロー={follow_flag_lbl}")
-        if not active_action_jobs and tf_mode == "extract_only":
-            extract_goal = max(1, int(target_read_limit or 10))
-            active_action_jobs = [(
-                "dm",
-                "合格者抽出 (送信なし)",
-                {
-                    "enabled": True,
-                    "mode": target_mode or "検索最新",
-                    "min_interval": 300.0,
-                    "max_interval": 900.0,
-                    "min_batch": extract_goal,
-                    "max_batch": extract_goal,
-                    "ai_gen": False,
-                    "like_enabled": False,
-                    "follow_enabled": False,
-                },
-            )]
         if not active_action_jobs:
+            extract_dom = ""
+            for dk in ("dm", "reply", "quote"):
+                if dk in per_action_cfg and normalize_target_filter_mode((per_action_cfg[dk].get("target_filter") or {}).get("mode", "off")) == "extract_only":
+                    extract_dom = dk
+                    break
+            if tf_mode == "extract_only" or extract_dom:
+                ext_b = _resolve_domain_bundle(extract_dom)
+                extract_goal = max(1, int(ext_b["target_read_limit"] or 10))
+                active_action_jobs = [(
+                    extract_dom or "dm",
+                    "合格者抽出 (送信なし)",
+                    {
+                        "enabled": True,
+                        "mode": ext_b["target_mode"] or "検索最新",
+                        "min_interval": 300.0,
+                        "max_interval": 900.0,
+                        "min_batch": extract_goal,
+                        "max_batch": extract_goal,
+                        "ai_gen": False,
+                        "like_enabled": False,
+                        "follow_enabled": False,
+                    },
+                )]
+        if dm_incoming_cfg.get("enabled"):
+            log(f"      ・受信DM自動返信: ON (AI生成={'ON' if dm_incoming_cfg.get('ai_gen') else 'OFF'} / 1回上限={dm_incoming_cfg.get('max_per_run', 3)}件 / 固定1日上限={dm_incoming_cfg.get('fixed_daily_max', 0) or '無制限'} / AI1日上限={dm_incoming_cfg.get('ai_daily_max', 0) or '無制限'})")
+        if reply_incoming_cfg.get("enabled"):
+            log(f"      ・受信リプ自動返信: ON (AI生成={'ON' if reply_incoming_cfg.get('ai_gen') else 'OFF'} / 1回上限={reply_incoming_cfg.get('max_per_run', 3)}件 / 固定1日上限={reply_incoming_cfg.get('fixed_daily_max', 0) or '無制限'} / AI1日上限={reply_incoming_cfg.get('ai_daily_max', 0) or '無制限'})")
+        if not active_action_jobs and not dm_incoming_cfg.get("enabled") and not reply_incoming_cfg.get("enabled"):
             log("      ・⚠️ 有効なアクションがありません（すべてOFF設定）")
-        auto_delete_cfg = acc_settings.get("auto_delete", {}) or {}
+        account_auto_delete_cfg = acc_settings.get("auto_delete", {}) or {}
+        auto_delete_cfg = account_auto_delete_cfg
         try:
-            db_mgr.sync_pending_auto_delete_schedules(auto_delete_cfg)
+            db_mgr.sync_pending_auto_delete_schedules(account_auto_delete_cfg)
         except Exception:
             pass
         auto_del_labels = [
@@ -1438,7 +1682,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         ai_ng_lbl = f"1=ON ({len(eff_ai_output_ng_words)}語)" if ai_output_ng_check_enabled else "0=OFF"
         log(f"      ・AI生成/スキップ時設定: 同一AI再試行={skip_retry_lbl} / スキップ時待機={skip_wait_lbl} / スキップ時DB登録={'1=ON' if record_db_on_skip else '0=OFF'} / AI出力NG語句={ai_ng_lbl}")
         sg_stop_lbl = f"1=ON ({'当日停止' if sg_cooldown_hours <= 0.0 else f'{sg_cooldown_hours:g}時間待機'})" if sg_rate_limit_stop else "0=OFF"
-        log(f"      ・高度凍結回避ガード: 制限即停止={sg_stop_lbl} / 人間寄り道行動={'1=ON' if sg_organic_browsing else '0=OFF'} / 文面重複回避={'1=ON' if sg_duplicate_guard else '0=OFF'}")
+        sb_chk_lbl = f"1=ON (検知時{eff_sb_cooldown_days:g}日放置)" if eff_sb_check_enabled else "0=OFF"
+        log(f"      ・高度凍結回避ガード: 制限即停止={sg_stop_lbl} / 人間寄り道行動={'1=ON' if sg_organic_browsing else '0=OFF'} / 文面重複回避={'1=ON' if sg_duplicate_guard else '0=OFF'} / シャドウバン監視={sb_chk_lbl}")
         if delete_only_mode:
             log("      ・🧹 [起動モード] 自動削除・解除 期限到来のため削除処理のみ先行実行します")
         log(f"{'='*58}")
@@ -1581,6 +1826,114 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             # アカウントログイン直後の一時停止チェック (アカウント編集したい場合に対応)
             check_pause_state(f"アカウント @{account_id} ログイン直後")
 
+            # --- ★ シャドウバンチェック（https://shadowbanradar.com/ja）＆自動復旧処理 ---
+            shadowban_dm_only_mode = False
+
+            def _apply_shadowban_dm_only_mode():
+                nonlocal active_action_jobs, shadowban_dm_only_mode
+                shadowban_dm_only_mode = True
+                dm_only_jobs = []
+                for ak_j, at_j, ac_j in active_action_jobs:
+                    if ak_j == "dm":
+                        safe_dm_cfg = dict(ac_j or {})
+                        safe_dm_cfg["like_enabled"] = False
+                        safe_dm_cfg["follow_enabled"] = False
+                        dm_only_jobs.append((ak_j, at_j, safe_dm_cfg))
+                active_action_jobs = dm_only_jobs
+
+            cur_sb_in_cd, cur_sb_info = health_mgr.get_shadowban_state(
+                clean_account_id,
+                cooldown_days_override=eff_sb_cooldown_days,
+            )
+            if cur_sb_in_cd:
+                rem_txt = _format_days_hours(float(cur_sb_info.get("remaining_sec") or 0.0))
+                if dm_mode_is_on:
+                    _apply_shadowban_dm_only_mode()
+                    log(f"🛡️ [シャドウバン放置期間中・DM継続] @{clean_account_id} は復旧待機中のためリプライ・いいね・フォロー（＆連動いいね/フォロー）を停止し、DMのみ継続します（残り約{rem_txt}）。")
+                else:
+                    log(f"🛡️ [シャドウバン放置期間中] @{clean_account_id} は復旧待機中のため停止して終了します（残り約{rem_txt}）。")
+                    browser_ctrl.close()
+                    return min_sec, max_sec
+            elif eff_sb_check_enabled and not delete_only_mode:
+                if cur_sb_info.get("shadowban_active"):
+                    log(f"⏰ [シャドウバン放置期間満了] @{clean_account_id} の放置期間（{eff_sb_cooldown_days:g}日）が経過したため、https://shadowbanradar.com/ja で再チェックします...")
+                else:
+                    log(f"🔍 [シャドウバンチェック] https://shadowbanradar.com/ja で @{clean_account_id} を検査しています...")
+
+                sb_res = browser_ctrl.check_shadowban_radar(
+                    clean_account_id,
+                    timeout_sec=60.0,
+                    stop_checker=lambda: check_app_termination(base_dir, browser_ctrl),
+                )
+                sb_status = str(sb_res.get("status") or "ERROR").upper()
+                sb_details = str(sb_res.get("details") or "").strip()
+
+                if sb_status == "CLEAN":
+                    if cur_sb_info.get("shadowban_active"):
+                        health_mgr.clear_shadowban_state(clean_account_id)
+                        log(f"✅ [シャドウバン解除確認] @{clean_account_id} は制限なしと判定されました！リプライ・いいね・フォローを再開します。")
+                    else:
+                        log(f"✅ [シャドウバンチェック正常] @{clean_account_id} はシャドウバン未検出です。")
+                elif sb_status == "SHADOWBANNED":
+                    log(f"🚨 【シャドウバン検知】@{clean_account_id} でシャドウバンが検出されました ({sb_details})！")
+                    log("   ⛔ まずリプライ・いいね・フォロー（および引用RT）を停止し、既存ポスト／リプライの全削除を実行します...")
+                    _apply_shadowban_dm_only_mode()
+
+                    del_all_res = browser_ctrl.delete_all_posts_and_replies(
+                        clean_account_id,
+                        stop_checker=lambda: check_app_termination(base_dir, browser_ctrl),
+                        pause_checker=lambda: check_pause_state("シャドウバン全削除中", browser_ctrl),
+                        logger=log,
+                    )
+                    total_wiped = int(del_all_res.get("deleted_count", 0)) + int(del_all_res.get("deleted_reposts", 0))
+
+                    raw_appeal = str(
+                        (acc_settings.get("safety_guard") or {}).get("shadowban_appeal_text")
+                        or _init_bundle.get("sg_shadowban_appeal")
+                        or ""
+                    ).strip()
+                    if raw_appeal:
+                        appeal_post_text = (
+                            raw_appeal
+                            .replace("{account_id}", clean_account_id)
+                            .replace("{アカウントID}", clean_account_id)
+                            .replace("{アカウントid}", clean_account_id)
+                            .replace("{id}", clean_account_id)
+                            .replace("{name}", clean_account_id)
+                        )
+                    else:
+                        appeal_post_text = (
+                            "@michaelo\n"
+                            "　\n"
+                            "@Safety\n"
+                            "　\n"
+                            "@support\n\n"
+                            f"Please review @{clean_account_id} .My posts don't appear in search results, and my replies are hidden. I've deleted all potentially violating content. Please review my account and restore its visibility, including posts, replies, and timeline."
+                        )
+                    log(f"📝 [シャドウバン復旧要請ポスト投稿] @{clean_account_id} の解除要請ポストを投稿します...")
+                    appeal_st, appeal_det = browser_ctrl.publish_post(appeal_post_text)
+                    if appeal_st == "SUCCESS":
+                        log(f"   ✅ 復旧要請ポストを投稿しました（{appeal_det}）")
+                    else:
+                        log(f"   ⚠️ 復旧要請ポスト結果: {appeal_st} ({appeal_det})")
+
+                    health_mgr.set_shadowban_cooldown(
+                        clean_account_id,
+                        cooldown_days=eff_sb_cooldown_days,
+                        detected_summary=sb_details,
+                        appeal_posted=(appeal_st == "SUCCESS"),
+                        deleted_count=total_wiped,
+                    )
+
+                    if (dm_mode_is_on and (active_action_jobs or dm_incoming_cfg.get("enabled"))):
+                        log(f"📩 [DMモードON・停止せず継続] @{clean_account_id} のリプライ・いいね・フォローは {eff_sb_cooldown_days:g}日間停止し、このままDMのみ送信します！")
+                    else:
+                        log(f"🛌 [シャドウバン放置開始] @{clean_account_id} は既存ポスト/リプライ全削除＆要請ポスト投稿を完了し、{eff_sb_cooldown_days:g}日間停止・放置します（DMモードOFF）。")
+                        browser_ctrl.close()
+                        return min_sec, max_sec
+                else:
+                    log(f"⚠️ [シャドウバンチェック保留] @{clean_account_id}: {sb_details or 'サイト確認エラー'}（誤削除防止のため今回は通常動作へ進みます）")
+
             def _format_delay_human(delay_sec: float) -> str:
                 sec = max(0, int(round(delay_sec)))
                 if sec < 60:
@@ -1638,7 +1991,9 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     ("quote", "QUOTE", "引用RT削除", "[自動削除済]"),
                 ]
                 for d_key, db_act, del_lbl, hist_tag in del_specs:
-                    d_cfg = auto_delete_cfg.get(d_key) or {}
+                    if shadowban_dm_only_mode and d_key in ("reply", "quote"):
+                        continue
+                    d_cfg = account_auto_delete_cfg.get(d_key) or {}
                     if not d_cfg.get("enabled"):
                         continue
                     max_run = max(0, int(d_cfg.get("max_per_run", 10) or 0))
@@ -1689,21 +2044,28 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 return min_sec, max_sec
 
             # AIアクションが有効な場合、専用ウィンドウ連携ONまたはWeb AIエンジン/URL指定時は即座に専用ウィンドウを起動・遷移しておく
-            uses_ai_in_jobs = any((a_cfg.get("ai_gen") or a_key.endswith("_ai")) for a_key, _, a_cfg in active_action_jobs) or (tf_mode != "off" and bool(active_action_jobs))
-            if uses_ai_in_jobs and ai_engine and str(ai_engine).strip().lower() not in ["none", "off", "無効"]:
+            first_ai_init_spec = None
+            for ak_chk, _, ac_chk in active_action_jobs:
+                dom_b = _resolve_domain_bundle(_action_domain_for_key(ak_chk))
+                needs_ai_dom = bool(ac_chk.get("ai_gen") or ak_chk.endswith("_ai") or dom_b["tf_mode"] != "off")
+                eng_chk = dom_b["ai_engine"]
+                if needs_ai_dom and eng_chk and str(eng_chk).strip().lower() not in ["none", "off", "無効"]:
+                    first_ai_init_spec = dom_b
+                    break
+            if first_ai_init_spec is not None:
                 try:
                     from ai_generator import AIGenerator, AIDedicatedWindowManager
-                    if AIGenerator.should_launch_ai_window(ai_engine, ai_api_key, ai_dedicated_window):
-                        eff_eng, eff_url = AIGenerator.resolve_engine_and_url(ai_engine, ai_api_key)
+                    if AIGenerator.should_launch_ai_window(first_ai_init_spec["ai_engine"], first_ai_init_spec["ai_api_key"], first_ai_init_spec["ai_dedicated_window"]):
+                        eff_eng, eff_url = AIGenerator.resolve_engine_and_url(first_ai_init_spec["ai_engine"], first_ai_init_spec["ai_api_key"])
                         log(f"🪟 [AI専用ウィンドウ] AI生成専用ブラウザウィンドウを起動・準備しています (エンジン: {eff_eng}" + (f" / URL: {eff_url}" if eff_url else "") + ")...")
                         AIDedicatedWindowManager.get_or_create_ai_page(
                             browser_ctrl.playwright,
                             headless=eff_headless_mode,
                             base_dir=base_dir,
-                            initial_engine=ai_engine,
-                            has_api_key=AIGenerator.has_api_key(ai_engine, ai_api_key),
+                            initial_engine=first_ai_init_spec["ai_engine"],
+                            has_api_key=AIGenerator.has_api_key(first_ai_init_spec["ai_engine"], first_ai_init_spec["ai_api_key"]),
                             slot_id=active_slot,
-                            connection_url=ai_api_key
+                            connection_url=first_ai_init_spec["ai_api_key"]
                         )
                 except Exception as ai_win_e:
                     log(f"   ⚠️ AI専用ウィンドウ先行起動通知: {ai_win_e}")
@@ -1796,6 +2158,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             "ステータス": "未送信",
                             "表示名": d_name
                         })
+                if tf_mode == "off" and found_items:
+                    acc_excel_fp = _sync_acc_excel_fingerprint() or acc_excel_fp
 
             def collect_targets_for_mode(m_type: str, m_label: str, act_key: str = "dm", force_refresh: bool = False, collect_limit_override: int = 0) -> list[dict]:
                 db_action_type = db_action_map.get(act_key, act_key.upper())
@@ -1816,7 +2180,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 if tf_mode != "off" and m_type != "LIST" and eff_read_limit > 0 and collect_limit_override <= 0:
                     eff_read_limit = max(eff_read_limit * 4, 40)
 
-                cache_key = (m_type, db_action_type)
+                cache_key = (m_type, db_action_type, cmd_kind)
                 if not force_refresh and cache_key in mode_targets_cache:
                     cached = mode_targets_cache[cache_key]
                     log(f"   ♻️ [{m_label}/{db_action_type}] 収集済みキャッシュから {len(cached)} 件の完全新規ターゲットを再利用します")
@@ -1957,8 +2321,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             db_mgr.set_meta(kw_meta_key, save_kw)
                             db_mgr.record_meta_history_item(kw_hist_key, save_kw, max_len=100)
                     else:
-                        kw_sheet_disp = f"検索_{cmd_suffix}" if cmd_kind != "default" else "検索キーワード"
-                        log(f"   ℹ️ [{m_label}] 「{kw_sheet_disp}」シートにキーワード未登録のため、「相互フォロー」で探索します。")
+                        kw_sheet_disp = f"{cmd_suffix}_リスト (検索キーワード列)" if cmd_kind != "default" else "検索キーワード"
+                        log(f"   ℹ️ [{m_label}] 「{kw_sheet_disp}」にキーワード未登録のため、「相互フォロー」で探索します。")
                         found = browser_ctrl.collect_targets_from_search("相互フォロー", search_type=stype_override, scroll_limit=scroll_limit, max_targets=eff_read_limit, should_skip_fn=should_skip_target, pre_filter_fn=ng_pre_filter_arg)
                         append_collected_items(found, f"{m_label}:相互フォロー", collected)
 
@@ -2010,10 +2374,18 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         )
                         single_url_mode = (reply_url_loop_limit == 0)
                         urls_to_visit = list(shuffled_reply_urls)
+                        source_urls_sig = hashlib.sha256(
+                            "\n".join(sorted({str(u).strip().rstrip("/").lower() for u in (cmd_reply_urls or []) if str(u).strip()})).encode("utf-8")
+                        ).hexdigest()
                         hop_state_key = f"url_reply_hop_state_{cmd_kind}"
                         saved_hop = db_mgr.get_meta_json(hop_state_key, {})
                         saved_hop_ts = float(saved_hop.get("updated_at") or 0.0) if isinstance(saved_hop, dict) else 0.0
-                        if isinstance(saved_hop, dict) and (saved_hop_ts <= 0.0 or (time.time() - saved_hop_ts) < 7 * 86400.0):
+                        saved_hop_sig = str(saved_hop.get("source_urls_sig") or "") if isinstance(saved_hop, dict) else ""
+                        if (
+                            isinstance(saved_hop, dict)
+                            and saved_hop_sig == source_urls_sig
+                            and (saved_hop_ts <= 0.0 or (time.time() - saved_hop_ts) < 7 * 86400.0)
+                        ):
                             visited_reply_accounts = {str(x).lower() for x in (saved_hop.get("visited_reply_accounts") or []) if str(x).strip()}
                             visited_parent_urls = {str(x).lower() for x in (saved_hop.get("visited_parent_urls") or []) if str(x).strip()}
                             pending_parent_urls = [str(x) for x in (saved_hop.get("pending_parent_urls") or []) if str(x).strip()][:120]
@@ -2030,6 +2402,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             try:
                                 db_mgr.set_meta_json(hop_state_key, {
                                     "updated_at": time.time(),
+                                    "source_urls_sig": source_urls_sig,
                                     "pending_parent_urls": pending_parent_urls[:120],
                                     "pending_hop_accounts": pending_hop_accounts[:120],
                                     "visited_parent_urls": list(visited_parent_urls)[-200:],
@@ -2165,8 +2538,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 if eff_read_limit <= 0 and len(collected) > 0:
                                     break
                     else:
-                        rep_sheet_disp = f"リプURL_{cmd_suffix}" if cmd_kind != "default" else "URLリスト_リプライ"
-                        log(f"   ℹ️ [URLリスト（リプライ）] 「{rep_sheet_disp}」シートに対象URLが未登録のためスキップします。")
+                        rep_sheet_disp = f"{cmd_suffix}_リスト (リプURL列)" if cmd_kind != "default" else "URLリスト_リプライ"
+                        log(f"   ℹ️ [URLリスト（リプライ）] 「{rep_sheet_disp}」に対象URLが未登録のためスキップします。")
 
                 elif m_type == "URL_FOLLOW":
                     if cmd_follow_urls:
@@ -2217,8 +2590,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             db_mgr.set_meta(fol_meta_key, save_follow_url)
                             db_mgr.record_meta_history_item(fol_hist_key, save_follow_url, max_len=100)
                     else:
-                        fol_sheet_disp = f"フォローURL_{cmd_suffix}" if cmd_kind != "default" else "URLリスト_フォロー"
-                        log(f"   ℹ️ [URLリスト（フォロー）] 「{fol_sheet_disp}」シートに対象URLが未登録のためスキップします。")
+                        fol_sheet_disp = f"{cmd_suffix}_リスト (フォローURL列)" if cmd_kind != "default" else "URLリスト_フォロー"
+                        log(f"   ℹ️ [URLリスト（フォロー）] 「{fol_sheet_disp}」に対象URLが未登録のためスキップします。")
 
                 elif m_type == "NEWS":
                     log(f"📰 [ニュース] 探索タブからランダムにワードを選び、DB未登録の話題のポスト(Top)を収集開始 (上限: {eff_read_limit}件)...")
@@ -2314,14 +2687,31 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 cached_profile_info: str = "",
                 cached_recent_posts: list[str] | None = None,
                 cached_quoted_text: str = "",
+                meta_out: dict | None = None,
             ) -> str:
                 db_act_kind = kind.upper()
                 recent_sent_list: list[str] = []
-                if sg_duplicate_guard:
-                    try:
-                        recent_sent_list = db_mgr.get_recent_sent_messages(clean_account_id, db_act_kind, limit=15)
-                    except Exception:
-                        recent_sent_list = []
+                seen_recent_set: set[str] = set()
+                try:
+                    for txt_db in (db_mgr.get_recent_sent_messages(clean_account_id, db_act_kind, limit=15) or []):
+                        s_db = str(txt_db or "").strip()
+                        if s_db and s_db not in seen_recent_set:
+                            seen_recent_set.add(s_db)
+                            recent_sent_list.append(s_db)
+                except Exception:
+                    pass
+                try:
+                    for txt_xl in (config_mgr.load_recent_sent_texts_from_excel(target_path_override=acc_target_path, action_type=kind, limit=15) or []):
+                        s_xl = str(txt_xl or "").strip()
+                        if s_xl and s_xl not in seen_recent_set:
+                            seen_recent_set.add(s_xl)
+                            recent_sent_list.append(s_xl)
+                except Exception:
+                    pass
+                recent_sent_list = recent_sent_list[:18]
+                if isinstance(meta_out, dict):
+                    meta_out["gen_mode"] = "AI" if use_ai else "固定"
+                    meta_out["ai_label"] = ""
 
                 if use_ai and ai_engine and str(ai_engine).strip().lower() not in ["none", "off", "無効"]:
                     try:
@@ -2424,8 +2814,9 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
 
                         eff_instr = str(eff_prompt_cfg.get("instruction") or "").strip()
                         base_custom_p = eff_instr if eff_prompt_cfg.get("has_sheet") else (eff_instr or ai_prompt_extra)
-                        ft_mode = str(eff_prompt_cfg.get("fixed_text_mode", "off") or "off").strip().lower()
-                        ft_list = [str(x).strip() for x in (eff_prompt_cfg.get("fixed_texts") or []) if str(x or "").strip()]
+                        eff_ft_cfg = acc_fixed_text_cfg_map.get(kind) or {}
+                        ft_mode = str(eff_ft_cfg.get("fixed_text_mode") or eff_prompt_cfg.get("fixed_text_mode") or "off").strip().lower()
+                        ft_list = [str(x).strip() for x in (eff_ft_cfg.get("fixed_texts") or eff_prompt_cfg.get("fixed_texts") or []) if str(x or "").strip()]
 
                         def _strip_fixed_footers(full_txt: str) -> str:
                             cleaned = str(full_txt or "").strip()
@@ -2470,6 +2861,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 my_account_id=clean_account_id,
                                 max_same_ai_attempts=eff_same_ai_attempts,
                                 output_ng_words=eff_ai_output_ng_words,
+                                recent_sent_messages=recent_sent_list,
                             )
                             if use_win_flow and not eff_headless_mode:
                                 try:
@@ -2494,7 +2886,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 return "SKIP", f"{AIGenerator.SKIP_SIGNAL_PREFIX}{ref_rsn}", "拒否応答"
                             if eff_ai_output_ng_words and AIGenerator.detect_ai_output_ng_word(cand, ng_words=eff_ai_output_ng_words)[0]:
                                 _, hit_ng_out = AIGenerator.detect_ai_output_ng_word(cand, ng_words=eff_ai_output_ng_words)
-                                log(f"   ⏭️ [AI出力NG語句スキップ] AI出力にExcel「AI出力NG語句」登録ワード「{hit_ng_out}」が含まれていたため、送信せず安全スキップします")
+                                log(f"   ⏭️ [AI出力NG語句スキップ] AI出力にExcel「共通設定・NG語句」登録ワード「{hit_ng_out}」が含まれていたため、送信せず安全スキップします")
                                 return "SKIP", f"{AIGenerator.SKIP_SIGNAL_PREFIX}AI出力NG語句「{hit_ng_out}」検知", "NG語句"
                             if AIGenerator.is_prompt_echo(cand, ""):
                                 if tf_mode != "off" and tf_strict_no_fallback:
@@ -2573,6 +2965,9 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                     if chosen_ft:
                                         out_cand = f"{out_cand.rstrip()}\n\n{chosen_ft}"
                                         log(f"   📌 [AI固定文章挿入/{ft_mode_lbl}] AI出力末尾に改行2つ空けて固定文章({len(chosen_ft)}文字)を結合しました")
+                                if isinstance(meta_out, dict):
+                                    meta_out["gen_mode"] = "AI"
+                                    meta_out["ai_label"] = str(used_ai_label or "").strip()
                                 return out_cand
                         else:
                             if tf_mode != "off" and tf_strict_no_fallback:
@@ -2585,17 +2980,32 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             return f"{AIGenerator.SKIP_SIGNAL_PREFIX}AI生成エラーのため誤爆防止スキップ"
                         log(f"   ⚠️ AI生成通知 ({ai_e}) → 定型テンプレートを使用します")
 
+                if isinstance(meta_out, dict):
+                    meta_out["gen_mode"] = "固定"
+                    meta_out["ai_label"] = ""
+                eff_ft_cfg = acc_fixed_text_cfg_map.get(kind) or {}
+                eff_ft_texts = [str(x).strip() for x in (eff_ft_cfg.get("fixed_texts") or []) if str(x or "").strip()]
+                eff_ft_mode = str(eff_ft_cfg.get("fixed_text_mode") or "off").strip().lower()
                 if kind == "dm":
-                    cands = acc_dm_templates or dm_templates
+                    cands = eff_ft_texts or acc_dm_templates or dm_templates
                     default_tpl = "{name}さん、はじめまして！ご連絡ありがとうございます。今後ともよろしくお願いいたします。"
                 elif kind == "reply":
-                    cands = acc_reply_templates or reply_templates
+                    cands = eff_ft_texts or acc_reply_templates or reply_templates
                     default_tpl = "大変参考になります！有益な情報をありがとうございます✨"
                 else:
-                    cands = acc_quote_templates or quote_templates
+                    cands = eff_ft_texts or acc_quote_templates or quote_templates
                     default_tpl = "大変有益なポストです！📌"
 
-                raw_msg = pick_next_template(kind, cands, default_tpl)
+                unique_nonempty = []
+                for c_item in (cands or []):
+                    cs_item = str(c_item or "").strip()
+                    if cs_item and cs_item not in unique_nonempty:
+                        unique_nonempty.append(cs_item)
+                if eff_ft_mode == "random" and unique_nonempty:
+                    raw_msg = random.choice(unique_nonempty)
+                    db_mgr.set_meta(f"last_used_template_{kind}", raw_msg)
+                else:
+                    raw_msg = pick_next_template(kind, cands, default_tpl)
                 formatted_msg = format_template_message(raw_msg, resolved_disp, target_screen_name, preserve_unresolved=True)
 
                 if sg_duplicate_guard and recent_sent_list:
@@ -2677,11 +3087,13 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 skip_db_tag = "DB登録あり" if record_db_on_skip else "DB登録なし"
                 skip_wait_tag = f"待機:{skip_wait_min_min:g}〜{skip_wait_max_min:g}分" if skip_wait_max_min > 0.0 else "待機なし"
 
+                target_source = str(target_item.get("取得元") or "").strip()
+                src_tag = f" [取得元: {target_source}]" if target_source else ""
                 log("")
                 if target_tweet_url:
-                    log(f"🎯 [{act_key.upper()} {target_idx}/{total_in_mode}] ターゲット: @{target_screen_name} (取得ツイート: {target_tweet_url}) 実行開始 (成功: {current_success_count}/{target_batch_goal}件)...")
+                    log(f"🎯 [{act_key.upper()} {target_idx}/{total_in_mode}] ターゲット: @{target_screen_name} (取得ツイート: {target_tweet_url}){src_tag} 実行開始 (成功: {current_success_count}/{target_batch_goal}件)...")
                 else:
-                    log(f"🎯 [{act_key.upper()} {target_idx}/{total_in_mode}] ターゲット: @{target_screen_name} 実行開始 (成功: {current_success_count}/{target_batch_goal}件)...")
+                    log(f"🎯 [{act_key.upper()} {target_idx}/{total_in_mode}] ターゲット: @{target_screen_name}{src_tag} 実行開始 (成功: {current_success_count}/{target_batch_goal}件)...")
 
                 browser_ctrl.ensure_page()
 
@@ -2716,8 +3128,9 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     prof_txt = str(target_item.get("プロフィール") or target_item.get("プロフィール情報") or target_item.get("profile_info") or "").strip()
                     recent_posts_list = list(target_item.get("直近ポスト") or [])
 
-                    # 既に同アカウント内の他アクションで選別済みなら結果を再利用
-                    cached_dec = session_filter_decisions.get(scr_cache_key)
+                    # 既に同アカウント内の同じ選別条件で選別済みなら結果を再利用
+                    eff_scr_cache_key = (scr_cache_key, active_filter_signature)
+                    cached_dec = session_filter_decisions.get(eff_scr_cache_key)
                     if cached_dec is not None:
                         c_pass, c_rsn, c_err = cached_dec
                         if not c_pass:
@@ -2738,7 +3151,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 db_mgr.record_sent(target_screen_name, account_id, db_action_type, "SKIPPED_NG_WORD", f"NGワード除外:{hit_ng1[:30]}", target_url=target_tweet_url)
                             if tf_mode != "extract_only":
                                 config_mgr.update_target_status(target_screen_name, f"NGワード除外({hit_ng1[:15]})", target_path_override=acc_target_path)
-                            session_filter_decisions[scr_cache_key] = (False, f"NGワード:{hit_ng1}", False)
+                            session_filter_decisions[eff_scr_cache_key] = (False, f"NGワード:{hit_ng1}", False)
                             return False, "SKIPPED_NG_WORD"
 
                         # 第2段階用情報収集: プロフィール自己紹介＋直近4件のポストを取得 (自然な閲覧スクロール付き)
@@ -2750,7 +3163,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                     if snap_unavail:
                                         log(f"   🚫 [選別除外/{snap_unavail}] @{target_screen_name} は利用不可のためブラックリスト登録してスキップ")
                                         db_mgr.record_sent(target_screen_name, account_id, db_action_type, "SUSPENDED", snap_unavail, target_url=target_tweet_url)
-                                        session_filter_decisions[scr_cache_key] = (False, snap_unavail, False)
+                                        session_filter_decisions[eff_scr_cache_key] = (False, snap_unavail, False)
                                         return False, "SUSPENDED"
                                     if not target_display_name and snap.get("display_name"):
                                         target_display_name = str(snap.get("display_name")).strip()
@@ -2782,7 +3195,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 db_mgr.record_sent(target_screen_name, account_id, db_action_type, "SKIPPED_NG_WORD", f"プロフNG:{hit_ng2[:30]}", target_url=target_tweet_url)
                             if tf_mode != "extract_only":
                                 config_mgr.update_target_status(target_screen_name, f"NGワード除外({hit_ng2[:15]})", target_path_override=acc_target_path)
-                            session_filter_decisions[scr_cache_key] = (False, f"プロフNG:{hit_ng2}", False)
+                            session_filter_decisions[eff_scr_cache_key] = (False, f"プロフNG:{hit_ng2}", False)
                             return False, "SKIPPED_NG_WORD"
 
                         # 第2段階: 専用AIターゲット選別（OK_MATCH / SKIP）
@@ -2824,7 +3237,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             except Exception:
                                 pass
 
-                        session_filter_decisions[scr_cache_key] = (is_pass, filter_reason, is_err)
+                        session_filter_decisions[eff_scr_cache_key] = (is_pass, filter_reason, is_err)
                         if not is_pass:
                             db_stat = "AI_ERROR_SKIP" if is_err else "SKIPPED_AI_FILTER"
                             log(f"   ⏭️ [第2段階・AI選別除外/{used_lbl}] @{target_screen_name}: {filter_reason}（{skip_db_tag}・{skip_wait_tag}）")
@@ -2973,7 +3386,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         target_recent_posts = list(target_item.get("直近ポスト") or target_item.get("recent_posts") or [])
                         target_quoted_text = str(target_item.get("引用元ポスト") or target_item.get("quoted_text") or "").strip()
                         is_rep_tgt = bool(target_item.get("is_reply", False)) or target_tweet_text.lstrip().startswith("@")
-                        rep_msg = generate_ai_or_template_text("reply", target_screen_name, resolved_disp, target_tweet_url, use_ai=use_ai, cached_tweet_text=target_tweet_text, cached_parent_text=target_parent_text, is_reply_target=is_rep_tgt, cached_media_info=target_media_info, cached_profile_info=target_profile_info, cached_recent_posts=target_recent_posts, cached_quoted_text=target_quoted_text)
+                        gen_meta = {"gen_mode": "AI" if use_ai else "固定", "ai_label": ""}
+                        rep_msg = generate_ai_or_template_text("reply", target_screen_name, resolved_disp, target_tweet_url, use_ai=use_ai, cached_tweet_text=target_tweet_text, cached_parent_text=target_parent_text, is_reply_target=is_rep_tgt, cached_media_info=target_media_info, cached_profile_info=target_profile_info, cached_recent_posts=target_recent_posts, cached_quoted_text=target_quoted_text, meta_out=gen_meta)
                         if rep_msg and rep_msg.startswith("__AI_UNAVAILABLE__:"):
                             config_mgr.update_target_status(target_screen_name, "アカウント凍結/削除済み", target_path_override=acc_target_path)
                             return False, "SUSPENDED"
@@ -2996,11 +3410,26 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         own_rep_url = normalize_tweet_url(getattr(browser_ctrl, "last_created_post_url", "") or "")
                         if eff_rep_url:
                             target_tweet_url = eff_rep_url
-                        db_mgr.record_sent(target_screen_name, account_id, "REPLY", st, rep_msg[:40] if st == "SUCCESS" else det, target_url=eff_rep_url)
+                        db_src_type = "ai" if gen_meta.get("gen_mode") == "AI" else "fixed"
+                        db_mgr.record_sent(target_screen_name, account_id, "REPLY", st, rep_msg[:40] if st == "SUCCESS" else det, target_url=eff_rep_url, source_type=db_src_type)
                         if st == "SUCCESS":
+                            sent_resolved = format_template_message(rep_msg, resolved_disp or target_screen_name, target_screen_name, preserve_unresolved=False)
                             try:
-                                sent_resolved = format_template_message(rep_msg, resolved_disp or target_screen_name, target_screen_name, preserve_unresolved=False)
                                 db_mgr.record_sent_message_text(clean_account_id, "REPLY", sent_resolved)
+                            except Exception:
+                                pass
+                            try:
+                                config_mgr.append_sent_log(
+                                    target_path_override=acc_target_path,
+                                    action_type="リプライ",
+                                    target_id=target_screen_name,
+                                    target_url=eff_rep_url,
+                                    sent_text=sent_resolved,
+                                    gen_mode="AI生成" if db_src_type == "ai" else "固定文章",
+                                    ai_label=gen_meta.get("ai_label", ""),
+                                    result="SUCCESS",
+                                    memo=cur_action_memo,
+                                )
                             except Exception:
                                 pass
                             enqueue_delete_if_applicable("REPLY", target_screen_name, target_url=eff_rep_url, own_post_url=own_rep_url, snippet=preview_log[:120])
@@ -3018,6 +3447,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     elif act_key == "dm":
                         resolved_disp = get_target_name()
                         dm_msg = str(target_item.get("個別メッセージ") or "").strip()
+                        gen_meta = {"gen_mode": "固定", "ai_label": ""}
                         if not dm_msg:
                             target_tweet_text = str(target_item.get("ツイート本文") or target_item.get("tweet_text") or "").strip()
                             target_parent_text = str(target_item.get("親ツイート本文") or target_item.get("parent_tweet_text") or "").strip()
@@ -3026,7 +3456,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             target_recent_posts = list(target_item.get("直近ポスト") or target_item.get("recent_posts") or [])
                             target_quoted_text = str(target_item.get("引用元ポスト") or target_item.get("quoted_text") or "").strip()
                             is_rep_tgt = bool(target_item.get("is_reply", False)) or target_tweet_text.lstrip().startswith("@")
-                            dm_msg = generate_ai_or_template_text("dm", target_screen_name, resolved_disp, target_tweet_url, use_ai=use_ai, cached_tweet_text=target_tweet_text, cached_parent_text=target_parent_text, is_reply_target=is_rep_tgt, cached_media_info=target_media_info, cached_profile_info=target_profile_info, cached_recent_posts=target_recent_posts, cached_quoted_text=target_quoted_text)
+                            gen_meta = {"gen_mode": "AI" if use_ai else "固定", "ai_label": ""}
+                            dm_msg = generate_ai_or_template_text("dm", target_screen_name, resolved_disp, target_tweet_url, use_ai=use_ai, cached_tweet_text=target_tweet_text, cached_parent_text=target_parent_text, is_reply_target=is_rep_tgt, cached_media_info=target_media_info, cached_profile_info=target_profile_info, cached_recent_posts=target_recent_posts, cached_quoted_text=target_quoted_text, meta_out=gen_meta)
                             if dm_msg and dm_msg.startswith("__AI_UNAVAILABLE__:"):
                                 config_mgr.update_target_status(target_screen_name, "アカウント凍結/削除済み", target_path_override=acc_target_path)
                                 return False, "SUSPENDED"
@@ -3051,11 +3482,26 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         st, det = browser_ctrl.send_direct_message(target_screen_name, dm_msg, passcode=effective_pass)
                         log(f"   ✉️ [DM結果] {st} ({det})")
 
+                        db_src_type = "ai" if gen_meta.get("gen_mode") == "AI" else "fixed"
                         if st == "SUCCESS":
-                            db_mgr.record_sent(target_screen_name, account_id, "DM", st, dm_msg[:40], target_url=target_tweet_url)
+                            db_mgr.record_sent(target_screen_name, account_id, "DM", st, dm_msg[:40], target_url=target_tweet_url, source_type=db_src_type)
+                            sent_resolved = format_template_message(dm_msg, resolved_disp or target_screen_name, target_screen_name, preserve_unresolved=False)
                             try:
-                                sent_resolved = format_template_message(dm_msg, resolved_disp or target_screen_name, target_screen_name, preserve_unresolved=False)
                                 db_mgr.record_sent_message_text(clean_account_id, "DM", sent_resolved)
+                            except Exception:
+                                pass
+                            try:
+                                config_mgr.append_sent_log(
+                                    target_path_override=acc_target_path,
+                                    action_type="DM",
+                                    target_id=target_screen_name,
+                                    target_url=target_tweet_url or f"https://x.com/{target_screen_name}",
+                                    sent_text=sent_resolved,
+                                    gen_mode="AI生成" if db_src_type == "ai" else "固定文章",
+                                    ai_label=gen_meta.get("ai_label", ""),
+                                    result="SUCCESS",
+                                    memo=cur_action_memo,
+                                )
                             except Exception:
                                 pass
                             config_mgr.update_target_status(target_screen_name, "DM送信完了", target_path_override=acc_target_path)
@@ -3064,7 +3510,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             processed_count += 1
                             return True, "SUCCESS"
                         elif st in ["INBOX_CLOSED", "DM_REJECTED", "LOCKED_ACCOUNT", "SUSPENDED"]:
-                            db_mgr.record_sent(target_screen_name, account_id, "DM", st, det, target_url=target_tweet_url)
+                            db_mgr.record_sent(target_screen_name, account_id, "DM", st, det, target_url=target_tweet_url, source_type=db_src_type)
                             session_skipped_targets.add((db_action_type, target_screen_name.lower()))
                             is_inbox_closed = (st == "INBOX_CLOSED") or ("受信トレイ" in det) or ("Xナンバー" in det)
                             is_verified_only = ("認証" in det) or ("Plus" in det)
@@ -3078,7 +3524,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             log(f"   ⏩ 【送信カウント除外・DB登録・待機なし次へ】@{target_screen_name} は送信不可（{det}）のためDB登録のみ行い、待機なしで次のターゲットへ進みます（現在の成功: {current_success_count}/{target_batch_goal}件）")
                             return False, "SUSPENDED" if st == "SUSPENDED" else "SKIPPED_INBOX_CLOSED"
                         else:
-                            db_mgr.record_sent(target_screen_name, account_id, "DM", st, det, target_url=target_tweet_url)
+                            db_mgr.record_sent(target_screen_name, account_id, "DM", st, det, target_url=target_tweet_url, source_type=db_src_type)
                             config_mgr.update_target_status(target_screen_name, f"DMエラー({det})", target_path_override=acc_target_path)
                             trigger_rate_limit_abort_if_needed(st, det, "DM")
                             browser_ctrl.capture_error_screenshot("dm_failed", clean_account_id, target_screen_name)
@@ -3093,7 +3539,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         target_recent_posts = list(target_item.get("直近ポスト") or target_item.get("recent_posts") or [])
                         target_quoted_text = str(target_item.get("引用元ポスト") or target_item.get("quoted_text") or "").strip()
                         is_rep_tgt = bool(target_item.get("is_reply", False)) or target_tweet_text.lstrip().startswith("@")
-                        q_msg = generate_ai_or_template_text("quote", target_screen_name, resolved_disp, target_tweet_url, use_ai=use_ai, cached_tweet_text=target_tweet_text, cached_parent_text=target_parent_text, is_reply_target=is_rep_tgt, cached_media_info=target_media_info, cached_profile_info=target_profile_info, cached_recent_posts=target_recent_posts, cached_quoted_text=target_quoted_text)
+                        gen_meta = {"gen_mode": "AI" if use_ai else "固定", "ai_label": ""}
+                        q_msg = generate_ai_or_template_text("quote", target_screen_name, resolved_disp, target_tweet_url, use_ai=use_ai, cached_tweet_text=target_tweet_text, cached_parent_text=target_parent_text, is_reply_target=is_rep_tgt, cached_media_info=target_media_info, cached_profile_info=target_profile_info, cached_recent_posts=target_recent_posts, cached_quoted_text=target_quoted_text, meta_out=gen_meta)
                         if q_msg and q_msg.startswith("__AI_UNAVAILABLE__:"):
                             config_mgr.update_target_status(target_screen_name, "アカウント凍結/削除済み", target_path_override=acc_target_path)
                             return False, "SUSPENDED"
@@ -3116,11 +3563,26 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         own_quote_url = normalize_tweet_url(getattr(browser_ctrl, "last_created_post_url", "") or "")
                         if eff_quote_url:
                             target_tweet_url = eff_quote_url
-                        db_mgr.record_sent(target_screen_name, account_id, "QUOTE", st, q_msg[:40] if st == "SUCCESS" else det, target_url=eff_quote_url)
+                        db_src_type = "ai" if gen_meta.get("gen_mode") == "AI" else "fixed"
+                        db_mgr.record_sent(target_screen_name, account_id, "QUOTE", st, q_msg[:40] if st == "SUCCESS" else det, target_url=eff_quote_url, source_type=db_src_type)
                         if st == "SUCCESS":
+                            sent_resolved = format_template_message(q_msg, resolved_disp or target_screen_name, target_screen_name, preserve_unresolved=False)
                             try:
-                                sent_resolved = format_template_message(q_msg, resolved_disp or target_screen_name, target_screen_name, preserve_unresolved=False)
                                 db_mgr.record_sent_message_text(clean_account_id, "QUOTE", sent_resolved)
+                            except Exception:
+                                pass
+                            try:
+                                config_mgr.append_sent_log(
+                                    target_path_override=acc_target_path,
+                                    action_type="引用RT",
+                                    target_id=target_screen_name,
+                                    target_url=eff_quote_url,
+                                    sent_text=sent_resolved,
+                                    gen_mode="AI生成" if db_src_type == "ai" else "固定文章",
+                                    ai_label=gen_meta.get("ai_label", ""),
+                                    result="SUCCESS",
+                                    memo=cur_action_memo,
+                                )
                             except Exception:
                                 pass
                             enqueue_delete_if_applicable("QUOTE", target_screen_name, target_url=eff_quote_url, own_post_url=own_quote_url, snippet=preview_log[:120])
@@ -3374,10 +3836,13 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 s_cnt: int,
                 sent_flag: bool,
                 rem_tgts: list,
+                m_type_val: str = "",
             ):
                 account_mode_progress[clean_account_id] = {
                     "act_key": str(act_key_val),
                     "mode_0idx": int(mode_0_val),
+                    "m_type": str(m_type_val or ""),
+                    "excel_fingerprint": str(acc_excel_fp or ""),
                     "batch_target_count": int(b_goal),
                     "mode_success_count": int(s_cnt),
                     "did_send_action": bool(sent_flag),
@@ -3389,10 +3854,110 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 }
                 persist_recovery_checkpoint(base_dir, cycle_count, account_ready_times, active_account_id=clean_account_id)
 
+            def apply_domain_runtime_settings(domain_key: str, uses_ai_flag: bool = False):
+                nonlocal target_mode, scroll_limit, target_read_limit, reply_url_loop_limit, reply_parent_hop_limit
+                nonlocal dm_passcode, ai_engine, ai_model, ai_fallback_models, ai_dedicated_window, ai_api_key, ai_prompt_extra
+                nonlocal target_min_sec, target_max_sec, min_sec, max_sec
+                nonlocal tf_mode, tf_target_cond, tf_exclude_cond, tf_ng_words, tf_fetch_profile, tf_strict_no_fallback, active_filter_signature
+                nonlocal skip_retry_enabled, skip_retry_count, eff_same_ai_attempts, skip_wait_min_min, skip_wait_max_min, record_db_on_skip
+                nonlocal ai_output_ng_check_enabled, eff_ai_output_ng_words
+                nonlocal sg_rate_limit_stop, sg_cooldown_hours, sg_organic_browsing, sg_duplicate_guard
+                nonlocal cur_action_memo, cur_fixed_daily_max, cur_ai_daily_max
+                nonlocal auto_delete_cfg
+
+                dom_b = _resolve_domain_bundle(domain_key)
+                prev_ai_eng = ai_engine
+                prev_ai_mod = ai_model
+                target_mode = dom_b["target_mode"]
+                scroll_limit = dom_b["scroll_limit"]
+                target_read_limit = dom_b["target_read_limit"]
+                reply_url_loop_limit = dom_b["reply_url_loop_limit"]
+                reply_parent_hop_limit = dom_b["reply_parent_hop_limit"]
+                dm_passcode = dom_b["dm_passcode"]
+                ai_engine = dom_b["ai_engine"]
+                ai_model = dom_b["ai_model"]
+                ai_fallback_models = dom_b["ai_fallback_models"]
+                ai_dedicated_window = dom_b["ai_dedicated_window"]
+                ai_api_key = dom_b["ai_api_key"]
+                ai_prompt_extra = dom_b["ai_prompt"]
+                target_min_sec = dom_b["target_min_sec"]
+                target_max_sec = dom_b["target_max_sec"]
+                min_sec, max_sec = target_min_sec, target_max_sec
+                cur_action_memo = str(dom_b.get("memo", "") or "")
+                cur_fixed_daily_max = int(dom_b.get("fixed_daily_max", 0) or 0)
+                cur_ai_daily_max = int(dom_b.get("ai_daily_max", 0) or 0)
+
+                tf_mode = dom_b["tf_mode"]
+                tf_target_cond = dom_b["tf_target_cond"]
+                tf_exclude_cond = dom_b["tf_exclude_cond"]
+                tf_ng_words = dom_b["tf_ng_words"]
+                tf_fetch_profile = dom_b["tf_fetch_profile"]
+                tf_strict_no_fallback = dom_b["tf_strict_no_fallback"]
+                active_filter_signature = dom_b["tf_signature"]
+
+                skip_retry_enabled = dom_b["skip_retry_enabled"]
+                skip_retry_count = dom_b["skip_retry_count"]
+                eff_same_ai_attempts = dom_b["eff_same_ai_attempts"]
+                skip_wait_min_min = dom_b["skip_wait_min_min"]
+                skip_wait_max_min = dom_b["skip_wait_max_min"]
+                record_db_on_skip = dom_b["record_db_on_skip"]
+                ai_output_ng_check_enabled = dom_b["ai_output_ng_check_enabled"]
+                eff_ai_output_ng_words = dom_b["eff_ai_output_ng_words"]
+
+                sg_rate_limit_stop = dom_b["sg_rate_limit_stop"]
+                sg_cooldown_hours = dom_b["sg_cooldown_hours"]
+                sg_organic_browsing = dom_b["sg_organic_browsing"]
+                sg_duplicate_guard = dom_b["sg_duplicate_guard"]
+                auto_delete_cfg = dom_b["auto_delete"] if domain_key else account_auto_delete_cfg
+                try:
+                    browser_ctrl.organic_browsing_enabled = sg_organic_browsing
+                except Exception:
+                    pass
+                if ai_engine != prev_ai_eng or ai_model != prev_ai_mod:
+                    session_ai_override["engine"] = ai_engine
+                    session_ai_override["model"] = ai_model
+                if (uses_ai_flag or tf_mode != "off") and ai_engine and str(ai_engine).strip().lower() not in ["none", "off", "無効"]:
+                    try:
+                        from ai_generator import AIGenerator, AIDedicatedWindowManager
+                        if AIGenerator.should_launch_ai_window(session_ai_override["engine"], ai_api_key, ai_dedicated_window):
+                            AIDedicatedWindowManager.get_or_create_ai_page(
+                                browser_ctrl.playwright,
+                                headless=eff_headless_mode,
+                                base_dir=base_dir,
+                                initial_engine=session_ai_override["engine"],
+                                has_api_key=AIGenerator.has_api_key(session_ai_override["engine"], ai_api_key),
+                                slot_id=active_slot,
+                                connection_url=ai_api_key
+                            )
+                    except Exception:
+                        pass
+
+            def _is_daily_limit_reached(act_key_chk: str, use_ai_chk: bool) -> tuple[bool, str]:
+                db_act_chk = db_action_map.get(act_key_chk, act_key_chk.upper())
+                src_chk = "ai" if use_ai_chk else "fixed"
+                lim_chk = cur_ai_daily_max if use_ai_chk else cur_fixed_daily_max
+                if lim_chk <= 0:
+                    return False, ""
+                today_cnt = db_mgr.get_today_sent_count(clean_account_id, db_act_chk, source_type=src_chk)
+                if today_cnt >= lim_chk:
+                    mode_lbl = "AI投稿" if use_ai_chk else "固定投稿"
+                    return True, f"本日の{mode_lbl}最大投稿数上限 ({today_cnt}/{lim_chk}件) に到達済みのためスキップします"
+                return False, ""
+
             # --- 各アクションを「アクションごとに設定されたモード」で順番実行 ---
             for act_key, act_title, a_cfg in active_action_jobs:
                 if resume_act_key and act_key != resume_act_key:
                     continue
+                use_ai = bool(a_cfg.get("ai_gen", False)) or act_key.endswith("_ai")
+                do_like = bool(a_cfg.get("like_enabled", False))
+                do_follow = bool(a_cfg.get("follow_enabled", False))
+                apply_domain_runtime_settings(_action_domain_for_key(act_key), uses_ai_flag=use_ai)
+
+                cap_hit, cap_reason = _is_daily_limit_reached(act_key, use_ai)
+                if cap_hit:
+                    log(f"🛑 [{act_title}] {cap_reason}")
+                    continue
+
                 act_modes = parse_mode_list(a_cfg.get("mode") or target_mode or "検索最新")
                 act_min_int = float(a_cfg.get("min_interval", 300.0))
                 act_max_int = float(a_cfg.get("max_interval", 900.0))
@@ -3400,9 +3965,6 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     act_min_int, act_max_int = act_max_int, act_min_int
                 act_min_b = max(1, int(a_cfg.get("min_batch", 1)))
                 act_max_b = max(act_min_b, int(a_cfg.get("max_batch", act_min_b)))
-                use_ai = bool(a_cfg.get("ai_gen", False)) or act_key.endswith("_ai")
-                do_like = bool(a_cfg.get("like_enabled", False))
-                do_follow = bool(a_cfg.get("follow_enabled", False))
 
                 start_mode_1idx = 1
                 if resume_act_key and act_key == resume_act_key:
@@ -3416,19 +3978,28 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 log(f"⚡ 【アクション実行開始: {act_title}】" + (f" (前回続きモード{start_mode_1idx}から再開)" if start_mode_1idx > 1 else ""))
                 log(f"   設定モード ({len(act_modes)}個): {', '.join([lbl for _, lbl in act_modes])}")
                 log(f"   連続処理目標: 最小{act_min_b}〜最大{act_max_b}件 / 1件ごと待機(ランダムインターバル): {target_min_sec:.0f}〜{target_max_sec:.0f}秒 / 連続処理後・実行間隔: {act_min_int:.0f}〜{act_max_int:.0f}秒 / AI生成: {'ON' if use_ai else 'OFF'} / いいね: {'ON' if do_like else 'OFF'} / フォロー: {'ON' if do_follow else 'OFF'}")
+                log(f"   1日最大投稿数: 固定={'無制限' if cur_fixed_daily_max <= 0 else str(cur_fixed_daily_max) + '件'} / AI={'無制限' if cur_ai_daily_max <= 0 else str(cur_ai_daily_max) + '件'}" + (f" | メモ: {cur_action_memo}" if cur_action_memo else ""))
                 log(f"{'='*58}")
 
                 for mode_idx, (m_type, m_label) in enumerate(act_modes, start=1):
                     if mode_idx < start_mode_1idx:
                         continue
+                    cap_hit_m, cap_reason_m = _is_daily_limit_reached(act_key, use_ai)
+                    if cap_hit_m:
+                        log(f"🛑 [{act_title} / {m_label}] {cap_reason_m}")
+                        break
                     cur_cursor = (act_key, mode_idx - 1)
                     account_resume_state[clean_account_id] = cur_cursor
                     persist_recovery_checkpoint(base_dir, cycle_count, account_ready_times, active_account_id=clean_account_id)
 
+                    saved_prog_fp = str(saved_prog.get("excel_fingerprint") or "") if isinstance(saved_prog, dict) else ""
+                    saved_prog_mtype = str(saved_prog.get("m_type") or "") if isinstance(saved_prog, dict) else ""
                     resuming_this_mode = (
                         isinstance(saved_prog, dict)
                         and saved_prog.get("act_key") == act_key
                         and int(saved_prog.get("mode_0idx", -1)) == (mode_idx - 1)
+                        and (not saved_prog_mtype or saved_prog_mtype == m_type)
+                        and (not acc_excel_fp or (bool(saved_prog_fp) and saved_prog_fp == acc_excel_fp))
                     )
                     restored_rem_targets = []
                     if resuming_this_mode and isinstance(saved_prog.get("remaining_targets"), list) and saved_prog.get("remaining_targets"):
@@ -3463,7 +4034,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         batch_cooldown_pending = None
                         target_wait_pending = False
                         skip_wait_pending = None
-                        _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, restored_rem_targets)
+                        _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, restored_rem_targets, m_type_val=m_type)
                         batch_wait = random.uniform(float(cd_min), float(cd_max))
                         log(f"⏸️ [{cd_title}] 連続処理 {cd_done}件完了のため、次の処理前に実行間隔 {batch_wait:.1f} 秒待機します（実行間隔 {float(cd_min):.0f}秒〜{float(cd_max):.0f}秒）...")
                         wait_between_targets(batch_wait, str(cd_title), int(cd_done), int(cd_goal), float(cd_min), float(cd_max), wait_kind="連続処理後・実行間隔", yield_cursor=cur_cursor)
@@ -3471,11 +4042,11 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         sw_code, sw_title, sw_done, sw_goal = skip_wait_pending
                         skip_wait_pending = None
                         target_wait_pending = False
-                        _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, restored_rem_targets)
+                        _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, restored_rem_targets, m_type_val=m_type)
                         wait_after_skip_if_configured(str(sw_code), str(sw_title), int(sw_done), int(sw_goal), yield_cursor=cur_cursor)
                     elif target_wait_pending:
                         target_wait_pending = False
-                        _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, restored_rem_targets)
+                        _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, restored_rem_targets, m_type_val=m_type)
                         t_wait = random.uniform(target_min_sec, target_max_sec)
                         wait_between_targets(t_wait, act_title, mode_success_count, batch_target_count, target_min_sec, target_max_sec, wait_kind="ランダムインターバル", yield_cursor=cur_cursor)
 
@@ -3503,7 +4074,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         continue
 
                     log(f"📋 [{act_title} / {m_label}] 取得新規ターゲット: {len(mode_targets)}件 / 目標連続処理数: {batch_target_count}件 (現在成功: {mode_success_count}件)")
-                    _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, mode_targets)
+                    _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, mode_targets, m_type_val=m_type)
 
                     max_replenish_rounds = 2 if (tf_mode != "off" and m_type != "LIST") else 0
                     replenish_round = 0
@@ -3516,6 +4087,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             if mode_success_count >= batch_target_count:
                                 log(f"🎯 [{act_title} / {m_label}] 目標件数 ({batch_target_count}件) の処理を完了しました！")
                                 break
+                            cap_hit_t, cap_reason_t = _is_daily_limit_reached(act_key, use_ai)
+                            if cap_hit_t:
+                                log(f"🛑 [{act_title} / {m_label}] {cap_reason_t}")
+                                break
                             is_ok, res_code = execute_single_action_on_target(
                                 act_key,
                                 target,
@@ -3527,6 +4102,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 do_like=do_like,
                                 do_follow=do_follow
                             )
+                            acc_excel_fp = _sync_acc_excel_fingerprint() or acc_excel_fp
                             rem_after_t = mode_targets[t_idx:]
                             if res_code in ("SKIPPED_NG_WORD", "SKIPPED_AI_FILTER", "SKIPPED_AI_RULE", "AI_ERROR_SKIP", "ALREADY_IN_SHEET", "ALREADY_EXTRACTED", "SKIPPED_INBOX_CLOSED", "SUSPENDED"):
                                 round_filter_skips += 1
@@ -3544,7 +4120,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                     except Exception:
                                         pass
                                     maybe_perform_organic_detour()
-                                _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, rem_after_t)
+                                _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, rem_after_t, m_type_val=m_type)
                                 if mode_success_count < batch_target_count and t_idx < len(mode_targets):
                                     if res_code == "EXTRACTED":
                                         time.sleep(random.uniform(1.2, 2.5))
@@ -3558,12 +4134,12 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 will_replenish = (not has_more_in_round) and (mode_success_count < batch_target_count) and (replenish_round < max_replenish_rounds) and (round_filter_skips > 0)
                                 if has_more_in_round or will_replenish:
                                     skip_wait_pending = None
-                                    _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, rem_after_t)
+                                    _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, rem_after_t, m_type_val=m_type)
                                     wait_after_skip_if_configured(res_code, act_title, mode_success_count, batch_target_count, yield_cursor=cur_cursor)
                                 else:
                                     if res_code not in SKIP_PRECHECK_NO_WAIT_CODES:
                                         skip_wait_pending = (res_code, act_title, mode_success_count, batch_target_count)
-                                    _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, rem_after_t)
+                                    _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, rem_after_t, m_type_val=m_type)
 
                         if mode_success_count >= batch_target_count or replenish_round >= max_replenish_rounds or round_filter_skips == 0:
                             break
@@ -3578,7 +4154,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 skip_wait_pending = (last_skip_res_code, act_title, mode_success_count, batch_target_count)
                             break
                         mode_targets = next_targets
-                        _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, mode_targets)
+                        _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, mode_success_count, did_send_action, mode_targets, m_type_val=m_type)
 
                     if did_send_action:
                         if mode_success_count >= batch_target_count:
@@ -3590,17 +4166,24 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         else:
                             target_wait_pending = False
 
-                    _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, 0, False, [])
+                    _persist_mode_progress_snapshot(act_key, mode_idx - 1, batch_target_count, 0, False, [], m_type_val=m_type)
                     log(f"✅ [{act_title} / {m_label}] 完了 (成功: {mode_success_count}件 / 目標: {batch_target_count}件)")
 
             # --- 全アクション終了後のフォールバック＆新規アカウント救済 ---
             if total_actions_performed == 0 and active_action_jobs:
+                fb_first_key = active_action_jobs[0][0]
+                fb_first_use_ai = bool(active_action_jobs[0][2].get("ai_gen", False)) or fb_first_key.endswith("_ai")
+                apply_domain_runtime_settings(_action_domain_for_key(fb_first_key), uses_ai_flag=fb_first_use_ai)
                 configured_mode_types = {
                     mt
                     for (_, _, acfg) in active_action_jobs
                     for (mt, _) in parse_mode_list(acfg.get("mode") or target_mode or "検索最新")
                 }
-                if tf_mode != "off":
+                any_tf_active = any(
+                    _resolve_domain_bundle(_action_domain_for_key(ak))["tf_mode"] != "off"
+                    for ak, _, _ in active_action_jobs
+                )
+                if any_tf_active or tf_mode != "off":
                     log("")
                     log("ℹ️ 【ターゲット選別完了】ターゲット選別モードONで新規合格者が0件だったため、無関係アカウントへの誤爆防止のため自動救済探索は行わず安全終了します。")
                 elif configured_mode_types and configured_mode_types.issubset({"URL_REPLY", "URL_FOLLOW"}):
@@ -3639,6 +4222,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         for t_idx, target in enumerate(existing_targets, start=1):
                             if fb_success_count >= batch_target_count:
                                 break
+                            cap_hit_fb, cap_reason_fb = _is_daily_limit_reached(act_key, use_ai)
+                            if cap_hit_fb:
+                                log(f"🛑 [{act_title}] {cap_reason_fb}")
+                                break
                             is_ok, fb_res_code = execute_single_action_on_target(act_key, target, t_idx, len(existing_targets), fb_success_count, batch_target_count, use_ai=use_ai, do_like=do_like, do_follow=do_follow)
                             if is_ok:
                                 fb_success_count += 1
@@ -3652,7 +4239,362 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     else:
                         log("ℹ️ 有効なターゲットが見つかりませんでした（サンプル/ダミーターゲットは除外）。再読み込み後も取得できなかったため安全に終了します。")
 
+            # --- 受信DM / 受信リプライ 個別自動返信実行 (通常アクションとは独立設定) ---
+            def _sleep_incoming_interval(wait_s: float, stage_lbl: str):
+                end_t = time.time() + max(0.0, float(wait_s))
+                while time.time() < end_t:
+                    check_app_termination(base_dir, browser_ctrl)
+                    check_pause_state(stage_lbl, browser_ctrl)
+                    time.sleep(min(0.5, max(0.05, end_t - time.time())))
+
+            def _generate_incoming_reply_body(
+                inc_kind: str,
+                inc_cfg: dict,
+                partner_screen_name: str,
+                partner_disp: str,
+                incoming_text: str,
+                thread_ctx: str = "",
+                tweet_url: str = "",
+            ) -> tuple[str, str, str]:
+                """受信DM / 受信リプ返信文を生成。戻り値: (text, gen_mode 'AI'|'固定', ai_label)"""
+                use_inc_ai = bool(inc_cfg.get("ai_gen", False))
+                dom_b = _resolve_domain_bundle("dm" if inc_kind == "dm" else "reply")
+                eng = dom_b.get("ai_engine") or ai_engine
+                key = dom_b.get("ai_api_key") or ai_api_key
+                mod = dom_b.get("ai_model") or ai_model
+                fb_spec = dom_b.get("ai_fallback_models") or ai_fallback_models
+                use_win = bool(dom_b.get("ai_dedicated_window", ai_dedicated_window))
+                same_att = int(dom_b.get("eff_same_ai_attempts", eff_same_ai_attempts) or 3)
+                ng_words = list(dom_b.get("eff_ai_output_ng_words") or eff_ai_output_ng_words or [])
+
+                ft_mode = str(inc_cfg.get("fixed_text_mode") or "sequential").strip().lower()
+                ft_list = [str(x).strip() for x in (inc_cfg.get("fixed_texts") or []) if str(x or "").strip()]
+                base_prompt_cfg = dict(acc_dm_prompt_cfg if inc_kind == "dm" else acc_reply_prompt_cfg)
+                if str(inc_cfg.get("ai_role") or "").strip():
+                    base_prompt_cfg["role"] = str(inc_cfg.get("ai_role")).strip()
+                if str(inc_cfg.get("ai_instruction") or "").strip():
+                    base_prompt_cfg["instruction"] = str(inc_cfg.get("ai_instruction")).strip()
+                if str(inc_cfg.get("ai_output_rule") or "").strip():
+                    base_prompt_cfg["output_rule"] = str(inc_cfg.get("ai_output_rule")).strip()
+
+                log_act_key = "incoming_dm" if inc_kind == "dm" else "incoming_reply"
+                db_act_key = "DM" if inc_kind == "dm" else "REPLY"
+                recent_list: list[str] = []
+                seen_r: set[str] = set()
+                try:
+                    for tx in (db_mgr.get_recent_sent_messages(clean_account_id, db_act_key, limit=15) or []):
+                        s_tx = str(tx or "").strip()
+                        if s_tx and s_tx not in seen_r:
+                            seen_r.add(s_tx)
+                            recent_list.append(s_tx)
+                except Exception:
+                    pass
+                try:
+                    for tx in (config_mgr.load_recent_sent_texts_from_excel(target_path_override=acc_target_path, action_type=log_act_key, limit=15) or []):
+                        s_tx = str(tx or "").strip()
+                        if s_tx and s_tx not in seen_r:
+                            seen_r.add(s_tx)
+                            recent_list.append(s_tx)
+                except Exception:
+                    pass
+                recent_list = recent_list[:18]
+
+                if use_inc_ai and eng and str(eng).strip().lower() not in ("none", "off", "無効"):
+                    try:
+                        from ai_generator import AIGenerator
+                        custom_instr = str(base_prompt_cfg.get("instruction") or "").strip()
+                        ok_i, ai_txt, used_lbl = AIGenerator.generate_comment_with_fallback(
+                            engine=eng,
+                            post_url=tweet_url,
+                            post_text=thread_ctx or incoming_text,
+                            action_type=inc_kind,
+                            target_name=partner_disp or partner_screen_name,
+                            api_key=key,
+                            custom_prompt=custom_instr,
+                            playwright=browser_ctrl.playwright,
+                            page=browser_ctrl.page,
+                            use_dedicated_window=use_win,
+                            base_dir=base_dir,
+                            slot_id=active_slot,
+                            headless=eff_headless_mode,
+                            prompt_config=base_prompt_cfg,
+                            model_name=mod,
+                            fallback_spec=fb_spec,
+                            logger=log,
+                            author_id=partner_screen_name,
+                            my_account_id=clean_account_id,
+                            max_same_ai_attempts=same_att,
+                            output_ng_words=ng_words,
+                            recent_sent_messages=recent_list,
+                        )
+                        if not eff_headless_mode:
+                            try:
+                                browser_ctrl.activate_window(force=True)
+                            except Exception:
+                                pass
+                        cand_s = str(ai_txt or "").strip()
+                        if ok_i and cand_s:
+                            if AIGenerator.is_skip_token_prefix(cand_s) or AIGenerator.detect_skip_response(cand_s)[0] or AIGenerator.detect_ai_refusal_response(cand_s)[0]:
+                                return f"{AIGenerator.SKIP_SIGNAL_PREFIX}受信自動返信AIスキップ", "AI", str(used_lbl or "")
+                            if ng_words and AIGenerator.detect_ai_output_ng_word(cand_s, ng_words=ng_words)[0]:
+                                return f"{AIGenerator.SKIP_SIGNAL_PREFIX}AI出力NG語句検知", "AI", str(used_lbl or "")
+                            if not AIGenerator.is_prompt_echo(cand_s, "") and not AIGenerator.is_loading_placeholder(cand_s):
+                                if ft_mode in ("sequential", "random") and ft_list:
+                                    if ft_mode == "random":
+                                        ft_chosen = random.choice(ft_list)
+                                    else:
+                                        ft_chosen = pick_next_template(f"inc_ai_fixed_{inc_kind}", ft_list, ft_list[0])
+                                    ft_chosen = format_template_message(ft_chosen, partner_disp or partner_screen_name, partner_screen_name, preserve_unresolved=False).strip()
+                                    if ft_chosen:
+                                        cand_s = f"{cand_s.rstrip()}\n\n{ft_chosen}"
+                                return cand_s, "AI", str(used_lbl or "")
+                    except Exception as inc_ai_err:
+                        log(f"   ⚠️ [受信{inc_kind.upper()}AI生成通知] {inc_ai_err} → 固定文章へフォールバック")
+
+                default_inc = (
+                    "{name}さん、ご連絡ありがとうございます！メッセージ拝見しました。"
+                    if inc_kind == "dm"
+                    else "リプライありがとうございます！コメントとても嬉しいです✨"
+                )
+                cands_f = ft_list or [default_inc]
+                if ft_mode == "random" and len(cands_f) > 1:
+                    chosen_f = random.choice(cands_f)
+                else:
+                    chosen_f = pick_next_template(f"inc_fixed_{inc_kind}", cands_f, default_inc)
+                final_f = format_template_message(chosen_f, partner_disp or partner_screen_name, partner_screen_name, preserve_unresolved=False).strip()
+                return final_f, "固定", ""
+
+            def run_incoming_dm_auto_reply(inc_cfg: dict):
+                if not inc_cfg.get("enabled"):
+                    return
+                use_ai_dm = bool(inc_cfg.get("ai_gen", False))
+                src_type = "ai" if use_ai_dm else "fixed"
+                d_lim = int(inc_cfg.get("ai_daily_max" if use_ai_dm else "fixed_daily_max", 0) or 0)
+                if d_lim > 0:
+                    cur_d_cnt = db_mgr.get_today_incoming_reply_count("dm", source_type=src_type)
+                    if cur_d_cnt >= d_lim:
+                        log(f"🛑 [受信DM自動返信] 本日の上限 ({cur_d_cnt}/{d_lim}件) に到達済みのためスキップします")
+                        return
+
+                max_run = max(1, int(inc_cfg.get("max_per_run", 3) or 3))
+                min_int = float(inc_cfg.get("min_interval", 30.0) or 30.0)
+                max_int = float(inc_cfg.get("max_interval", 90.0) or 90.0)
+                if min_int > max_int:
+                    min_int, max_int = max_int, min_int
+                inc_memo = str(inc_cfg.get("memo") or "").strip()
+                eff_pass = dm_passcode or browser_ctrl.current_passcode
+
+                log("")
+                log("📥 【受信DM自動返信】受信トレイの未返信メッセージを確認します...")
+                candidates = browser_ctrl.collect_incoming_dms(
+                    own_account_id=clean_account_id,
+                    max_convos=max(3, max_run * 2),
+                    passcode=eff_pass,
+                    stop_checker=lambda: check_app_termination(base_dir, browser_ctrl),
+                )
+                replied_cnt = 0
+                for cand in candidates:
+                    if replied_cnt >= max_run:
+                        break
+                    if d_lim > 0 and db_mgr.get_today_incoming_reply_count("dm", source_type=src_type) >= d_lim:
+                        log(f"🛑 [受信DM自動返信] 実行中に本日の上限 ({d_lim}件) に到達したため停止します")
+                        break
+                    convo_key = str(cand.get("convo_key") or "").strip()
+                    convo_url = str(cand.get("convo_url") or "").strip()
+                    p_handle = str(cand.get("screen_name") or "").strip()
+                    p_disp = str(cand.get("display_name") or "").strip()
+                    last_in = str(cand.get("last_incoming_text") or "").strip()
+                    t_ctx = str(cand.get("thread_context") or last_in).strip()
+                    if not convo_key or not convo_url or db_mgr.has_replied_incoming_dm(convo_key):
+                        continue
+                    if p_handle and db_mgr.is_user_unavailable(p_handle):
+                        continue
+
+                    reply_body, r_gen_mode, r_ai_lbl = _generate_incoming_reply_body(
+                        "dm", inc_cfg, p_handle, p_disp, last_in, thread_ctx=t_ctx, tweet_url=convo_url
+                    )
+                    if not reply_body or reply_body.startswith("__AI_SKIP_RULE__:"):
+                        log(f"   ⏭️ [受信DM返信スキップ] @{p_handle or '相手'}: AI出力スキップルールに該当")
+                        continue
+
+                    log(f"   ✉️ [受信DM自動返信 {replied_cnt + 1}/{max_run}] @{p_handle or '相手'}: 「{reply_body[:35]}...」")
+                    st, det = browser_ctrl.send_dm_in_conversation(
+                        convo_url=convo_url,
+                        message_text=reply_body,
+                        passcode=eff_pass,
+                        target_display_name=p_disp or p_handle,
+                        partner_screen_name=p_handle,
+                        incoming_text=last_in,
+                    )
+                    log(f"   ✉️ [受信DM返信結果] {st} ({det})")
+                    r_src = "ai" if r_gen_mode == "AI" else "fixed"
+                    if st == "SUCCESS":
+                        db_mgr.record_incoming_dm_reply(
+                            convo_key=convo_key,
+                            partner_screen_name=p_handle,
+                            convo_url=convo_url,
+                            incoming_text=last_in,
+                            reply_text=reply_body,
+                            source_type=r_src,
+                            status="SUCCESS",
+                        )
+                        try:
+                            db_mgr.record_sent_message_text(clean_account_id, "DM", reply_body)
+                        except Exception:
+                            pass
+                        try:
+                            config_mgr.append_sent_log(
+                                target_path_override=acc_target_path,
+                                action_type="受信DM返信",
+                                target_id=p_handle,
+                                target_url=convo_url,
+                                sent_text=reply_body,
+                                gen_mode="AI生成" if r_src == "ai" else "固定文章",
+                                ai_label=r_ai_lbl,
+                                result="SUCCESS",
+                                memo=inc_memo,
+                            )
+                        except Exception:
+                            pass
+                        replied_cnt += 1
+                    elif st in ("INBOX_CLOSED", "DM_REJECTED"):
+                        db_mgr.record_incoming_dm_reply(
+                            convo_key=convo_key,
+                            partner_screen_name=p_handle,
+                            convo_url=convo_url,
+                            incoming_text=last_in,
+                            reply_text=det,
+                            source_type=r_src,
+                            status=st,
+                        )
+                    trigger_rate_limit_abort_if_needed(st, det, "受信DM返信")
+                    if st == "SUCCESS" and replied_cnt < max_run:
+                        w_sec = random.uniform(min_int, max_int)
+                        if w_sec > 0.5:
+                            log(f"   ☕ [受信DM返信待機] 次の確認/返信まで {w_sec:.1f}秒待機中...")
+                            _sleep_incoming_interval(w_sec, "受信DM自動返信待機")
+
+            def run_incoming_mention_auto_reply(inc_cfg: dict):
+                if not inc_cfg.get("enabled"):
+                    return
+                if shadowban_dm_only_mode:
+                    log("🛡️ [受信リプ自動返信停止] シャドウバン放置期間中のため、受信リプライへの返信を自動スキップします。")
+                    return
+                use_ai_rp = bool(inc_cfg.get("ai_gen", False))
+                src_type = "ai" if use_ai_rp else "fixed"
+                d_lim = int(inc_cfg.get("ai_daily_max" if use_ai_rp else "fixed_daily_max", 0) or 0)
+                if d_lim > 0:
+                    cur_d_cnt = db_mgr.get_today_incoming_reply_count("reply", source_type=src_type)
+                    if cur_d_cnt >= d_lim:
+                        log(f"🛑 [受信リプ自動返信] 本日の上限 ({cur_d_cnt}/{d_lim}件) に到達済みのためスキップします")
+                        return
+
+                max_run = max(1, int(inc_cfg.get("max_per_run", 3) or 3))
+                min_int = float(inc_cfg.get("min_interval", 40.0) or 40.0)
+                max_int = float(inc_cfg.get("max_interval", 120.0) or 120.0)
+                if min_int > max_int:
+                    min_int, max_int = max_int, min_int
+                inc_memo = str(inc_cfg.get("memo") or "").strip()
+                inc_do_like = bool(inc_cfg.get("like_enabled", False))
+                inc_do_follow = bool(inc_cfg.get("follow_enabled", False))
+
+                log("")
+                log("📥 【受信リプ自動返信】通知のメンション/リプライを確認します...")
+                mentions = browser_ctrl.collect_incoming_replies(
+                    own_account_id=clean_account_id,
+                    max_items=max(3, max_run * 2),
+                    stop_checker=lambda: check_app_termination(base_dir, browser_ctrl),
+                )
+                replied_cnt = 0
+                for m_item in mentions:
+                    if replied_cnt >= max_run:
+                        break
+                    if d_lim > 0 and db_mgr.get_today_incoming_reply_count("reply", source_type=src_type) >= d_lim:
+                        log(f"🛑 [受信リプ自動返信] 実行中に本日の上限 ({d_lim}件) に到達したため停止します")
+                        break
+                    t_url = normalize_tweet_url(m_item.get("tweet_url") or "") or str(m_item.get("tweet_url") or "").strip()
+                    t_id = str(m_item.get("tweet_id") or "").strip()
+                    t_user = normalize_screen_name(m_item.get("screen_name") or "")
+                    t_disp = str(m_item.get("display_name") or "").strip()
+                    t_text = str(m_item.get("tweet_text") or "").strip()
+                    if not t_url or not t_user or db_mgr.has_replied_incoming_mention(target_url=t_url, tweet_id=t_id):
+                        continue
+                    if db_mgr.is_user_unavailable(t_user):
+                        continue
+
+                    reply_body, r_gen_mode, r_ai_lbl = _generate_incoming_reply_body(
+                        "reply", inc_cfg, t_user, t_disp, t_text, thread_ctx=t_text, tweet_url=t_url
+                    )
+                    if not reply_body or reply_body.startswith("__AI_SKIP_RULE__:"):
+                        log(f"   ⏭️ [受信リプ返信スキップ] @{t_user}: AI出力スキップルールに該当")
+                        continue
+
+                    log(f"   💬 [受信リプ自動返信 {replied_cnt + 1}/{max_run}] @{t_user} ({t_url}): 「{reply_body[:35]}...」")
+                    browser_ctrl.activate_window(force=True)
+                    st, det = browser_ctrl.send_reply(t_user, reply_body, tweet_url=t_url)
+                    log(f"   💬 [受信リプ返信結果] {st} ({det})")
+                    r_src = "ai" if r_gen_mode == "AI" else "fixed"
+                    if st == "SUCCESS":
+                        db_mgr.record_incoming_mention_reply(
+                            target_url=t_url,
+                            tweet_id=t_id,
+                            target_screen_name=t_user,
+                            incoming_text=t_text,
+                            reply_text=reply_body,
+                            source_type=r_src,
+                            status="SUCCESS",
+                        )
+                        try:
+                            db_mgr.record_sent_message_text(clean_account_id, "REPLY", reply_body)
+                        except Exception:
+                            pass
+                        try:
+                            config_mgr.append_sent_log(
+                                target_path_override=acc_target_path,
+                                action_type="受信リプ返信",
+                                target_id=t_user,
+                                target_url=t_url,
+                                sent_text=reply_body,
+                                gen_mode="AI生成" if r_src == "ai" else "固定文章",
+                                ai_label=r_ai_lbl,
+                                result="SUCCESS",
+                                memo=inc_memo,
+                            )
+                        except Exception:
+                            pass
+                        if inc_do_like:
+                            try:
+                                if not db_mgr.is_already_sent(t_user, action_type="LIKE", target_url=t_url):
+                                    l_st, l_det = browser_ctrl.like_recent_post(t_user, tweet_url=t_url)
+                                    db_mgr.record_sent(t_user, account_id, "LIKE", l_st, l_det, target_url=t_url)
+                                    trigger_rate_limit_abort_if_needed(l_st, l_det, "受信リプ連動いいね")
+                            except RateLimitCooldownAbort:
+                                raise
+                            except Exception:
+                                pass
+                        if inc_do_follow:
+                            try:
+                                if not db_mgr.is_already_sent(t_user, action_type="FOLLOW"):
+                                    f_st, f_det = browser_ctrl.follow_user(t_user)
+                                    db_mgr.record_sent(t_user, account_id, "FOLLOW", f_st, f_det)
+                                    trigger_rate_limit_abort_if_needed(f_st, f_det, "受信リプ連動フォロー")
+                            except RateLimitCooldownAbort:
+                                raise
+                            except Exception:
+                                pass
+                        replied_cnt += 1
+                    trigger_rate_limit_abort_if_needed(st, det, "受信リプ返信")
+                    if st == "SUCCESS" and replied_cnt < max_run:
+                        w_sec = random.uniform(min_int, max_int)
+                        if w_sec > 0.5:
+                            log(f"   ☕ [受信リプ返信待機] 次の確認/返信まで {w_sec:.1f}秒待機中...")
+                            _sleep_incoming_interval(w_sec, "受信リプ自動返信待機")
+
             if not session_failed:
+                if dm_incoming_cfg.get("enabled"):
+                    run_incoming_dm_auto_reply(dm_incoming_cfg)
+                if reply_incoming_cfg.get("enabled") and not shadowban_dm_only_mode:
+                    run_incoming_mention_auto_reply(reply_incoming_cfg)
                 try:
                     browser_ctrl.save_portable_session(clear_rebind_flag=True)
                 except Exception:
@@ -3720,6 +4662,13 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 next_interval = random.uniform(account_min_sec, account_max_sec)
                 account_ready_times[clean_account_id] = time.time() + next_interval
                 log(f"⏰ 次回のアカウント [{account_id}] 実行可能時間: 約{next_interval:.1f}秒後 (実行間隔設定: {account_min_sec:.0f}秒 〜 {account_max_sec:.0f}秒)")
+            _sync_acc_excel_fingerprint()
+            try:
+                ref_g_fp = config_mgr.compute_global_excel_fingerprint()
+                if ref_g_fp:
+                    account_ready_times["__excel_fingerprint__"] = ref_g_fp
+            except Exception:
+                pass
             persist_recovery_checkpoint(base_dir, cycle_count, account_ready_times, active_account_id="")
 
     # === 実行モード判定 (1窓〜最大20窓同時並列実行 / 低スペPC超軽量モード時は1窓固定) ===
@@ -3760,9 +4709,21 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 continue
             acc_t_path = config_mgr.get_target_path_for_account(clean_id)
             acc_s = config_mgr.load_account_settings(clean_id, target_path_override=acc_t_path, fallback_acc=acc)
-            ah_spec = str(acc_s.get("active_hours", "") or get_acc_val(acc, ["稼働時間帯", "稼働時間", "営業時間", "実行時間帯", "activehours"], "") or "").strip()
+            ah_spec = str(acc_s.get("active_hours", "") or get_acc_val(acc, ["投稿時間", "稼働時間帯", "稼働時間", "営業時間", "実行時間帯", "activehours"], "") or "").strip()
             e_mins = [cfg.get("min_interval", 300.0) for cfg in (acc_s.get("actions") or {}).values() if cfg.get("enabled")]
             e_maxs = [cfg.get("max_interval", 900.0) for cfg in (acc_s.get("actions") or {}).values() if cfg.get("enabled")]
+            sb_days_val = (acc_s.get("safety_guard") or {}).get("shadowban_cooldown_days", 7.0)
+            sb_days_eff = max(0.0, float(7.0 if sb_days_val is None else sb_days_val))
+            if not acc_s.get("common_sheet_found"):
+                for _dk in ("reply", "quote", "dm"):
+                    _pd = (acc_s.get("per_action") or {}).get(_dk)
+                    if isinstance(_pd, dict) and (_pd.get("action") or {}).get("enabled"):
+                        _sd = (_pd.get("safety_guard") or {}).get("shadowban_cooldown_days")
+                        if _sd is not None:
+                            sb_days_eff = max(0.0, float(_sd))
+                            break
+            dm_inc_on = bool((((acc_s.get("per_action") or {}).get("dm") or {}).get("incoming_reply") or {}).get("enabled", False))
+            dm_on_sched = bool((acc_s.get("actions") or {}).get("dm", {}).get("enabled", False)) or dm_inc_on
             pending.append({
                 "acc": acc,
                 "acc_idx": acc_idx,
@@ -3772,6 +4733,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 "max_sec": max(e_maxs) if e_maxs else 900.0,
                 "auto_delete": acc_s.get("auto_delete", {}),
                 "acc_db": DatabaseManager(get_account_db_path(base_dir, clean_id)),
+                "dm_enabled": dm_on_sched,
+                "shadowban_days": sb_days_eff,
             })
 
         log(f"   📋 【1窓スケジューラ待機キュー】実行予定: {len(pending)}個 ({', '.join('@' + it['clean_id'] for it in pending)})")
@@ -3790,6 +4753,13 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 if is_paused:
                     rem_m = max(1, int((float(p_info.get("paused_until") or 0) - now_ts) // 60) + 1)
                     log(f"⛔ [自動休止スキップ] アカウント [@{cid}] は一時休止中のため今回スキップします（残り約{rem_m}分 / 理由: {p_info.get('pause_reason', '異常検知')}）")
+                    continue
+                sb_cd, sb_info_sch = health_mgr.get_shadowban_state(cid, cooldown_days_override=item.get("shadowban_days", 7.0), now_ts=now_ts)
+                if sb_cd and not item.get("dm_enabled", False):
+                    rem_sec_s = float(sb_info_sch.get("remaining_sec") or 0.0)
+                    rem_h_total = max(1, int(rem_sec_s // 3600) + 1)
+                    rem_str = f"{rem_h_total // 24}日{rem_h_total % 24}時間" if rem_h_total >= 24 else f"{rem_h_total}時間"
+                    log(f"🛡️ [シャドウバン放置スキップ] アカウント [@{cid}] は復旧待機期間中です（残り約{rem_str} / DMモードOFFのため放置中）")
                     continue
                 ok_hr, wait_hr = is_within_active_hours(item["active_hours"])
                 if not ok_hr:
@@ -3836,6 +4806,11 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         continue
                     if health_mgr.is_paused(ocid, now_ts=now_ts)[0]:
                         continue
+                    if (
+                        not other_it.get("dm_enabled", False)
+                        and health_mgr.get_shadowban_state(ocid, cooldown_days_override=other_it.get("shadowban_days", 7.0), now_ts=now_ts)[0]
+                    ):
+                        continue
                     if not is_within_active_hours(other_it["active_hours"])[0]:
                         continue
                     o_ready, _ = compute_effective_ready_at(
@@ -3877,6 +4852,11 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     if ocid == cur_cid:
                         continue
                     if health_mgr.is_paused(ocid, now_ts=chk_now)[0]:
+                        continue
+                    if (
+                        not other_it.get("dm_enabled", False)
+                        and health_mgr.get_shadowban_state(ocid, cooldown_days_override=other_it.get("shadowban_days", 7.0), now_ts=chk_now)[0]
+                    ):
                         continue
                     if not is_within_active_hours(other_it["active_hours"])[0]:
                         continue
@@ -3926,6 +4906,12 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             t.join()
 
     account_ready_times["__last_cycle_executed__"] = cycle_executed_count
+    try:
+        fin_fp = config_mgr.compute_global_excel_fingerprint()
+        if fin_fp:
+            account_ready_times["__excel_fingerprint__"] = fin_fp
+    except Exception:
+        pass
     log(f"\n🏁 【第 {cycle_count} 周回 完了】 今回の巡回対象アカウント処理がすべて完了しました (実行: {cycle_executed_count}件)。")
     return cycle_min_sec, cycle_max_sec
 
@@ -3971,6 +4957,18 @@ def main():
 
     account_ready_times = {}
     cycle_count = 0
+    try:
+        config_mgr.repair_all_excel_styles_if_needed()
+    except Exception:
+        pass
+    global_excel_fp = ""
+    try:
+        global_excel_fp = config_mgr.compute_global_excel_fingerprint()
+    except Exception:
+        global_excel_fp = ""
+    if global_excel_fp:
+        account_ready_times["__excel_fingerprint__"] = global_excel_fp
+
     is_recovery_boot = os.environ.get("TOOL_RESUMED_FROM_RECOVERY", "").strip() == "1"
     rec_state = load_runtime_recovery_state(base_dir)
     rec_updated = float(rec_state.get("updated_at") or 0.0) if isinstance(rec_state, dict) else 0.0
@@ -3981,6 +4979,10 @@ def main():
     if should_restore:
         try:
             saved_cyc = int(rec_state.get("cycle_count") or 0)
+            saved_excel_fp = str(rec_state.get("excel_fingerprint") or "")
+            excel_changed_since_save = bool(global_excel_fp and saved_excel_fp != global_excel_fp)
+            is_unclean_recovery = is_recovery_boot or (not rec_state.get("clean_stopped", True))
+
             restored_waits = 0
             for rk, rv in (rec_state.get("account_ready_times") or {}).items():
                 if isinstance(rv, (int, float)) and float(rv) > now_boot:
@@ -3992,37 +4994,45 @@ def main():
                     restored_pending_waits[str(pk)] = dict(pv)
             if restored_pending_waits:
                 account_ready_times["__pending_waits__"] = restored_pending_waits
+
             restored_cursors = {}
-            for ck, cv in (rec_state.get("resume_cursors") or {}).items():
-                if isinstance(cv, (list, tuple)) and len(cv) >= 2:
-                    restored_cursors[str(ck)] = (str(cv[0]), int(cv[1]))
-            if restored_cursors:
-                account_ready_times["__resume_cursors__"] = restored_cursors
             restored_progress = {}
-            for mk, mv in (rec_state.get("mode_progress") or {}).items():
-                if isinstance(mv, dict):
-                    restored_progress[str(mk)] = dict(mv)
-            if restored_progress:
-                account_ready_times["__mode_progress__"] = restored_progress
-            active_rec_acc = str(rec_state.get("active_account_id") or "")
-            if active_rec_acc and (is_recovery_boot or (not rec_state.get("clean_stopped", True)) or (active_rec_acc in restored_cursors) or (active_rec_acc in restored_progress)):
-                account_ready_times["__recovery_priority_account__"] = active_rec_acc
+            if not excel_changed_since_save:
+                for ck, cv in (rec_state.get("resume_cursors") or {}).items():
+                    if isinstance(cv, (list, tuple)) and len(cv) >= 2:
+                        restored_cursors[str(ck)] = (str(cv[0]), int(cv[1]))
+                if restored_cursors:
+                    account_ready_times["__resume_cursors__"] = restored_cursors
+                for mk, mv in (rec_state.get("mode_progress") or {}).items():
+                    if isinstance(mv, dict):
+                        mv_copy = dict(mv)
+                        # 通常停止からの再起動では古い残ターゲットを引き継がず、必ず最新の検索/URLから収集し直す
+                        if not is_unclean_recovery:
+                            mv_copy["remaining_targets"] = []
+                        restored_progress[str(mk)] = mv_copy
+                if restored_progress:
+                    account_ready_times["__mode_progress__"] = restored_progress
+                active_rec_acc = str(rec_state.get("active_account_id") or "")
+                if active_rec_acc and (is_unclean_recovery or (active_rec_acc in restored_cursors) or (active_rec_acc in restored_progress)):
+                    account_ready_times["__recovery_priority_account__"] = active_rec_acc
 
             if saved_cyc > 0:
-                if is_recovery_boot or (not rec_state.get("clean_stopped", True)) or restored_cursors or restored_progress or restored_pending_waits:
+                if (not excel_changed_since_save) and (is_unclean_recovery or restored_cursors or restored_progress or restored_pending_waits):
                     cycle_count = max(0, saved_cyc - 1)
                 else:
                     cycle_count = max(0, saved_cyc)
 
-            if restored_waits or restored_pending_waits or restored_cursors or restored_progress or is_recovery_boot:
-                boot_kind = "自動リカバリ再開" if (is_recovery_boot or not rec_state.get("clean_stopped", True)) else "状態引継ぎ再開"
+            if excel_changed_since_save:
+                log("🔄 【Excel変更検知】前回終了後にExcelの削除・切り抜き・移動・編集が行われたため、前回の途中再開位置・残ターゲットを引き継がず最新Excelから開始します（各待機時間・削除予約は維持）。")
+            elif restored_waits or restored_pending_waits or restored_cursors or restored_progress or is_recovery_boot:
+                boot_kind = "自動リカバリ再開" if is_unclean_recovery else "状態引継ぎ再開"
                 details = []
                 if restored_waits:
                     details.append(f"アカウント実行待機: {restored_waits}件")
                 if restored_pending_waits:
                     details.append(f"ターゲット/連続待機引継ぎ: {len(restored_pending_waits)}件")
                 if restored_cursors or restored_progress:
-                    details.append(f"途中モード/残ターゲット引継ぎ: {max(len(restored_cursors), len(restored_progress))}件")
+                    details.append(f"途中モード/待機状態引継ぎ: {max(len(restored_cursors), len(restored_progress))}件")
                 log(
                     f"🔄 【{boot_kind}】前回の待機時間・再開位置を引き継ぎます（"
                     + (" / ".join(details) if details else f"第{max(1, saved_cyc)}周回")

@@ -8,6 +8,7 @@ Excel設定ファイル管理 (openpyxl)
 import os
 import sys
 import re
+import copy
 import shutil
 import tempfile
 import time
@@ -264,7 +265,86 @@ def _default_safety_guard_settings() -> dict:
         "rate_limit_cooldown_hours": 12.0,    # 制限検知時の待機時間 (時間 / 0=当日停止)
         "organic_browsing_enabled": True,     # 人間らしい閲覧・寄り道行動 (True=1=ON / False=0=OFF)
         "duplicate_text_guard_enabled": True, # 送信文面重複チェック・自動変化 (True=1=ON / False=0=OFF)
+        "shadowban_check_enabled": True,      # 起動時シャドウバンチェック (True=1=ON / False=0=OFF)
+        "shadowban_cooldown_days": 7.0,       # シャドウバン検知時の放置日数 (日 / 既定: 7日)
+        "shadowban_appeal_text": (
+            "@michaelo\n"
+            "　\n"
+            "@Safety\n"
+            "　\n"
+            "@support\n\n"
+            "Please review @{account_id} .My posts don't appear in search results, and my replies are hidden. I've deleted all potentially violating content. Please review my account and restore its visibility, including posts, replies, and timeline."
+        ),
     }
+
+
+def _default_incoming_reply_settings(kind: str = "dm") -> dict:
+    return {
+        "enabled": False,
+        "memo": "",
+        "ai_gen": False,
+        "fixed_daily_max": 0,
+        "ai_daily_max": 0,
+        "max_per_run": 3,
+        "min_interval": 30.0,
+        "max_interval": 90.0,
+        "like_enabled": False,
+        "follow_enabled": False,
+        "fixed_text_mode": "sequential",
+        "fixed_texts": [],
+        "ai_role": "",
+        "ai_instruction": "",
+        "ai_output_rule": "",
+    }
+
+
+def _parse_int_limit(val_raw, default_val: int = 0) -> int:
+    raw = str(val_raw if val_raw is not None else "").translate(_FULLWIDTH_TRANS).strip()
+    if not raw:
+        return max(0, int(default_val or 0))
+    low = raw.replace(" ", "").replace("　", "").lower()
+    if low in ("無制限", "unlimited", "制限なし", "なし", "off"):
+        return 0
+    m = re.search(r'(\d+)', raw)
+    if not m:
+        return max(0, int(default_val or 0))
+    try:
+        return max(0, int(m.group(1)))
+    except Exception:
+        return max(0, int(default_val or 0))
+
+
+def _split_fixed_text_blocks(raw_val: str) -> list[str]:
+    text = str(raw_val or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return []
+    if re.search(r'(?:^|\n)\s*---+\s*(?:\n|$)', text):
+        parts = re.split(r'(?:^|\n)\s*---+\s*(?:\n|$)', text)
+    else:
+        parts = text.split("\n")
+    out: list[str] = []
+    for p in parts:
+        cleaned = p.strip()
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
+def _parse_float_days(val_raw, default_val: float = 7.0) -> float:
+    raw = str(val_raw if val_raw is not None else "").translate(_FULLWIDTH_TRANS).strip()
+    if not raw:
+        return max(0.0, float(default_val))
+    low = raw.lower()
+    m = re.search(r'(\d+(?:\.\d+)?)', raw)
+    if not m:
+        return max(0.0, float(default_val))
+    try:
+        num = float(m.group(1))
+    except Exception:
+        return max(0.0, float(default_val))
+    if "時間" in low or re.search(r'(?:hour|hr|h)\b', low):
+        return max(0.0, num / 24.0)
+    return max(0.0, num)
 
 
 def _parse_float_hours(val_raw, default_val: float = 12.0) -> float:
@@ -420,6 +500,776 @@ def parse_ng_words_list(raw_words: str) -> list[str]:
     return out
 
 
+_EXCEL_FONT_NAME = "Meiryo UI"
+_EXCEL_PRESERVE_LIST_ROWS = 500
+_BAD_FALLBACK_FONTS = {"calibri", "aptos", "aptos narrow", "arial", "yu gothic", "游ゴシック", "ms pgothic", "ｍｓ ｐゴシック"}
+
+
+def _rgb_hex6(color_obj) -> str:
+    if not color_obj:
+        return ""
+    try:
+        if getattr(color_obj, "type", None) == "rgb" and getattr(color_obj, "rgb", None):
+            s = str(color_obj.rgb).strip().upper()
+            if len(s) == 8:
+                return s[2:]
+            if len(s) == 6:
+                return s
+    except Exception:
+        pass
+    return ""
+
+
+def _border_has_all_sides(border_obj) -> bool:
+    if not border_obj:
+        return False
+    try:
+        return bool(
+            getattr(border_obj.top, "style", None)
+            and getattr(border_obj.left, "style", None)
+            and getattr(border_obj.bottom, "style", None)
+            and getattr(border_obj.right, "style", None)
+        )
+    except Exception:
+        return False
+
+
+def _normalize_cell_value_for_digest(v) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v).strip()
+
+
+def _sheet_values_digest_entry(ws) -> list:
+    non_empty = []
+    for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+        for c_idx, val in enumerate(row, start=1):
+            norm = _normalize_cell_value_for_digest(val)
+            if norm:
+                non_empty.append([r_idx, c_idx, norm])
+    return [str(ws.title or ""), non_empty]
+
+
+def compute_excel_file_content_digest(file_path: str) -> str:
+    """書式・空行に左右されない、シート名と非空セル値のみに基づくハッシュ"""
+    if not file_path or not os.path.isfile(file_path):
+        return ""
+    wb = None
+    tmp_copy = ""
+    try:
+        try:
+            wb = openpyxl.load_workbook(file_path, data_only=True, read_only=True)
+        except PermissionError:
+            tmp_copy = os.path.join(tempfile.gettempdir(), f"fp_{os.getpid()}_{os.path.basename(file_path)}")
+            shutil.copy2(file_path, tmp_copy)
+            wb = openpyxl.load_workbook(tmp_copy, data_only=True, read_only=True)
+        payload = [_sheet_values_digest_entry(wb[name]) for name in wb.sheetnames]
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    except Exception:
+        return ""
+    finally:
+        try:
+            if wb is not None:
+                wb.close()
+        except Exception:
+            pass
+        if tmp_copy and os.path.isfile(tmp_copy):
+            try:
+                os.remove(tmp_copy)
+            except Exception:
+                pass
+
+
+def _is_combined_action_sheet(ws) -> bool:
+    """Plan 1 統合4シート（左側A〜K: 設定・プロンプト / 右側M〜S: ターゲット・固定文章リスト）かどうかを判定"""
+    if ws is None:
+        return False
+    t_clean = str(getattr(ws, "title", "") or "").replace(" ", "").replace("　", "").replace("_", "").lower()
+    if t_clean not in ("dm", "リプライ", "リプ", "引用rt", "引用リツイート"):
+        return False
+    try:
+        for row in ws.iter_rows(min_row=1, max_row=6, values_only=True):
+            if not row:
+                continue
+            a_val = str(row[0] or "").strip()
+            if a_val.startswith(("【動作パラメータ", "▼")):
+                return True
+            if any(k in a_val.replace(" ", "").replace("　", "") for k in ("命令実行", "実行モード", "AIプロンプト")):
+                return True
+            if len(row) >= 13:
+                for c_val in row[12:19]:
+                    cs = str(c_val or "").strip()
+                    if cs.startswith("【") or cs in ("固定文章挿入", "検索キーワード", "検索タイプ", "リプURL", "フォローURL", "固定文章 (本文)"):
+                        return True
+    except Exception:
+        pass
+    return False
+
+
+def normalize_workbook_styles(wb, repair_buffer_rows: bool = True) -> bool:
+    """
+    切り抜き(Ctrl+X)・行削除等で壊れたフォント(Calibri等)・背景色・枠線・配置を
+    全シート規定の Meiryo UI 10pt ＋ 指定カラー構造へ安全修復する（文字・値は一切変更しない）。
+    変更が発生した場合のみ True を返す。
+    """
+    if wb is None:
+        return False
+    from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+
+    changed = False
+
+    # 1. Workbookの標準スタイル (Normal / fontId=0) を Meiryo UI 10pt に固定
+    try:
+        named_styles = getattr(wb, "_named_styles", None)
+        if named_styles:
+            for st in named_styles:
+                if getattr(st, "name", "") == "Normal":
+                    cur_f = getattr(st, "font", None)
+                    cur_name = str(getattr(cur_f, "name", "") or "").strip()
+                    cur_sz = getattr(cur_f, "size", None)
+                    if cur_name != _EXCEL_FONT_NAME or cur_sz != 10:
+                        st.font = Font(name=_EXCEL_FONT_NAME, size=10, bold=False, color="1E293B")
+                        changed = True
+    except Exception:
+        pass
+
+    fill_cache = {}
+    font_cache = {}
+    border_cache = {}
+    align_cache = {}
+
+    def _get_fill(hex6: str):
+        f = fill_cache.get(hex6)
+        if f is None:
+            f = PatternFill(start_color=hex6, end_color=hex6, fill_type="solid")
+            fill_cache[hex6] = f
+        return f
+
+    def _get_font(size: int = 10, bold: bool = False, color: str = "1E293B"):
+        k = (int(size), bool(bold), str(color).upper())
+        f = font_cache.get(k)
+        if f is None:
+            f = Font(name=_EXCEL_FONT_NAME, size=k[0], bold=k[1], color=k[2])
+            font_cache[k] = f
+        return f
+
+    def _get_border(hex6: str = "CBD5E1"):
+        k = str(hex6).upper()
+        b = border_cache.get(k)
+        if b is None:
+            side = Side(style="thin", color=k)
+            b = Border(top=side, left=side, bottom=side, right=side)
+            border_cache[k] = b
+        return b
+
+    def _get_align(horizontal: str = "left", vertical: str = "middle", wrap_text: bool = True):
+        k = (str(horizontal or "left"), str(vertical or "middle"), bool(wrap_text))
+        a = align_cache.get(k)
+        if a is None:
+            a = Alignment(horizontal=k[0], vertical=k[1], wrap_text=k[2])
+            align_cache[k] = a
+        return a
+
+    def _ensure_cell(
+        cell,
+        fill_hex: str = None,
+        font_color: str = "1E293B",
+        bold: bool = False,
+        size: int = 10,
+        align: str = "left",
+        vertical: str = "middle",
+        wrap_text: bool = True,
+        border_hex: str = "CBD5E1",
+        force_fill: bool = False,
+        force_align: bool = False,
+    ):
+        nonlocal changed
+        cf = getattr(cell, "font", None)
+        cf_name = str(getattr(cf, "name", "") or "").strip()
+        cf_sz = getattr(cf, "size", None)
+        cf_bold = bool(getattr(cf, "bold", False))
+        cf_rgb = _rgb_hex6(getattr(cf, "color", None))
+        if (
+            cf is None
+            or not cf_name
+            or cf_name.lower() in _BAD_FALLBACK_FONTS
+            or cf_name != _EXCEL_FONT_NAME
+            or cf_sz != size
+            or cf_bold != bool(bold)
+            or (font_color and cf_rgb != font_color.upper())
+        ):
+            cell.font = _get_font(size=size, bold=bold, color=font_color)
+            changed = True
+
+        if fill_hex:
+            cfill = getattr(cell, "fill", None)
+            has_solid = bool(cfill and getattr(cfill, "fill_type", None) == "solid")
+            cur_bg = _rgb_hex6(getattr(cfill, "fgColor", None) or getattr(cfill, "start_color", None))
+            if (not has_solid) or (force_fill and cur_bg != fill_hex.upper()):
+                cell.fill = _get_fill(fill_hex)
+                changed = True
+
+        if border_hex and not _border_has_all_sides(getattr(cell, "border", None)):
+            cell.border = _get_border(border_hex)
+            changed = True
+
+        calign = getattr(cell, "alignment", None)
+        if (
+            calign is None
+            or not getattr(calign, "horizontal", None)
+            or not getattr(calign, "vertical", None)
+            or (force_align and (calign.horizontal != align or calign.vertical != vertical or bool(calign.wrap_text) != bool(wrap_text)))
+        ):
+            cell.alignment = _get_align(horizontal=align, vertical=vertical, wrap_text=wrap_text)
+            changed = True
+
+    def _ensure_col_dim(ws, col_idx: int, width: float = None, fill_hex: str = None, font_color: str = "1E293B", bold: bool = False, align: str = "left", vertical: str = "middle", wrap_text: bool = True, border_hex: str = "CBD5E1"):
+        nonlocal changed
+        col_letter = openpyxl.utils.get_column_letter(col_idx)
+        cd = ws.column_dimensions[col_letter]
+        if width is not None and (cd.width is None or cd.width <= 0):
+            cd.width = width
+            changed = True
+        cf = getattr(cd, "font", None)
+        cf_name = str(getattr(cf, "name", "") or "").strip()
+        if cf is None or cf_name != _EXCEL_FONT_NAME or getattr(cf, "size", None) != 10:
+            cd.font = _get_font(size=10, bold=bold, color=font_color)
+            changed = True
+        if fill_hex:
+            cfill = getattr(cd, "fill", None)
+            if not cfill or getattr(cfill, "fill_type", None) != "solid" or _rgb_hex6(getattr(cfill, "fgColor", None)) != fill_hex.upper():
+                cd.fill = _get_fill(fill_hex)
+                changed = True
+        if border_hex and not _border_has_all_sides(getattr(cd, "border", None)):
+            cd.border = _get_border(border_hex)
+            changed = True
+        calign = getattr(cd, "alignment", None)
+        if calign is None or getattr(calign, "horizontal", None) != align or getattr(calign, "vertical", None) != vertical:
+            cd.alignment = _get_align(horizontal=align, vertical=vertical, wrap_text=wrap_text)
+            changed = True
+
+    def _find_last_data_row(ws, max_col: int) -> int:
+        last_r = 1
+        for r_idx in range(1, ws.max_row + 1):
+            for c_idx in range(1, max_col + 1):
+                v = ws.cell(row=r_idx, column=c_idx).value
+                if v is not None and str(v).strip() != "":
+                    last_r = r_idx
+                    break
+        return last_r
+
+    def _normalize_list_sheet(ws, header_fill: str, col_specs: list[tuple[float, str, str, bool]]):
+        nonlocal changed
+        # col_specs: [(width, fill_hex, align, bold), ...]
+        num_cols = len(col_specs)
+        for c_idx, (w_val, f_hex, al_val, is_b) in enumerate(col_specs, start=1):
+            _ensure_col_dim(ws, c_idx, width=w_val, fill_hex=f_hex, font_color="1E293B", bold=is_b, align=al_val, vertical="middle", wrap_text=True, border_hex="CBD5E1")
+        if ws.row_dimensions[1].height is None:
+            ws.row_dimensions[1].height = 26
+            changed = True
+        for c_idx, (_w, _f, al_val, _b) in enumerate(col_specs, start=1):
+            _ensure_cell(
+                ws.cell(row=1, column=c_idx),
+                fill_hex=header_fill,
+                font_color="FFFFFF",
+                bold=True,
+                size=10,
+                align=al_val,
+                vertical="middle",
+                wrap_text=True,
+                border_hex="94A3B8",
+                force_fill=True,
+                force_align=True,
+            )
+        last_data = _find_last_data_row(ws, num_cols)
+        target_rows = max(_EXCEL_PRESERVE_LIST_ROWS, last_data + 50, ws.max_row) if repair_buffer_rows else max(last_data, ws.max_row)
+        for r_idx in range(2, target_rows + 1):
+            if ws.row_dimensions[r_idx].height is None:
+                ws.row_dimensions[r_idx].height = 22
+                changed = True
+            first_v = str(ws.cell(row=r_idx, column=1).value or "").strip()
+            is_note_row = first_v.startswith(("【", "※", "(", "（"))
+            if is_note_row:
+                for c_idx in range(1, num_cols + 1):
+                    _ensure_cell(ws.cell(row=r_idx, column=c_idx), fill_hex=None, font_color="1E293B", bold=(c_idx == 1), size=10, align="left", vertical="middle", wrap_text=True, border_hex="CBD5E1")
+                continue
+            for c_idx, (_w, f_hex, al_val, is_b) in enumerate(col_specs, start=1):
+                _ensure_cell(
+                    ws.cell(row=r_idx, column=c_idx),
+                    fill_hex=f_hex,
+                    font_color="1E293B",
+                    bold=is_b,
+                    size=10,
+                    align=al_val,
+                    vertical="middle",
+                    wrap_text=True,
+                    border_hex="CBD5E1",
+                    force_fill=True,
+                    force_align=True,
+                )
+
+    for ws in wb.worksheets:
+        title = str(ws.title or "").strip()
+        t_clean = title.replace(" ", "").replace("　", "").replace("_", "").lower()
+
+        # 1. アカウント設定
+        if t_clean in ("アカウント設定", "アカウント一覧", "accounts"):
+            _normalize_list_sheet(
+                ws,
+                "047857",
+                [
+                    (24, "ECFDF5", "left", True),
+                    (26, "FFFFFF", "left", False),
+                    (36, "F8FAFC", "left", False),
+                    (26, "F0FDF4", "right", False),
+                ],
+            )
+            continue
+
+        # 2. 窓数
+        if "窓数" in t_clean:
+            _ensure_col_dim(ws, 1, width=18, fill_hex="CCFBF1", font_color="0F172A", bold=True, align="right", border_hex="5EEAD4")
+            _ensure_col_dim(ws, 2, width=66, fill_hex="F8FAFC", font_color="475569", bold=False, align="left", border_hex="CBD5E1")
+            _ensure_cell(ws.cell(row=1, column=1), fill_hex="0F766E", font_color="FFFFFF", bold=True, align="right", border_hex="94A3B8", force_fill=True, force_align=True)
+            _ensure_cell(ws.cell(row=1, column=2), fill_hex="0F766E", font_color="FFFFFF", bold=True, align="left", border_hex="94A3B8", force_fill=True, force_align=True)
+            _ensure_cell(ws.cell(row=2, column=1), fill_hex="CCFBF1", font_color="0F172A", bold=True, size=11, align="right", border_hex="5EEAD4", force_fill=True, force_align=True)
+            _ensure_cell(ws.cell(row=2, column=2), fill_hex="F8FAFC", font_color="475569", bold=False, size=10, align="left", border_hex="CBD5E1", force_fill=True, force_align=True)
+            continue
+
+        # 2.5. Plan 2: 共通設定・NG語句
+        if t_clean in ("共通設定ng語句", "共通設定・ng語句", "共通設定"):
+            op_widths = [40, 48, 22, 18, 18, 20, 20, 20, 18, 20, 44]
+            for idx, w_val in enumerate(op_widths, start=1):
+                _ensure_col_dim(
+                    ws,
+                    idx,
+                    width=w_val,
+                    fill_hex="F1F5F9" if idx == 1 else ("FFFFFF" if idx == 2 else "F8FAFC"),
+                    font_color="1E293B",
+                    bold=(idx == 1),
+                    align="right" if idx == 2 else "left",
+                    vertical="middle",
+                    wrap_text=True,
+                    border_hex="CBD5E1",
+                )
+            last_data = _find_last_data_row(ws, 11)
+            cur_sec = "ad"
+            ng_header_row = None
+            for r_idx in range(1, last_data + 1):
+                a_txt = str(ws.cell(row=r_idx, column=1).value or "").strip()
+                has_any = any(ws.cell(row=r_idx, column=c).value not in (None, "") for c in range(1, 12))
+                if not has_any and ng_header_row is None:
+                    continue
+                if a_txt.startswith("【"):
+                    if "ai出力ng" in a_txt.lower():
+                        cur_sec = "ng"
+                        sec_fill = "991B1B"
+                    elif "高度ガード" in a_txt or "凍結" in a_txt:
+                        cur_sec = "sg"
+                        sec_fill = "0F766E"
+                    else:
+                        cur_sec = "ad"
+                        sec_fill = "312E81"
+                    for c_idx in range(1, 12):
+                        _ensure_cell(ws.cell(row=r_idx, column=c_idx), fill_hex=sec_fill, font_color="FFFFFF", bold=True, size=11, align="left", vertical="middle", wrap_text=True, border_hex=sec_fill, force_fill=False)
+                elif a_txt in ("検知対策項目", "高度凍結回避項目") or "ng語句" in a_txt.lower():
+                    if "ng語句" in a_txt.lower():
+                        cur_sec = "ng"
+                        ng_header_row = r_idx
+                        c1_fill, c2_fill = "7F1D1D", "B91C1C"
+                    elif a_txt == "高度凍結回避項目":
+                        cur_sec = "sg"
+                        c1_fill, c2_fill = "134E4A", "0D9488"
+                    else:
+                        cur_sec = "ad"
+                        c1_fill, c2_fill = "1E1B4B", "3730A3"
+                    _ensure_cell(ws.cell(row=r_idx, column=1), fill_hex=c1_fill, font_color="FFFFFF", bold=True, size=10, align="left", vertical="middle", wrap_text=True, border_hex="94A3B8", force_fill=False)
+                    _ensure_cell(ws.cell(row=r_idx, column=2), fill_hex=c2_fill, font_color="FFFFFF", bold=True, size=10, align="right", vertical="middle", wrap_text=True, border_hex="94A3B8", force_fill=False)
+                    for c_idx in range(3, 12):
+                        _ensure_cell(ws.cell(row=r_idx, column=c_idx), fill_hex="475569", font_color="FFFFFF", bold=True, size=10, align="left", vertical="middle", wrap_text=True, border_hex="94A3B8", force_fill=False)
+                elif cur_sec == "ng" and ng_header_row is not None:
+                    break
+                else:
+                    c1_f = "CCFBF1" if cur_sec == "sg" else "E0E7FF"
+                    c1_fc = "134E4A" if cur_sec == "sg" else "1E1B4B"
+                    c1_b = "14B8A6" if cur_sec == "sg" else "A5B4FC"
+                    c2_f = "F0FDFA" if cur_sec == "sg" else "EEF2FF"
+                    c2_b = "0D9488" if cur_sec == "sg" else "818CF8"
+                    _ensure_cell(ws.cell(row=r_idx, column=1), fill_hex=c1_f, font_color=c1_fc, bold=True, size=10, align="left", vertical="middle", wrap_text=True, border_hex=c1_b, force_fill=False)
+                    _ensure_cell(ws.cell(row=r_idx, column=2), fill_hex=c2_f, font_color="0F172A", bold=True, size=10, align="right", vertical="middle", wrap_text=False, border_hex=c2_b, force_fill=False)
+                    for c_idx in range(3, 12):
+                        _ensure_cell(ws.cell(row=r_idx, column=c_idx), fill_hex="F8FAFC", font_color="475569", bold=False, size=10, align="left", vertical="middle", wrap_text=True, border_hex="CBD5E1", force_fill=False)
+            if ng_header_row is not None:
+                ng_end = max(ng_header_row + 300, last_data + 50, ws.max_row) if repair_buffer_rows else max(last_data, ws.max_row)
+                for r_idx in range(ng_header_row + 1, ng_end + 1):
+                    if ws.row_dimensions[r_idx].height is None:
+                        ws.row_dimensions[r_idx].height = 24
+                        changed = True
+                    _ensure_cell(ws.cell(row=r_idx, column=1), fill_hex="FFF1F2", font_color="1E293B", bold=True, size=10, align="left", vertical="middle", wrap_text=True, border_hex="CBD5E1", force_fill=True, force_align=True)
+                    _ensure_cell(ws.cell(row=r_idx, column=2), fill_hex="FEF2F2", font_color="0F172A", bold=True, size=10, align="right", vertical="middle", wrap_text=False, border_hex="CBD5E1", force_fill=True, force_align=True)
+                    for c_idx in range(3, 12):
+                        _ensure_cell(ws.cell(row=r_idx, column=c_idx), fill_hex="F8FAFC", font_color="475569", bold=False, size=10, align="left", vertical="middle", wrap_text=True, border_hex="CBD5E1", force_fill=True, force_align=True)
+            continue
+
+        # 2.6. Plan 2: DM_リスト / リプライ_リスト / 引用RT_リスト
+        if t_clean in ("dmリスト", "リプライリスト", "リプリスト", "引用rtリスト", "引用リツイートリスト"):
+            if "dm" in t_clean:
+                hdr_c, body_f = "047857", "EEF2FF"
+            elif "引用" in t_clean:
+                hdr_c, body_f = "BE185D", "FFF1F2"
+            else:
+                hdr_c, body_f = "B45309", "FFFBEB"
+            list_col_specs = [
+                (28, "F0FDF4", "left", True),
+                (15, "DCFCE7", "right", True),
+                (40, "F0F9FF", "left", False),
+                (40, "F0FDFA", "left", False),
+                (56, body_f, "left", False),
+                (26, "F8FAFC", "left", True),
+                (32, "F8FAFC", "left", False),
+            ]
+            for c_idx, (w_val, f_hex, al_val, is_b) in enumerate(list_col_specs, start=1):
+                _ensure_col_dim(ws, c_idx, width=w_val, fill_hex=f_hex, font_color="1E293B", bold=is_b, align=al_val, vertical="middle", wrap_text=(c_idx != 2), border_hex="CBD5E1")
+            r1_a = str(ws.cell(row=1, column=1).value or "").strip()
+            r2_a = str(ws.cell(row=2, column=1).value or "").strip()
+            has_banner_layout = r1_a.startswith("【") or r2_a == "固定文章挿入"
+            data_start_row = 5 if has_banner_layout else 2
+            if has_banner_layout:
+                if ws.row_dimensions[1].height is None:
+                    ws.row_dimensions[1].height = 26
+                    changed = True
+                for c_idx in range(1, 8):
+                    _ensure_cell(ws.cell(row=1, column=c_idx), fill_hex=hdr_c, font_color="FFFFFF", bold=True, size=11, align="left", vertical="middle", wrap_text=True, border_hex=hdr_c, force_fill=True)
+                _ensure_cell(ws.cell(row=2, column=1), fill_hex="FEF9C3", font_color="713F12", bold=True, size=10, align="left", vertical="middle", wrap_text=True, border_hex="F59E0B", force_fill=True, force_align=True)
+                _ensure_cell(ws.cell(row=2, column=2), fill_hex="FEF3C7", font_color="92400E", bold=True, size=10, align="center", vertical="middle", wrap_text=False, border_hex="D97706", force_fill=True, force_align=True)
+                for c_idx in range(3, 8):
+                    _ensure_cell(ws.cell(row=2, column=c_idx), fill_hex="FFFBEB", font_color="78350F", bold=False, size=10, align="left", vertical="middle", wrap_text=True, border_hex="FDE68A", force_fill=True, force_align=True)
+                for c_idx, (_w, _f, al_val, _b) in enumerate(list_col_specs, start=1):
+                    _ensure_cell(ws.cell(row=4, column=c_idx), fill_hex=hdr_c, font_color="FFFFFF", bold=True, size=10, align=al_val, vertical="middle", wrap_text=True, border_hex="94A3B8", force_fill=True, force_align=True)
+            else:
+                for c_idx, (_w, _f, al_val, _b) in enumerate(list_col_specs, start=1):
+                    _ensure_cell(ws.cell(row=1, column=c_idx), fill_hex=hdr_c, font_color="FFFFFF", bold=True, size=10, align=al_val, vertical="middle", wrap_text=True, border_hex="94A3B8", force_fill=True, force_align=True)
+            last_data = _find_last_data_row(ws, 7)
+            target_rows = max(_EXCEL_PRESERVE_LIST_ROWS + (4 if has_banner_layout else 0), last_data + 54, ws.max_row) if repair_buffer_rows else max(last_data, ws.max_row)
+            for r_idx in range(data_start_row, target_rows + 1):
+                if ws.row_dimensions[r_idx].height is None:
+                    ws.row_dimensions[r_idx].height = 22
+                    changed = True
+                for c_idx, (_w, f_hex, al_val, is_b) in enumerate(list_col_specs, start=1):
+                    _ensure_cell(ws.cell(row=r_idx, column=c_idx), fill_hex=f_hex, font_color="1E293B", bold=is_b, size=10, align=al_val, vertical="middle", wrap_text=(c_idx != 2), border_hex="CBD5E1", force_fill=True, force_align=True)
+            continue
+
+        # 3. 検索_* / 検索キーワード
+        if t_clean.startswith("検索") or "検索キーワード" in t_clean:
+            hdr_c = "15803D" if "リプライ" in t_clean else ("065F46" if ("引用" in t_clean or "quote" in t_clean) else "047857")
+            _normalize_list_sheet(
+                ws,
+                hdr_c,
+                [
+                    (34, "F0FDF4", "left", True),
+                    (18, "DCFCE7", "right", True),
+                    (42, "F8FAFC", "left", False),
+                ],
+            )
+            continue
+
+        # 4. リプURL_* / URLリスト_リプライ
+        if t_clean.startswith("リプurl") or "urlリストリプライ" in t_clean:
+            hdr_c = "1D4ED8" if "リプライ" in t_clean else ("4338CA" if ("引用" in t_clean or "quote" in t_clean) else "0369A1")
+            _normalize_list_sheet(
+                ws,
+                hdr_c,
+                [
+                    (52, "F0F9FF", "left", False),
+                    (40, "F8FAFC", "left", False),
+                ],
+            )
+            continue
+
+        # 5. フォローURL_* / URLリスト_フォロー
+        if t_clean.startswith("フォローurl") or "urlリストフォロー" in t_clean:
+            hdr_c = "0E7490" if "リプライ" in t_clean else ("115E59" if ("引用" in t_clean or "quote" in t_clean) else "0F766E")
+            _normalize_list_sheet(
+                ws,
+                hdr_c,
+                [
+                    (52, "F0FDFA", "left", False),
+                    (40, "F8FAFC", "left", False),
+                ],
+            )
+            continue
+
+        # 6. AI出力NG語句
+        if t_clean in ("ai出力ng語句", "ai出力ngワード", "出力ng語句", "出力ngワード", "ng語句", "aing語句"):
+            _normalize_list_sheet(
+                ws,
+                "991B1B",
+                [
+                    (52, "FFF1F2", "left", True),
+                    (20, "FEF2F2", "right", True),
+                    (42, "F8FAFC", "left", False),
+                ],
+            )
+            continue
+
+        # 7. DM固定文章 / リプライ固定文章 / 引用リツイート固定文章
+        if t_clean in ("dm固定文章", "リプライ固定文章", "引用リツイート固定文章", "引用rt固定文章"):
+            if "dm" in t_clean:
+                hdr_c, body_f = "4338CA", "EEF2FF"
+            elif "引用" in t_clean:
+                hdr_c, body_f = "BE123C", "FFF1F2"
+            else:
+                hdr_c, body_f = "B45309", "FFFBEB"
+            _ensure_col_dim(ws, 1, width=68, fill_hex=body_f, font_color="1E293B", bold=False, align="left")
+            _ensure_col_dim(ws, 2, width=28, fill_hex="F8FAFC", font_color="1E293B", bold=True, align="left")
+            _ensure_col_dim(ws, 3, width=58, fill_hex="F8FAFC", font_color="1E293B", bold=False, align="left")
+
+            r1_a = str(ws.cell(row=1, column=1).value or "").strip()
+            has_banner_layout = r1_a.startswith("【") or "挿入設定" in r1_a or str(ws.cell(row=2, column=1).value or "").strip() == "固定文章挿入"
+            data_start_row = 5 if has_banner_layout else 2
+            if has_banner_layout:
+                for c_idx in range(1, 4):
+                    _ensure_cell(ws.cell(row=1, column=c_idx), fill_hex=hdr_c, font_color="FFFFFF", bold=True, size=11, align="left", border_hex=hdr_c, force_fill=True)
+                _ensure_cell(ws.cell(row=2, column=1), fill_hex="FEF9C3", font_color="713F12", bold=True, size=10, align="left", border_hex="F59E0B", force_fill=True, force_align=True)
+                _ensure_cell(ws.cell(row=2, column=2), fill_hex="FEF3C7", font_color="92400E", bold=True, size=10, align="center", border_hex="D97706", force_fill=True, force_align=True)
+                _ensure_cell(ws.cell(row=2, column=3), fill_hex="FFFBEB", font_color="78350F", bold=False, size=10, align="left", border_hex="FDE68A", force_fill=True, force_align=True)
+                for c_idx in range(1, 4):
+                    _ensure_cell(ws.cell(row=4, column=c_idx), fill_hex=hdr_c, font_color="FFFFFF", bold=True, size=10, align="left", border_hex="94A3B8", force_fill=True, force_align=True)
+            else:
+                for c_idx in range(1, 4):
+                    _ensure_cell(ws.cell(row=1, column=c_idx), fill_hex=hdr_c, font_color="FFFFFF", bold=True, size=10, align="left", border_hex="94A3B8", force_fill=True, force_align=True)
+
+            last_data = _find_last_data_row(ws, 3)
+            target_rows = max(_EXCEL_PRESERVE_LIST_ROWS + (4 if has_banner_layout else 0), last_data + 50, ws.max_row) if repair_buffer_rows else max(last_data, ws.max_row)
+            for r_idx in range(data_start_row, target_rows + 1):
+                if ws.row_dimensions[r_idx].height is None:
+                    ws.row_dimensions[r_idx].height = 24
+                _ensure_cell(ws.cell(row=r_idx, column=1), fill_hex=body_f, font_color="1E293B", bold=False, size=10, align="left", border_hex="CBD5E1", force_fill=True, force_align=True)
+                _ensure_cell(ws.cell(row=r_idx, column=2), fill_hex="F8FAFC", font_color="1E293B", bold=True, size=10, align="left", border_hex="CBD5E1", force_fill=True, force_align=True)
+                _ensure_cell(ws.cell(row=r_idx, column=3), fill_hex="F8FAFC", font_color="1E293B", bold=False, size=10, align="left", border_hex="CBD5E1", force_fill=True, force_align=True)
+            continue
+
+        # 8. ターゲット履歴 / ターゲット一覧 / ターゲットリスト
+        if t_clean in ("ターゲット履歴", "ターゲット一覧", "ターゲットリスト"):
+            max_c = max(6, min(ws.max_column, 10))
+            t_specs = [
+                (22, "ECFDF5", "left", True),
+                (42, "F0F9FF", "left", False),
+                (34, "F8FAFC", "left", False),
+                (14, "FEFCE8", "left", True),
+                (42, "F8FAFC", "left", False),
+                (36, "F8FAFC", "left", False),
+            ]
+            while len(t_specs) < max_c:
+                t_specs.append((24, "F8FAFC", "left", False))
+            _normalize_list_sheet(ws, "0F766E", t_specs[:max_c])
+            continue
+
+        # 8.5. 送信ログ
+        if t_clean in ("送信ログ", "送信履歴", "sentlog", "sentlogs"):
+            _normalize_list_sheet(
+                ws,
+                "1E3A8A",
+                [
+                    (20, "F8FAFC", "left", False),
+                    (18, "EFF6FF", "left", True),
+                    (20, "F0FDF4", "left", True),
+                    (38, "F0F9FF", "left", False),
+                    (58, "FFFFFF", "left", False),
+                    (14, "FEF9C3", "center", True),
+                    (22, "F8FAFC", "left", False),
+                    (14, "DCFCE7", "center", True),
+                    (26, "FFFDF7", "left", False),
+                ],
+            )
+            continue
+
+        # 9. AIプロンプト_*
+        if t_clean.startswith("aiプロンプト"):
+            hdr_c = "4338CA" if "dm" in t_clean else ("BE185D" if "引用" in t_clean else "6D28D9")
+            _ensure_col_dim(ws, 1, width=34, fill_hex="F8FAFC", font_color="1E293B", bold=True, align="left", vertical="top")
+            _ensure_col_dim(ws, 2, width=74, fill_hex="FFFDF7", font_color="0F172A", bold=False, align="left", vertical="top")
+            _ensure_col_dim(ws, 3, width=52, fill_hex="F8FAFC", font_color="475569", bold=False, align="left", vertical="top")
+            for c_idx in range(1, 4):
+                _ensure_cell(ws.cell(row=1, column=c_idx), fill_hex=hdr_c, font_color="FFFFFF", bold=True, size=10, align="left", vertical="middle", border_hex="94A3B8", force_fill=True)
+            last_data = _find_last_data_row(ws, 3)
+            for r_idx in range(2, last_data + 1):
+                c1_v = str(ws.cell(row=r_idx, column=1).value or "").strip()
+                if not c1_v and not str(ws.cell(row=r_idx, column=2).value or "").strip():
+                    continue
+                _ensure_cell(ws.cell(row=r_idx, column=1), fill_hex="EFF6FF", font_color="1E293B", bold=True, size=10, align="left", vertical="top", border_hex="C4B5FD", force_fill=False)
+                _ensure_cell(ws.cell(row=r_idx, column=2), fill_hex="FFFDF7", font_color="0F172A", bold=False, size=10, align="left", vertical="top", border_hex="A78BFA", force_fill=False)
+                _ensure_cell(ws.cell(row=r_idx, column=3), fill_hex="F8FAFC", font_color="475569", bold=False, size=10, align="left", vertical="top", border_hex="CBD5E1", force_fill=False)
+            continue
+
+        # 10. Plan 1 統合シート (DM / リプライ / 引用リツイート) / Plan 2 (*_設定) / 旧 (動作設定*)
+        is_combined_p1 = _is_combined_action_sheet(ws)
+        if (
+            is_combined_p1
+            or t_clean in ("dm設定", "リプライ設定", "リプ設定", "引用rt設定", "引用リツイート設定")
+            or t_clean.startswith("動作設定")
+            or t_clean in ("設定", "アクション設定", "基本設定")
+        ):
+            op_widths = [40, 48, 22, 18, 18, 20, 20, 20, 18, 20, 44]
+            max_c = 11 if (is_combined_p1 or ws.max_column >= 5 or any(x in t_clean for x in ("dm", "リプライ", "リプ", "引用"))) else max(3, min(ws.max_column, 11))
+            for idx, w_val in enumerate(op_widths[:max_c], start=1):
+                _ensure_col_dim(
+                    ws,
+                    idx,
+                    width=w_val,
+                    fill_hex="F1F5F9" if idx == 1 else ("FFFFFF" if idx == 2 else "F8FAFC"),
+                    font_color="1E293B",
+                    bold=(idx == 1),
+                    align="right" if (2 <= idx <= 10) else "left",
+                    vertical="middle",
+                    wrap_text=True,
+                    border_hex="CBD5E1",
+                )
+            last_data = _find_last_data_row(ws, max_c)
+            banner_hex = "1D4ED8" if "dm" in t_clean else ("6D28D9" if ("リプライ" in t_clean or "リプ" in t_clean) else ("BE185D" if "引用" in t_clean else "1E3A8A"))
+            ai_sec_hex = "4338CA" if "dm" in t_clean else ("BE185D" if "引用" in t_clean else "6D28D9")
+            in_ai_prompt_section = False
+            for r_idx in range(1, last_data + 1):
+                a_txt = str(ws.cell(row=r_idx, column=1).value or "").strip()
+                b_val = ws.cell(row=r_idx, column=2).value
+                has_any = any(ws.cell(row=r_idx, column=c).value not in (None, "") for c in range(1, max_c + 1))
+                if not has_any:
+                    continue
+                if a_txt.startswith("【"):
+                    in_ai_prompt_section = ("aiプロンプト" in a_txt.lower())
+                    sec_fill = (
+                        "9A3412"
+                        if "受信dm自動返信" in a_txt.lower()
+                        else (
+                            "0369A1"
+                            if "受信リプ自動返信" in a_txt.lower()
+                            else (ai_sec_hex if in_ai_prompt_section else ("9F1239" if "自動削除" in a_txt else ("0F766E" if "ターゲット自動選別" in a_txt else ("312E81" if "検知・ログアウト" in a_txt else ("92400E" if ("スキップ時動作" in a_txt or "AI生成・スキップ" in a_txt) else ("991B1B" if ("凍結" in a_txt or "高度ガード" in a_txt) else banner_hex))))))
+                        )
+                    )
+                    for c_idx in range(1, max_c + 1):
+                        _ensure_cell(ws.cell(row=r_idx, column=c_idx), fill_hex=sec_fill, font_color="FFFFFF", bold=True, size=11, align="left", vertical="middle", wrap_text=True, border_hex=sec_fill, force_fill=False)
+                elif a_txt.startswith("▼"):
+                    for c_idx in range(1, max_c + 1):
+                        _ensure_cell(ws.cell(row=r_idx, column=c_idx), fill_hex="E0E7FF", font_color="1E1B4B", bold=True, size=10, align="left", vertical="middle", wrap_text=True, border_hex="818CF8", force_fill=False)
+                elif a_txt in ("設定項目", "自動削除アクション", "ターゲット選別項目", "検知対策項目", "スキップ・再試行項目", "高度ガード項目", "プロンプト項目"):
+                    for c_idx in range(1, max_c + 1):
+                        cell = ws.cell(row=r_idx, column=c_idx)
+                        cur_fc = _rgb_hex6(getattr(getattr(cell, "font", None), "color", None)) or "FFFFFF"
+                        _ensure_cell(cell, fill_hex="334155", font_color=cur_fc, bold=True, size=10, align="right" if (c_idx == 2 and a_txt == "設定項目") else "left", vertical="middle", wrap_text=True, border_hex="94A3B8", force_fill=False)
+                elif a_txt.startswith("※"):
+                    for c_idx in range(1, max_c + 1):
+                        _ensure_cell(ws.cell(row=r_idx, column=c_idx), fill_hex="FFF1F2" if "時間単位" in a_txt else "FEF9C3", font_color="881337" if "時間単位" in a_txt else "713F12", bold=(c_idx == 1), size=10, align="left", vertical="middle", wrap_text=True, border_hex="FDA4AF" if "時間単位" in a_txt else "FDE047", force_fill=False)
+                elif a_txt.startswith("自動削除 "):
+                    del_fills = ["FFF1F2", "F8FAFC", "FFE4E6", "CCFBF1", "CCFBF1", "E0F2FE", "FEF3C7", "F8FAFC", "F8FAFC", "F8FAFC", "F8FAFC"]
+                    for c_idx in range(1, max_c + 1):
+                        _ensure_cell(ws.cell(row=r_idx, column=c_idx), fill_hex=del_fills[c_idx - 1], font_color="0F172A", bold=(c_idx in (1, 3, 4, 5, 6, 7)), size=10, align="right" if (3 <= c_idx <= 7) else "left", vertical="middle", wrap_text=(c_idx in (2, 11)), border_hex="94A3B8", force_fill=False)
+                elif in_ai_prompt_section:
+                    _ensure_cell(ws.cell(row=r_idx, column=1), fill_hex="EFF6FF", font_color="1E293B", bold=True, size=10, align="left", vertical="top", wrap_text=True, border_hex="C4B5FD", force_fill=False)
+                    _ensure_cell(ws.cell(row=r_idx, column=2), fill_hex="FFFDF7", font_color="0F172A", bold=False, size=10, align="left", vertical="top", wrap_text=True, border_hex="A78BFA", force_fill=False)
+                    for c_idx in range(3, max_c + 1):
+                        _ensure_cell(ws.cell(row=r_idx, column=c_idx), fill_hex="F8FAFC", font_color="475569", bold=False, size=10, align="left", vertical="top", wrap_text=True, border_hex="CBD5E1", force_fill=False)
+                else:
+                    b_str = str(b_val or "").strip()
+                    is_num_or_flag = (
+                        isinstance(b_val, (int, float))
+                        or b_str.startswith(("0=", "1=", "2="))
+                        or b_str.replace(".", "", 1).isdigit()
+                    )
+                    _ensure_cell(ws.cell(row=r_idx, column=1), fill_hex="F1F5F9", font_color="1E293B", bold=True, size=10, align="left", vertical="middle", wrap_text=True, border_hex="93C5FD", force_fill=False)
+                    _ensure_cell(ws.cell(row=r_idx, column=2), fill_hex="FFFFFF", font_color="0F172A", bold=True, size=10, align="right" if is_num_or_flag else "left", vertical="middle", wrap_text=(not is_num_or_flag), border_hex="60A5FA", force_fill=False)
+                    for c_idx in range(3, max_c + 1):
+                        _ensure_cell(ws.cell(row=r_idx, column=c_idx), fill_hex="F8FAFC", font_color="475569", bold=False, size=10, align="left", vertical="middle", wrap_text=True, border_hex="CBD5E1", force_fill=False)
+
+            if is_combined_p1:
+                if "dm" in t_clean:
+                    hdr_c, body_f = "047857", "EEF2FF"
+                elif "引用" in t_clean:
+                    hdr_c, body_f = "BE185D", "FFF1F2"
+                else:
+                    hdr_c, body_f = "B45309", "FFFBEB"
+                _ensure_col_dim(ws, 12, width=3, fill_hex="E2E8F0", font_color="64748B", bold=False, align="center", vertical="middle", wrap_text=False, border_hex="CBD5E1")
+                list_col_specs = [
+                    (28, "F0FDF4", "left", True),
+                    (15, "DCFCE7", "right", True),
+                    (40, "F0F9FF", "left", False),
+                    (40, "F0FDFA", "left", False),
+                    (56, body_f, "left", False),
+                    (26, "F8FAFC", "left", True),
+                    (32, "F8FAFC", "left", False),
+                ]
+                for offset, (w_val, f_hex, al_val, is_b) in enumerate(list_col_specs):
+                    _ensure_col_dim(ws, 13 + offset, width=w_val, fill_hex=f_hex, font_color="1E293B", bold=is_b, align=al_val, vertical="middle", wrap_text=(offset != 1), border_hex="CBD5E1")
+                if ws.row_dimensions[1].height is None:
+                    ws.row_dimensions[1].height = 28
+                    changed = True
+                for c_idx in range(13, 20):
+                    _ensure_cell(ws.cell(row=1, column=c_idx), fill_hex=hdr_c, font_color="FFFFFF", bold=True, size=11, align="left", vertical="middle", wrap_text=True, border_hex=hdr_c, force_fill=True)
+                _ensure_cell(ws.cell(row=2, column=13), fill_hex="FEF9C3", font_color="713F12", bold=True, size=10, align="left", vertical="middle", wrap_text=True, border_hex="F59E0B", force_fill=True, force_align=True)
+                _ensure_cell(ws.cell(row=2, column=14), fill_hex="FEF3C7", font_color="92400E", bold=True, size=10, align="center", vertical="middle", wrap_text=False, border_hex="D97706", force_fill=True, force_align=True)
+                for c_idx in range(15, 20):
+                    _ensure_cell(ws.cell(row=2, column=c_idx), fill_hex="FFFBEB", font_color="78350F", bold=False, size=10, align="left", vertical="middle", wrap_text=True, border_hex="FDE68A", force_fill=True, force_align=True)
+                for offset, (_w, _f, al_val, _b) in enumerate(list_col_specs):
+                    _ensure_cell(ws.cell(row=4, column=13 + offset), fill_hex=hdr_c, font_color="FFFFFF", bold=True, size=10, align=al_val, vertical="middle", wrap_text=True, border_hex="94A3B8", force_fill=True, force_align=True)
+                last_right_data = 5
+                for r_idx in range(1, ws.max_row + 1):
+                    if any(ws.cell(row=r_idx, column=c).value not in (None, "") for c in range(13, 20)):
+                        last_right_data = r_idx
+                target_right_rows = max(_EXCEL_PRESERVE_LIST_ROWS + 4, last_right_data + 54, ws.max_row) if repair_buffer_rows else max(last_right_data, ws.max_row)
+                for r_idx in range(5, target_right_rows + 1):
+                    if ws.row_dimensions[r_idx].height is None:
+                        ws.row_dimensions[r_idx].height = 22
+                        changed = True
+                    for offset, (_w, f_hex, al_val, is_b) in enumerate(list_col_specs):
+                        _ensure_cell(ws.cell(row=r_idx, column=13 + offset), fill_hex=f_hex, font_color="1E293B", bold=is_b, size=10, align=al_val, vertical="middle", wrap_text=(offset != 1), border_hex="CBD5E1", force_fill=True, force_align=True)
+                max_gutter_row = max(last_data, target_right_rows)
+                for r_idx in range(1, max_gutter_row + 1):
+                    _ensure_cell(ws.cell(row=r_idx, column=12), fill_hex="E2E8F0", font_color="64748B", bold=False, size=10, align="center", vertical="middle", wrap_text=False, border_hex="CBD5E1", force_fill=True, force_align=True)
+            continue
+
+        # 11. その他シート (フォントのみ Meiryo UI 10pt に保護)
+        for r_idx in range(1, ws.max_row + 1):
+            for c_idx in range(1, min(ws.max_column, 12) + 1):
+                cell = ws.cell(row=r_idx, column=c_idx)
+                if cell.value is None or str(cell.value).strip() == "":
+                    continue
+                cf = getattr(cell, "font", None)
+                cf_name = str(getattr(cf, "name", "") or "").strip()
+                if cf is None or not cf_name or cf_name.lower() in _BAD_FALLBACK_FONTS:
+                    cur_sz = getattr(cf, "size", None)
+                    cell.font = _get_font(size=(10 if (cur_sz is None or cur_sz == 11) else cur_sz), bold=bool(getattr(cf, "bold", False)), color=_rgb_hex6(getattr(cf, "color", None)) or "1E293B")
+                    changed = True
+
+    return changed
+
+
+def normalize_excel_file_styles(excel_path: str, repair_buffer_rows: bool = True) -> bool:
+    """指定Excelファイルのフォント・背景色・枠線をチェックし、崩れがあれば安全に上書き修復する"""
+    if not excel_path or not os.path.isfile(excel_path):
+        return False
+    wb = None
+    try:
+        wb = openpyxl.load_workbook(excel_path)
+        did_fix = normalize_workbook_styles(wb, repair_buffer_rows=repair_buffer_rows)
+        if did_fix:
+            wb.save(excel_path)
+        return did_fix
+    except PermissionError:
+        return False
+    except Exception:
+        return False
+    finally:
+        try:
+            if wb is not None:
+                wb.close()
+        except Exception:
+            pass
+
+
 class ConfigManager:
     def __init__(self, account_config_path: str = "", target_list_path: str = "", base_dir: str = ""):
         # 1引数のみでディレクトリが渡された場合、または空引数に対応 (例: ConfigManager(self.base_dir))
@@ -539,6 +1389,66 @@ class ConfigManager:
         shutil.copy2(file_path, temp_file)
         return openpyxl.load_workbook(temp_file, data_only=True, read_only=read_only)
 
+    def _collect_managed_excel_paths(self) -> list[str]:
+        paths = []
+        seen = set()
+
+        def _add(p: str):
+            if p and os.path.isfile(p):
+                norm = os.path.normcase(os.path.abspath(p))
+                if norm not in seen:
+                    seen.add(norm)
+                    paths.append(os.path.abspath(p))
+
+        _add(self.account_config_path)
+        try:
+            if os.path.isfile(self.account_config_path):
+                accs = self.load_accounts()
+                for a in accs or []:
+                    if not isinstance(a, dict):
+                        continue
+                    raw_id = ""
+                    for k, val in a.items():
+                        if k and val is not None and str(val).strip() != "":
+                            kc = str(k).replace(" ", "").replace("　", "").replace("_", "").lower()
+                            if any(kw in kc for kw in ("アカウントid", "アカウント名", "ユーザー名", "id")):
+                                raw_id = str(val).strip()
+                                break
+                    cid = normalize_screen_name(raw_id)
+                    if cid and not is_placeholder_target(cid):
+                        _add(self.get_target_path_for_account(cid))
+        except Exception:
+            pass
+        _add(self.target_list_path)
+        return paths
+
+    def compute_account_excel_fingerprint(self, account_id: str, target_path_override: str = None) -> str:
+        """アカウント設定＋専用Excelの現在内容指紋（切り抜き・削除・移動・ログ削除の検出用）"""
+        t_path = target_path_override or self.get_target_path_for_account(account_id)
+        acc_dig = compute_excel_file_content_digest(self.account_config_path)
+        tgt_dig = compute_excel_file_content_digest(t_path)
+        raw = f"acc:{acc_dig}|tgt:{tgt_dig}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def compute_global_excel_fingerprint(self) -> str:
+        """管理下すべてのExcelファイルの現在内容指紋"""
+        parts = []
+        for p in sorted(self._collect_managed_excel_paths(), key=lambda x: os.path.basename(x).lower()):
+            parts.append([os.path.basename(p).lower(), compute_excel_file_content_digest(p)])
+        raw = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def repair_all_excel_styles_if_needed(self) -> int:
+        """管理下すべてのExcelのフォント(Meiryo UI 10pt)・背景色・枠線を安全点検・修復"""
+        fixed_cnt = 0
+        for p in self._collect_managed_excel_paths():
+            try:
+                if normalize_excel_file_styles(p, repair_buffer_rows=True):
+                    fixed_cnt += 1
+            except Exception:
+                pass
+        return fixed_cnt
+
     def load_accounts(self) -> list[dict]:
         """「アカウント情報.xlsx」のシートからアカウント設定を読込"""
         wb = self._safe_load_workbook(self.account_config_path, read_only=True)
@@ -651,13 +1561,12 @@ class ConfigManager:
 
     def load_account_settings(self, account_id: str, target_path_override: str = None, fallback_acc: dict = None) -> dict:
         """
-        アカウント名.xlsx (例: wqwq1320.xlsx) の「動作設定」シートから
-        全体設定および各アクション（リプライ、引用RT、いいね、DM、フォロー、AI生成）ごとの
-        モード(,区切り複数可)・実行間隔最短/最長(秒)・連続処理件数最小/最大数を読込。
+        アカウント名.xlsx の「動作設定DM」「動作設定リプライ」「動作設定引用リツイート」（または旧「動作設定」シート）から
+        全体・アクション別の動作パラメータ、自動削除、ターゲット選別、検知対策、スキップ設定、高度ガード設定を読込。
         """
         target_path = target_path_override or self.get_target_path_for_account(account_id)
         fallback = fallback_acc or {}
-        
+
         res = {
             "target_mode": "",
             "target_min_sec": 60.0,
@@ -675,6 +1584,10 @@ class ConfigManager:
             "block_media": "2",
             "dm_passcode": "",
             "active_hours": "",
+            "memo": "",
+            "fixed_daily_max": 0,
+            "ai_daily_max": 0,
+            "common_sheet_found": False,
             "actions": {
                 "dm": {"enabled": True, "mode": "検索最新,URLリスト（リプライ）,URLリスト（フォロー）", "min_interval": 300.0, "max_interval": 900.0, "min_batch": 3, "max_batch": 8, "ai_gen": False, "like_enabled": False, "follow_enabled": False},
                 "like": {"enabled": False, "mode": "検索最新,HOMEおすすめ", "min_interval": 30.0, "max_interval": 90.0, "min_batch": 5, "max_batch": 10, "ai_gen": False, "like_enabled": False, "follow_enabled": False},
@@ -689,7 +1602,9 @@ class ConfigManager:
             "anti_detection": _default_anti_detection_settings(),
             "skip_behavior": _default_skip_behavior_settings(),
             "safety_guard": _default_safety_guard_settings(),
+            "incoming_reply": _default_incoming_reply_settings("dm"),
             "ai_output_ng_words": [],
+            "per_action": {},
         }
 
         # 1. fallback_acc から初期ロード (互換性)
@@ -719,11 +1634,14 @@ class ConfigManager:
                     res["ai_engine"] = str(v).strip()
                 elif "aiモデル" in kc or kc in ["モデル", "モデル名", "aimodel", "model"]:
                     res["ai_model"] = str(v).strip()
-                elif any(m in kc for m in ["aiフォールバック", "フォールバック", "予備ai", "予備モデル", "切替ai", "aifallback", "fallback"]):
+                elif (
+                    any(m in kc for m in ["aiフォールバック", "フォールバック候補", "予備ai", "予備モデル", "切替ai", "aifallback"])
+                    or (("フォールバック" in kc or "fallback" in kc) and "失敗" not in kc and "スキップ" not in kc)
+                ):
                     res["ai_fallback_models"] = str(v).strip()
                 elif any(m in kc for m in ["メディア", "通信軽量化", "ブロック方式"]):
                     res["block_media"] = normalize_media_block_mode(v, default="2")
-                elif any(m in kc for m in ["稼働時間帯", "稼働時間", "営業時間", "実行時間帯", "activehours", "activehour"]):
+                elif any(m in kc for m in ["稼働時間帯", "稼働時間", "営業時間", "実行時間帯", "activehours", "activehour"]) or ("投稿時間" in kc and "最大投稿数" not in kc):
                     res["active_hours"] = str(v).strip()
                 s_on = str(v).strip().lower() in ["1", "1.0", "true", "yes", "on", "実行", "有効", "○", "〇", "o"]
                 if "命令実行dm" in kc or kc == "dm": res["actions"]["dm"]["enabled"] = s_on
@@ -734,451 +1652,47 @@ class ConfigManager:
                 elif "リプライai生成" in kc: res["actions"]["reply_ai"]["enabled"] = s_on
                 elif "引用リツイートai生成" in kc: res["actions"]["quote_ai"]["enabled"] = s_on
 
-        # 2. アカウント専用Excel (例: wqwq1320.xlsx) の「動作設定」シートから優先読込
-        found_auto_delete_section = False
-        found_target_filter_section = False
-        found_anti_detection_section = False
-        found_startup_warmup_row = False
-        found_wait_warmup_row = False
-        found_skip_behavior_section = False
-        found_skip_retry_enabled_row = False
-        found_skip_retry_count_row = False
-        found_skip_wait_min_row = False
-        found_skip_wait_max_row = False
-        found_skip_db_row = False
-        found_skip_ng_check_row = False
-        found_safety_guard_section = False
-        found_sg_rate_stop_row = False
-        found_sg_cooldown_row = False
-        found_sg_organic_row = False
-        found_sg_dup_row = False
-        if target_path and os.path.exists(target_path):
-            try:
-                wb = self._safe_load_workbook(target_path, read_only=True)
-                op_sheet = None
-                for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
-                    if sname in wb.sheetnames:
-                        op_sheet = wb[sname]
-                        break
-                if op_sheet:
-                    rows = list(op_sheet.iter_rows(values_only=True))
-                    col_map = None
-                    auto_del_col_map = None
-                    for r in rows:
-                        if not r or not any(r): continue
-                        col0 = str(r[0] or "").strip()
-                        col0_clean = col0.replace(" ", "").replace("　", "").replace("_", "").lower()
+        def _make_domain_cfg(domain_key: str) -> dict:
+            base_act = res["actions"].get(domain_key, {})
+            return {
+                "enabled": bool(base_act.get("enabled", domain_key == "dm")),
+                "mode": str(base_act.get("mode") or res["target_mode"] or "検索最新"),
+                "min_interval": float(base_act.get("min_interval", 300.0)),
+                "max_interval": float(base_act.get("max_interval", 900.0)),
+                "min_batch": int(base_act.get("min_batch", 3)),
+                "max_batch": int(base_act.get("max_batch", 8)),
+                "ai_gen": bool(base_act.get("ai_gen", False)),
+                "like_enabled": bool(base_act.get("like_enabled", False)),
+                "follow_enabled": bool(base_act.get("follow_enabled", False)),
+                "target_mode": str(res["target_mode"] or ""),
+                "target_min_sec": float(res["target_min_sec"]),
+                "target_max_sec": float(res["target_max_sec"]),
+                "scroll_limit": int(res["scroll_limit"]),
+                "target_count": int(res["target_count"]),
+                "reply_url_loop_limit": int(res["reply_url_loop_limit"]),
+                "reply_parent_hop_limit": int(res["reply_parent_hop_limit"]),
+                "ai_engine": str(res["ai_engine"]),
+                "ai_model": str(res["ai_model"]),
+                "ai_fallback_models": str(res["ai_fallback_models"]),
+                "ai_dedicated_window": bool(res["ai_dedicated_window"]),
+                "ai_api_key": str(res["ai_api_key"]),
+                "ai_prompt": str(res["ai_prompt"]),
+                "block_media": str(res["block_media"]),
+                "dm_passcode": str(res["dm_passcode"]),
+                "active_hours": str(res["active_hours"]),
+                "memo": str(res.get("memo") or ""),
+                "fixed_daily_max": int(res.get("fixed_daily_max", 0) or 0),
+                "ai_daily_max": int(res.get("ai_daily_max", 0) or 0),
+                "auto_delete": copy.deepcopy(res["auto_delete"]),
+                "target_filter": copy.deepcopy(res["target_filter"]),
+                "anti_detection": copy.deepcopy(res["anti_detection"]),
+                "skip_behavior": copy.deepcopy(res["skip_behavior"]),
+                "safety_guard": copy.deepcopy(res["safety_guard"]),
+                "incoming_reply": _default_incoming_reply_settings(domain_key),
+            }
 
-                        if "自動削除" in col0 or "自動解除" in col0:
-                            found_auto_delete_section = True
-                        if "ターゲット選別" in col0 or "狙いたいターゲット" in col0 or "高速ngワード" in col0:
-                            found_target_filter_section = True
-                        if any(m in col0 for m in ["検知・ログアウト対策", "検知対策項目", "同時稼働ガード", "ウォームアップ"]):
-                            found_anti_detection_section = True
-                        if any(m in col0_clean for m in ["スキップ時動作設定", "スキップ・再試行項目", "同一ai再試行", "スキップ時待機", "スキップ時db", "ai出力ng語句チェック", "ai出力ngチェック"]):
-                            found_skip_behavior_section = True
-                        if any(m in col0_clean for m in ["高度凍結回避", "凍結・スパム判定回避", "429検知", "レート制限即停止", "寄り道行動", "文面重複"]):
-                            found_safety_guard_section = True
-
-                        # 注記・セクション見出し行はアクション誤認を防ぐためスキップ
-                        if col0.startswith("※") or col0.startswith("【"):
-                            continue
-
-                        # 自動削除表のヘッダー行を検出して列インデックスを動的マッピング
-                        if col0_clean in ["自動削除アクション", "自動削除", "削除アクション", "自動解除アクション", "autodelete", "autodeleteaction"]:
-                            found_auto_delete_section = True
-                            auto_del_col_map = {}
-                            for idx, h_cell in enumerate(r):
-                                h_clean = str(h_cell or "").replace(" ", "").replace("　", "").replace("_", "").lower()
-                                if any(k in h_clean for k in ["件数", "上限", "perrun", "maxper"]):
-                                    auto_del_col_map["max_per_run"] = idx
-                                elif any(k in h_clean for k in ["単位", "unit"]):
-                                    auto_del_col_map["unit"] = idx
-                                elif any(k in h_clean for k in ["最小", "最短", "mindelay"]):
-                                    auto_del_col_map["min_delay"] = idx
-                                elif any(k in h_clean for k in ["最大", "最長", "maxdelay"]):
-                                    auto_del_col_map["max_delay"] = idx
-                                elif idx > 0 and any(k in h_clean for k in ["自動削除", "自動解除", "on/off", "enabled", "実行", "有効"]):
-                                    auto_del_col_map["enabled"] = idx
-                            continue
-
-                        # アクション表のヘッダー行を検出して列インデックスを動的マッピング
-                        if col0_clean in ["アクション名", "アクション", "action", "actionname"]:
-                            col_map = {}
-                            for idx, h_cell in enumerate(r):
-                                h_clean = str(h_cell or "").replace(" ", "").replace("　", "").replace("_", "").lower()
-                                if "モード" in h_clean or "mode" in h_clean:
-                                    col_map["mode"] = idx
-                                elif "命令実行" in h_clean or "実行(" in h_clean or h_clean == "実行" or "enabled" in h_clean:
-                                    col_map["enabled"] = idx
-                                elif "実行間隔最短" in h_clean or "間隔最短" in h_clean or "mininterval" in h_clean:
-                                    col_map["min_interval"] = idx
-                                elif "実行間隔最長" in h_clean or "間隔最長" in h_clean or "maxinterval" in h_clean:
-                                    col_map["max_interval"] = idx
-                                elif "連続処理件数最小" in h_clean or "最小数" in h_clean or "minbatch" in h_clean:
-                                    col_map["min_batch"] = idx
-                                elif "連続処理件数最大" in h_clean or "最大数" in h_clean or "maxbatch" in h_clean:
-                                    col_map["max_batch"] = idx
-                                elif "ai生成" in h_clean or "aigen" in h_clean:
-                                    col_map["ai_gen"] = idx
-                                elif "いいね" in h_clean or "like" in h_clean:
-                                    col_map["like_enabled"] = idx
-                                elif "フォロー" in h_clean or "follow" in h_clean:
-                                    col_map["follow_enabled"] = idx
-                            continue
-
-                        is_auto_delete_row = any(m in col0_clean for m in [
-                            "自動削除", "自動解除", "フォロー解除", "いいね解除", "リプライ削除", "引用リツイート削除", "引用rt削除"
-                        ])
-
-                        if not is_auto_delete_row and len(r) > 1 and r[1] is not None and str(r[1]).strip() != "":
-                            val1 = str(r[1]).strip()
-                            if any(m in col0_clean for m in ["dmパスコード", "パスコード", "暗号化パスコード", "暗号化キー", "dmpin", "dmpasscode", "passcode"]):
-                                res["dm_passcode"] = val1[:-2] if val1.endswith(".0") and val1[:-2].isdigit() else val1
-                            elif "対象取得モード" in col0_clean:
-                                res["target_mode"] = val1
-                            elif "ランダムインターバル最小" in col0_clean:
-                                try: res["target_min_sec"] = float(val1)
-                                except: pass
-                            elif "ランダムインターバル最大" in col0_clean:
-                                try: res["target_max_sec"] = float(val1)
-                                except: pass
-                            elif "取得スクロール回数上限" in col0_clean:
-                                try: res["scroll_limit"] = int(float(val1))
-                                except: pass
-                            elif "ターゲット件数" in col0_clean:
-                                try: res["target_count"] = int(float(val1))
-                                except: pass
-                            elif "ホップ上限" in col0_clean or "parenthop" in col0_clean:
-                                try: res["reply_parent_hop_limit"] = max(0, int(float(val1)))
-                                except: pass
-                            elif "url巡回上限" in col0_clean or "巡回上限" in col0_clean or "urllooplimit" in col0_clean:
-                                try: res["reply_url_loop_limit"] = max(0, int(float(val1)))
-                                except: pass
-                            elif "aiエンジン" in col0_clean:
-                                res["ai_engine"] = val1
-                            elif "aiモデル" in col0_clean or col0_clean in ["モデル", "モデル名", "aimodel", "model"]:
-                                res["ai_model"] = val1
-                            elif any(m in col0_clean for m in ["aiフォールバック", "フォールバック", "予備ai", "予備モデル", "切替ai", "aifallback", "fallback"]):
-                                res["ai_fallback_models"] = val1
-                            elif "ai専用ウィンドウ" in col0_clean:
-                                res["ai_dedicated_window"] = val1.lower() not in ["0", "false", "off", "無効"]
-                            elif "aiapiキー" in col0_clean or "接続url" in col0_clean:
-                                res["ai_api_key"] = val1
-                            elif "aiプロンプト" in col0_clean:
-                                res["ai_prompt"] = val1
-                            elif any(m in col0_clean for m in ["メディア読込ブロック", "通信軽量化", "ブロック方式"]):
-                                res["block_media"] = normalize_media_block_mode(val1, default="2")
-                            elif any(m in col0_clean for m in ["稼働時間帯", "稼働時間", "営業時間", "実行時間帯", "activehours", "activehour"]):
-                                res["active_hours"] = val1
-                            elif "ターゲット選別モード" in col0_clean or col0_clean == "ターゲット選別":
-                                found_target_filter_section = True
-                                res["target_filter"]["mode"] = normalize_target_filter_mode(val1)
-                            elif "狙いたいターゲット条件" in col0_clean or "ターゲット条件" in col0_clean:
-                                found_target_filter_section = True
-                                res["target_filter"]["target_condition"] = "" if val1.lower() in ("off", "none", "なし", "無効") else val1
-                            elif "除外したい対象" in col0_clean or "除外条件" in col0_clean or "判定ng条件" in col0_clean:
-                                found_target_filter_section = True
-                                res["target_filter"]["exclude_condition"] = "" if val1.lower() in ("off", "none", "なし", "無効") else val1
-                            elif "高速ngワード" in col0_clean or "ngワード除外" in col0_clean:
-                                found_target_filter_section = True
-                                res["target_filter"]["ng_words"] = "" if val1.lower() in ("off", "none", "なし", "無効") else val1
-                            elif "プロフ＆直近ポスト" in col0_clean or "プロフ&直近ポスト" in col0_clean or "直近ポスト追加取得" in col0_clean:
-                                found_target_filter_section = True
-                                res["target_filter"]["fetch_profile_and_posts"] = val1.lower() not in ["0", "false", "off", "無効", "なし"]
-                            elif "ai判定失敗時" in col0_clean or "送信せずスキップ" in col0_clean:
-                                found_target_filter_section = True
-                                res["target_filter"]["strict_no_fallback"] = val1.lower() not in ["0", "false", "off", "無効", "なし"]
-                            elif "画面表示" in col0_clean or "showbrowser" in col0_clean:
-                                found_anti_detection_section = True
-                                parsed_sb = normalize_tri_state_bool(val1)
-                                if parsed_sb is not None:
-                                    res["anti_detection"]["show_browser"] = parsed_sb
-                            elif "ヘッドレス" in col0_clean or "headless" in col0_clean:
-                                found_anti_detection_section = True
-                                parsed_hl = normalize_tri_state_bool(val1, invert=True)
-                                if parsed_hl is not None:
-                                    res["anti_detection"]["show_browser"] = parsed_hl
-                            elif any(m in col0_clean for m in ["同時稼働ガード", "同時起動ガード", "重複ガード", "simultaneousguard"]):
-                                found_anti_detection_section = True
-                                parsed_sg = normalize_tri_state_bool(val1)
-                                if parsed_sg is not None:
-                                    res["anti_detection"]["simultaneous_guard"] = parsed_sg
-                            elif any(m in col0_clean for m in ["ステルス", "環境整合", "stealthenv", "stealth"]):
-                                found_anti_detection_section = True
-                                parsed_st = normalize_tri_state_bool(val1)
-                                if parsed_st is not None:
-                                    res["anti_detection"]["stealth_env_guard"] = parsed_st
-                            elif any(m in col0_clean for m in ["起動時ウォームアップ", "アプリ起動時ウォームアップ", "初回起動時ウォームアップ", "startupwarmup"]):
-                                found_anti_detection_section = True
-                                found_startup_warmup_row = True
-                                parsed_su = normalize_tri_state_bool(val1)
-                                if parsed_su is not None:
-                                    res["anti_detection"]["startup_warmup"] = parsed_su
-                            elif any(m in col0_clean for m in ["待機中ウォームアップ", "待機ウォームアップ", "waitwarmup"]):
-                                found_anti_detection_section = True
-                                found_wait_warmup_row = True
-                                parsed_wu_wait = normalize_tri_state_bool(val1)
-                                if parsed_wu_wait is not None:
-                                    res["anti_detection"]["wait_warmup"] = parsed_wu_wait
-                            elif any(m in col0_clean for m in ["ウォームアップ", "warmup", "慣らし運転"]):
-                                found_anti_detection_section = True
-                                parsed_wu = normalize_warmup_mode_excel(val1)
-                                if parsed_wu:
-                                    res["anti_detection"]["warmup_mode"] = parsed_wu
-                            elif any(m in col0_clean for m in ["生成不可時", "同一ai再試行回数", "同一ai再試行", "retrysameai"]):
-                                found_skip_behavior_section = True
-                                if "回数" in col0_clean or "count" in col0_clean:
-                                    found_skip_retry_count_row = True
-                                    m_cnt = re.search(r'(\d+)', val1.translate(_FULLWIDTH_TRANS))
-                                    if m_cnt:
-                                        try:
-                                            res["skip_behavior"]["retry_same_ai_count"] = max(1, int(m_cnt.group(1)))
-                                        except Exception:
-                                            pass
-                                else:
-                                    found_skip_retry_enabled_row = True
-                                    parsed_sr = normalize_tri_state_bool(val1)
-                                    if parsed_sr is not None:
-                                        res["skip_behavior"]["retry_same_ai_enabled"] = parsed_sr
-                            elif any(m in col0_clean for m in ["スキップ時待機時間最小", "スキップ時待機最小", "スキップ待機最小", "skipwaitmin"]):
-                                found_skip_behavior_section = True
-                                found_skip_wait_min_row = True
-                                res["skip_behavior"]["skip_wait_min_minutes"] = _parse_float_minutes(val1, 0.0)
-                            elif any(m in col0_clean for m in ["スキップ時待機時間最大", "スキップ時待機最大", "スキップ待機最大", "skipwaitmax"]):
-                                found_skip_behavior_section = True
-                                found_skip_wait_max_row = True
-                                res["skip_behavior"]["skip_wait_max_minutes"] = _parse_float_minutes(val1, 0.0)
-                            elif "スキップ時待機" in col0_clean or "スキップ待機" in col0_clean:
-                                found_skip_behavior_section = True
-                                norm_range = val1.translate(_FULLWIDTH_TRANS).replace("〜", "-").replace("~", "-")
-                                m_rng = re.search(r'(\d+(?:\.\d+)?)\s*[-]\s*(\d+(?:\.\d+)?)', norm_range)
-                                if m_rng:
-                                    res["skip_behavior"]["skip_wait_min_minutes"] = _parse_float_minutes(m_rng.group(1), 0.0)
-                                    res["skip_behavior"]["skip_wait_max_minutes"] = _parse_float_minutes(m_rng.group(2), 0.0)
-                                else:
-                                    v_single = _parse_float_minutes(val1, 0.0)
-                                    res["skip_behavior"]["skip_wait_min_minutes"] = v_single
-                                    res["skip_behavior"]["skip_wait_max_minutes"] = v_single
-                            elif any(m in col0_clean for m in ["スキップ時db登録", "スキップ時データベース登録", "スキップdb登録", "recorddbonskip"]):
-                                found_skip_behavior_section = True
-                                found_skip_db_row = True
-                                parsed_sdb = normalize_tri_state_bool(val1)
-                                if parsed_sdb is not None:
-                                    res["skip_behavior"]["record_db_on_skip"] = parsed_sdb
-                            elif any(m in col0_clean for m in ["ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
-                                found_skip_behavior_section = True
-                                found_skip_ng_check_row = True
-                                parsed_ngc = normalize_tri_state_bool(val1)
-                                if parsed_ngc is not None:
-                                    res["skip_behavior"]["ai_output_ng_check_enabled"] = parsed_ngc
-                            elif any(m in col0_clean for m in ["制限・429検知時", "429検知", "レート制限即停止", "制限即停止", "即座停止", "ratelimitimmediatestop"]):
-                                found_safety_guard_section = True
-                                found_sg_rate_stop_row = True
-                                parsed_rls = normalize_tri_state_bool(val1)
-                                if parsed_rls is not None:
-                                    res["safety_guard"]["rate_limit_immediate_stop"] = parsed_rls
-                            elif any(m in col0_clean for m in ["制限検知時の待機時間", "制限時待機時間", "クールダウン時間", "0=当日停止", "ratelimitcooldownhours"]):
-                                found_safety_guard_section = True
-                                found_sg_cooldown_row = True
-                                res["safety_guard"]["rate_limit_cooldown_hours"] = _parse_float_hours(val1, 12.0)
-                            elif any(m in col0_clean for m in ["人間らしい閲覧・寄り道行動", "寄り道行動", "人間らしい閲覧", "organicbrowsing"]):
-                                found_safety_guard_section = True
-                                found_sg_organic_row = True
-                                parsed_org = normalize_tri_state_bool(val1)
-                                if parsed_org is not None:
-                                    res["safety_guard"]["organic_browsing_enabled"] = parsed_org
-                            elif any(m in col0_clean for m in ["送信文面重複チェック", "文面重複チェック", "文面重複", "重複チェック", "duplicatetextguard"]):
-                                found_safety_guard_section = True
-                                found_sg_dup_row = True
-                                parsed_dup = normalize_tri_state_bool(val1)
-                                if parsed_dup is not None:
-                                    res["safety_guard"]["duplicate_text_guard_enabled"] = parsed_dup
-
-                        is_target_filter_row = any(m in col0_clean for m in [
-                            "ターゲット選別", "狙いたいターゲット", "除外したい対象", "除外条件", "高速ngワード", "ngワード除外", "プロフ＆直近ポスト", "プロフ&直近ポスト", "ai判定失敗時"
-                        ])
-                        if is_target_filter_row:
-                            found_target_filter_section = True
-                            if len(r) <= 1 or r[1] is None or str(r[1]).strip() == "":
-                                if "高速ngワード" in col0_clean or "ngワード除外" in col0_clean:
-                                    res["target_filter"]["ng_words"] = ""
-                                elif "除外したい対象" in col0_clean or "除外条件" in col0_clean:
-                                    res["target_filter"]["exclude_condition"] = ""
-                            continue
-
-                        if any(m in col0_clean for m in ["画面表示", "showbrowser", "ヘッドレス", "headless", "同時稼働ガード", "同時起動ガード", "重複ガード", "ステルス", "環境整合", "起動時ウォームアップ", "待機中ウォームアップ", "ウォームアップ", "warmup", "検知対策項目"]):
-                            found_anti_detection_section = True
-                            if any(m in col0_clean for m in ["起動時ウォームアップ", "アプリ起動時ウォームアップ", "初回起動時ウォームアップ", "startupwarmup"]):
-                                found_startup_warmup_row = True
-                            if any(m in col0_clean for m in ["待機中ウォームアップ", "待機ウォームアップ", "waitwarmup"]):
-                                found_wait_warmup_row = True
-                            continue
-
-                        if any(m in col0_clean for m in ["高度凍結回避項目", "制限・429検知時", "429検知", "レート制限即停止", "制限即停止", "即座停止", "制限検知時の待機時間", "制限時待機時間", "クールダウン時間", "人間らしい閲覧", "寄り道行動", "送信文面重複チェック", "文面重複チェック", "重複チェック"]):
-                            found_safety_guard_section = True
-                            if any(m in col0_clean for m in ["制限・429検知時", "429検知", "レート制限即停止", "制限即停止", "即座停止"]):
-                                found_sg_rate_stop_row = True
-                            elif any(m in col0_clean for m in ["制限検知時の待機時間", "制限時待機時間", "クールダウン時間", "0=当日停止"]):
-                                found_sg_cooldown_row = True
-                            elif any(m in col0_clean for m in ["人間らしい閲覧", "寄り道行動"]):
-                                found_sg_organic_row = True
-                            elif any(m in col0_clean for m in ["送信文面重複チェック", "文面重複チェック", "重複チェック"]):
-                                found_sg_dup_row = True
-                            continue
-
-                        if any(m in col0_clean for m in ["スキップ・再試行項目", "生成不可時", "同一ai再試行", "スキップ時待機", "スキップ待機", "スキップ時db登録", "スキップ時データベース", "スキップdb登録", "ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
-                            found_skip_behavior_section = True
-                            if "回数" in col0_clean or "count" in col0_clean:
-                                found_skip_retry_count_row = True
-                            elif any(m in col0_clean for m in ["生成不可時", "同一ai再試行", "retrysameai"]):
-                                found_skip_retry_enabled_row = True
-                            if any(m in col0_clean for m in ["最小", "skipwaitmin"]):
-                                found_skip_wait_min_row = True
-                            if any(m in col0_clean for m in ["最大", "skipwaitmax"]):
-                                found_skip_wait_max_row = True
-                            if any(m in col0_clean for m in ["db登録", "データベース", "recorddbonskip"]):
-                                found_skip_db_row = True
-                            if any(m in col0_clean for m in ["ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
-                                found_skip_ng_check_row = True
-                            continue
-
-                        def _parse_row_cell(idx, def_val):
-                            if idx is not None and len(r) > idx and r[idx] is not None and str(r[idx]).strip() != "":
-                                return str(r[idx]).strip()
-                            return def_val
-
-                        if is_auto_delete_row and len(r) >= 3:
-                            found_auto_delete_section = True
-                            del_key = None
-                            if "フォロー" in col0_clean or "follow" in col0_clean:
-                                del_key = "follow"
-                            elif "いいね" in col0_clean or "like" in col0_clean:
-                                del_key = "like"
-                            elif "リプライ" in col0_clean or "reply" in col0_clean:
-                                del_key = "reply"
-                            elif "引用" in col0_clean or "quote" in col0_clean:
-                                del_key = "quote"
-
-                            if del_key:
-                                d_cfg = res["auto_delete"][del_key]
-                                if auto_del_col_map is not None:
-                                    idx_en = auto_del_col_map.get("enabled", 2)
-                                    idx_min = auto_del_col_map.get("min_delay", 3)
-                                    idx_max = auto_del_col_map.get("max_delay", 4)
-                                    idx_max_run = auto_del_col_map.get("max_per_run", 5)
-                                    idx_unit = auto_del_col_map.get("unit", 6)
-                                else:
-                                    idx_en, idx_min, idx_max, idx_max_run, idx_unit = 2, 3, 4, 5, 6
-
-                                flag_str = _parse_row_cell(idx_en, "0").lower()
-                                d_cfg["enabled"] = flag_str in ["1", "1.0", "true", "yes", "on", "実行", "有効", "○", "〇", "o"]
-
-                                raw_unit = _parse_row_cell(idx_unit, d_cfg["unit"])
-                                norm_unit = normalize_time_unit(raw_unit, d_cfg["unit"])
-                                d_cfg["unit"] = norm_unit
-
-                                raw_min = _parse_row_cell(idx_min, str(d_cfg["min_delay"]))
-                                raw_max = _parse_row_cell(idx_max, str(d_cfg["max_delay"]))
-                                min_sec = parse_delay_to_seconds(raw_min, default_unit=norm_unit)
-                                max_sec = parse_delay_to_seconds(raw_max, default_unit=norm_unit)
-
-                                try:
-                                    m_min = re.search(r'(\d+(?:\.\d+)?)', str(raw_min).translate(_FULLWIDTH_TRANS))
-                                    min_num = float(m_min.group(1)) if m_min else float(d_cfg["min_delay"])
-                                except Exception:
-                                    min_num = float(d_cfg["min_delay"])
-                                try:
-                                    m_max = re.search(r'(\d+(?:\.\d+)?)', str(raw_max).translate(_FULLWIDTH_TRANS))
-                                    max_num = float(m_max.group(1)) if m_max else float(d_cfg["max_delay"])
-                                except Exception:
-                                    max_num = float(d_cfg["max_delay"])
-
-                                if min_sec > max_sec:
-                                    min_sec, max_sec = max_sec, min_sec
-                                    min_num, max_num = max_num, min_num
-
-                                d_cfg["min_delay"] = min_num
-                                d_cfg["max_delay"] = max_num
-                                d_cfg["min_seconds"] = min_sec
-                                d_cfg["max_seconds"] = max_sec
-
-                                raw_mpr = _parse_row_cell(idx_max_run, str(d_cfg["max_per_run"]))
-                                try:
-                                    d_cfg["max_per_run"] = max(0, int(float(str(raw_mpr).translate(_FULLWIDTH_TRANS))))
-                                except Exception:
-                                    pass
-                            continue
-
-                        is_passcode_row = any(m in col0_clean for m in ["パスコード", "passcode", "暗号化", "pin"])
-                        act_key = None
-                        if not is_passcode_row and not is_auto_delete_row:
-                            if "dm" in col0_clean: act_key = "dm"
-                            elif "いいね" in col0_clean: act_key = "like"
-                            elif "フォロー" in col0_clean: act_key = "follow"
-                            elif "リプライai" in col0_clean: act_key = "reply_ai"
-                            elif "引用" in col0_clean and "ai" in col0_clean: act_key = "quote_ai"
-                            elif "リプライ" in col0_clean: act_key = "reply"
-                            elif "引用" in col0_clean: act_key = "quote"
-
-                        if act_key and len(r) >= 2:
-                            if col_map is not None:
-                                idx_mode = col_map.get("mode")
-                                idx_en = col_map.get("enabled", 2 if idx_mode == 1 else 1)
-                                idx_min_i = col_map.get("min_interval", idx_en + 1)
-                                idx_max_i = col_map.get("max_interval", idx_en + 2)
-                                idx_min_b = col_map.get("min_batch", idx_en + 3)
-                                idx_max_b = col_map.get("max_batch", idx_en + 4)
-                                idx_ai = col_map.get("ai_gen", idx_en + 5)
-                                idx_like = col_map.get("like_enabled")
-                                idx_follow = col_map.get("follow_enabled")
-                            else:
-                                # ヘッダー未検出時：新11列フォーマット / 旧9列・旧8列フォーマットを自動判別
-                                has_mode_col = False
-                                if len(r) >= 8:
-                                    has_mode_col = True
-                                elif len(r) >= 3:
-                                    c1_str = str(r[1] or "").strip()
-                                    if any(mk in c1_str for mk in ["検索", "HOME", "URLリスト", "ニュース", "トレンド", ","]):
-                                        has_mode_col = True
-                                if has_mode_col:
-                                    idx_mode, idx_en, idx_min_i, idx_max_i, idx_min_b, idx_max_b, idx_ai = 1, 2, 3, 4, 5, 6, 7
-                                    idx_like = 8 if len(r) >= 10 else None
-                                    idx_follow = 9 if len(r) >= 10 else None
-                                else:
-                                    idx_mode, idx_en, idx_min_i, idx_max_i, idx_min_b, idx_max_b, idx_ai = None, 1, 2, 3, 4, 5, 6
-                                    idx_like, idx_follow = None, None
-
-                            if idx_mode is not None:
-                                m_val = _parse_row_cell(idx_mode, "")
-                                if m_val:
-                                    res["actions"][act_key]["mode"] = m_val
-                            elif res["target_mode"]:
-                                res["actions"][act_key]["mode"] = res["target_mode"]
-
-                            flag_str = _parse_row_cell(idx_en, "1" if res["actions"][act_key]["enabled"] else "0").lower()
-                            res["actions"][act_key]["enabled"] = flag_str in ["1", "1.0", "true", "yes", "on", "実行", "有効", "○", "〇", "o"]
-                            
-                            try: res["actions"][act_key]["min_interval"] = float(_parse_row_cell(idx_min_i, res["actions"][act_key]["min_interval"]))
-                            except: pass
-                            try: res["actions"][act_key]["max_interval"] = float(_parse_row_cell(idx_max_i, res["actions"][act_key]["max_interval"]))
-                            except: pass
-                            try: res["actions"][act_key]["min_batch"] = int(float(_parse_row_cell(idx_min_b, res["actions"][act_key]["min_batch"])))
-                            except: pass
-                            try: res["actions"][act_key]["max_batch"] = int(float(_parse_row_cell(idx_max_b, res["actions"][act_key]["max_batch"])))
-                            except: pass
-                            ai_str = _parse_row_cell(idx_ai, "1" if res["actions"][act_key]["ai_gen"] else "0").lower()
-                            res["actions"][act_key]["ai_gen"] = ai_str in ["1", "1.0", "true", "yes", "on", "実行", "有効", "○", "〇", "o"]
-                            like_str = _parse_row_cell(idx_like, "1" if res["actions"][act_key].get("like_enabled") else "0").lower()
-                            res["actions"][act_key]["like_enabled"] = like_str in ["1", "1.0", "true", "yes", "on", "実行", "有効", "○", "〇", "o"]
-                            follow_str = _parse_row_cell(idx_follow, "1" if res["actions"][act_key].get("follow_enabled") else "0").lower()
-                            res["actions"][act_key]["follow_enabled"] = follow_str in ["1", "1.0", "true", "yes", "on", "実行", "有効", "○", "〇", "o"]
-                wb.close()
-            except Exception:
-                pass
-
-            # 起動時ウォームアップ / 待機中ウォームアップ 個別設定を warmup_mode へ統合
-            ad_res = res["anti_detection"]
+        def _finalize_anti_det_and_sub_cfgs(cfg_obj: dict):
+            ad_res = cfg_obj["anti_detection"]
             su_b = ad_res.get("startup_warmup")
             wu_b = ad_res.get("wait_warmup")
             if su_b is not None or wu_b is not None:
@@ -1197,24 +1711,14 @@ class ConfigManager:
                 ad_res["wait_warmup"] = eff_wu
             elif ad_res.get("warmup_mode"):
                 wm = ad_res["warmup_mode"]
-                if wm == "always":
-                    ad_res["startup_warmup"] = True
-                    ad_res["wait_warmup"] = True
-                elif wm == "startup_only":
-                    ad_res["startup_warmup"] = True
-                    ad_res["wait_warmup"] = False
-                elif wm == "wait_only":
-                    ad_res["startup_warmup"] = False
-                    ad_res["wait_warmup"] = True
-                elif wm == "off":
-                    ad_res["startup_warmup"] = False
-                    ad_res["wait_warmup"] = False
+                ad_res["startup_warmup"] = wm in ("always", "startup_only")
+                ad_res["wait_warmup"] = wm in ("always", "wait_only")
             else:
                 ad_res["startup_warmup"] = True
                 ad_res["wait_warmup"] = True
                 ad_res["warmup_mode"] = "always"
 
-            sb_res = res["skip_behavior"]
+            sb_res = cfg_obj["skip_behavior"]
             sb_res["retry_same_ai_count"] = max(1, int(sb_res.get("retry_same_ai_count", 3) or 1))
             sb_res["skip_wait_min_minutes"] = max(0.0, float(sb_res.get("skip_wait_min_minutes", 0.0) or 0.0))
             sb_res["skip_wait_max_minutes"] = max(0.0, float(sb_res.get("skip_wait_max_minutes", 0.0) or 0.0))
@@ -1223,45 +1727,866 @@ class ConfigManager:
                     sb_res["skip_wait_max_minutes"],
                     sb_res["skip_wait_min_minutes"],
                 )
+            sg_res = cfg_obj["safety_guard"]
+            sg_res["rate_limit_cooldown_hours"] = max(0.0, float(sg_res.get("rate_limit_cooldown_hours", 12.0) or 0.0))
+            sg_res["shadowban_cooldown_days"] = max(0.0, float(sg_res.get("shadowban_cooldown_days", 7.0) if sg_res.get("shadowban_cooldown_days") is not None else 7.0))
+            if isinstance(cfg_obj.get("incoming_reply"), dict):
+                ir_res = cfg_obj["incoming_reply"]
+                ir_res["fixed_daily_max"] = max(0, int(ir_res.get("fixed_daily_max", 0) or 0))
+                ir_res["ai_daily_max"] = max(0, int(ir_res.get("ai_daily_max", 0) or 0))
+                ir_res["max_per_run"] = max(1, int(ir_res.get("max_per_run", 3) or 1))
+                ir_res["min_interval"] = max(0.0, float(ir_res.get("min_interval", 30.0) or 0.0))
+                ir_res["max_interval"] = max(0.0, float(ir_res.get("max_interval", 90.0) or 0.0))
+                if ir_res["min_interval"] > ir_res["max_interval"]:
+                    ir_res["min_interval"], ir_res["max_interval"] = ir_res["max_interval"], ir_res["min_interval"]
 
-            if not found_auto_delete_section:
+        def _parse_operation_sheet(op_sheet, target_cfg: dict, is_split_sheet: bool = False, domain_key: str = "") -> dict:
+            flags = {
+                "found_auto_delete_section": False,
+                "found_target_filter_section": False,
+                "found_anti_detection_section": False,
+                "found_startup_warmup_row": False,
+                "found_wait_warmup_row": False,
+                "found_skip_behavior_section": False,
+                "found_skip_retry_enabled_row": False,
+                "found_skip_retry_count_row": False,
+                "found_skip_wait_min_row": False,
+                "found_skip_wait_max_row": False,
+                "found_skip_db_row": False,
+                "found_skip_ng_check_row": False,
+                "found_safety_guard_section": False,
+                "found_sg_rate_stop_row": False,
+                "found_sg_cooldown_row": False,
+                "found_sg_organic_row": False,
+                "found_sg_dup_row": False,
+                "found_sg_shadowban_check_row": False,
+                "found_sg_shadowban_days_row": False,
+                "found_sg_shadowban_appeal_row": False,
+            }
+            rows = list(op_sheet.iter_rows(values_only=True))
+            col_map = None
+            auto_del_col_map = None
+            in_ai_prompt_section = False
+            in_ai_ng_section = False
+            in_incoming_reply_section = False
+            for r in rows:
+                if not r or not any(r):
+                    continue
+                col0 = str(r[0] or "").strip()
+                col0_clean = col0.replace(" ", "").replace("　", "").replace("_", "").lower()
+
+                if col0.startswith("【"):
+                    if "aiプロンプト" in col0_clean:
+                        in_ai_prompt_section = True
+                        in_ai_ng_section = False
+                        in_incoming_reply_section = False
+                        continue
+                    if "ai出力ng語句" in col0_clean:
+                        in_ai_ng_section = True
+                        in_ai_prompt_section = False
+                        in_incoming_reply_section = False
+                        continue
+                    if "受信dm自動返信" in col0_clean or "受信リプ自動返信" in col0_clean:
+                        in_incoming_reply_section = True
+                        in_ai_prompt_section = False
+                        in_ai_ng_section = False
+                        continue
+                    in_ai_prompt_section = False
+                    in_ai_ng_section = False
+                    in_incoming_reply_section = False
+
+                if in_ai_prompt_section or in_ai_ng_section:
+                    continue
+                if not col0:
+                    continue
+
+                if in_incoming_reply_section:
+                    if col0.startswith("※") or col0.startswith("【") or col0.startswith("▼") or col0.startswith("──") or col0_clean in ("設定項目", "受信返信項目", "項目"):
+                        continue
+                    ir_cfg = target_cfg.setdefault("incoming_reply", _default_incoming_reply_settings(domain_key or "dm"))
+                    if len(r) > 1 and r[1] is not None and str(r[1]).strip() != "":
+                        val1 = str(r[1]).strip()
+                        if any(m in col0_clean for m in ("受信dm自動返信", "受信リプ自動返信")):
+                            parsed_ir_en = normalize_tri_state_bool(val1)
+                            if parsed_ir_en is not None:
+                                ir_cfg["enabled"] = parsed_ir_en
+                        elif "受信返信メモ" in col0_clean or col0_clean == "メモ":
+                            ir_cfg["memo"] = val1
+                        elif "受信返信ai生成" in col0_clean or col0_clean.startswith("ai生成"):
+                            parsed_ir_ai = normalize_tri_state_bool(val1)
+                            if parsed_ir_ai is not None:
+                                ir_cfg["ai_gen"] = parsed_ir_ai
+                        elif "固定1日最大" in col0_clean or ("固定" in col0_clean and "最大投稿数" in col0_clean):
+                            ir_cfg["fixed_daily_max"] = _parse_int_limit(val1, 0)
+                        elif "ai1日最大" in col0_clean or ("ai" in col0_clean and "最大投稿数" in col0_clean):
+                            ir_cfg["ai_daily_max"] = _parse_int_limit(val1, 0)
+                        elif "1回最大返信件数" in col0_clean or "最大返信件数" in col0_clean:
+                            ir_cfg["max_per_run"] = max(1, _parse_int_limit(val1, 3))
+                        elif "実行間隔最小" in col0_clean or "間隔最小" in col0_clean or "間隔最短" in col0_clean:
+                            try:
+                                ir_cfg["min_interval"] = max(0.0, float(val1.translate(_FULLWIDTH_TRANS)))
+                            except Exception:
+                                pass
+                        elif "実行間隔最大" in col0_clean or "間隔最大" in col0_clean or "間隔最長" in col0_clean:
+                            try:
+                                ir_cfg["max_interval"] = max(0.0, float(val1.translate(_FULLWIDTH_TRANS)))
+                            except Exception:
+                                pass
+                        elif "連動いいね" in col0_clean or col0_clean.startswith("いいね"):
+                            parsed_ir_lk = normalize_tri_state_bool(val1)
+                            if parsed_ir_lk is not None:
+                                ir_cfg["like_enabled"] = parsed_ir_lk
+                        elif "連動フォロー" in col0_clean or col0_clean.startswith("フォロー"):
+                            parsed_ir_fl = normalize_tri_state_bool(val1)
+                            if parsed_ir_fl is not None:
+                                ir_cfg["follow_enabled"] = parsed_ir_fl
+                        elif "固定文章モード" in col0_clean:
+                            ir_cfg["fixed_text_mode"] = "random" if ("ランダム" in val1 or "random" in val1.lower()) else "sequential"
+                        elif "固定文章リスト" in col0_clean:
+                            ir_cfg["fixed_texts"] = _split_fixed_text_blocks(val1)
+                        elif "ai役割" in col0_clean:
+                            ir_cfg["ai_role"] = val1
+                        elif "ai指示" in col0_clean:
+                            ir_cfg["ai_instruction"] = val1
+                        elif "ai出力ルール" in col0_clean:
+                            ir_cfg["ai_output_rule"] = val1
+                    continue
+
+                if "自動削除" in col0 or "自動解除" in col0:
+                    flags["found_auto_delete_section"] = True
+                if "ターゲット選別" in col0 or "狙いたいターゲット" in col0 or "高速ngワード" in col0:
+                    flags["found_target_filter_section"] = True
+                if any(m in col0 for m in ["検知・ログアウト対策", "検知対策項目", "同時稼働ガード", "ウォームアップ"]):
+                    flags["found_anti_detection_section"] = True
+                if any(m in col0_clean for m in ["スキップ時動作設定", "スキップ・再試行項目", "同一ai再試行", "ai失敗時リトライ", "失敗時リトライ", "スキップ時待機", "スキップ時db", "ai出力ng語句チェック", "ai出力ngチェック"]):
+                    flags["found_skip_behavior_section"] = True
+                if any(m in col0_clean for m in ["高度凍結回避", "凍結・スパム判定回避", "429検知", "レート制限即停止", "寄り道行動", "文面重複", "シャドウバン", "復旧要請"]):
+                    flags["found_safety_guard_section"] = True
+
+                # 注記・セクション見出し・グループ見出し行はスキップ
+                if col0.startswith("※") or col0.startswith("【") or col0.startswith("▼") or col0.startswith("──"):
+                    continue
+
+                if col0_clean in ["自動削除アクション", "自動削除", "削除アクション", "自動解除アクション", "autodelete", "autodeleteaction"]:
+                    flags["found_auto_delete_section"] = True
+                    auto_del_col_map = {}
+                    for idx, h_cell in enumerate(r):
+                        h_clean = str(h_cell or "").replace(" ", "").replace("　", "").replace("_", "").lower()
+                        if any(k in h_clean for k in ["件数", "上限", "perrun", "maxper"]):
+                            auto_del_col_map["max_per_run"] = idx
+                        elif any(k in h_clean for k in ["単位", "unit"]):
+                            auto_del_col_map["unit"] = idx
+                        elif any(k in h_clean for k in ["最小", "最短", "mindelay"]):
+                            auto_del_col_map["min_delay"] = idx
+                        elif any(k in h_clean for k in ["最大", "最長", "maxdelay"]):
+                            auto_del_col_map["max_delay"] = idx
+                        elif idx > 0 and any(k in h_clean for k in ["自動削除", "自動解除", "on/off", "enabled", "実行", "有効"]):
+                            auto_del_col_map["enabled"] = idx
+                    continue
+
+                if col0_clean in ["アクション名", "アクション", "action", "actionname"]:
+                    col_map = {}
+                    for idx, h_cell in enumerate(r):
+                        h_clean = str(h_cell or "").replace(" ", "").replace("　", "").replace("_", "").lower()
+                        if "モード" in h_clean or "mode" in h_clean:
+                            col_map["mode"] = idx
+                        elif "命令実行" in h_clean or "実行(" in h_clean or h_clean == "実行" or "enabled" in h_clean:
+                            col_map["enabled"] = idx
+                        elif "実行間隔最短" in h_clean or "間隔最短" in h_clean or "mininterval" in h_clean:
+                            col_map["min_interval"] = idx
+                        elif "実行間隔最長" in h_clean or "間隔最長" in h_clean or "maxinterval" in h_clean:
+                            col_map["max_interval"] = idx
+                        elif "連続処理件数最小" in h_clean or "最小数" in h_clean or "minbatch" in h_clean:
+                            col_map["min_batch"] = idx
+                        elif "連続処理件数最大" in h_clean or "最大数" in h_clean or "maxbatch" in h_clean:
+                            col_map["max_batch"] = idx
+                        elif "ai生成" in h_clean or "aigen" in h_clean:
+                            col_map["ai_gen"] = idx
+                        elif "いいね" in h_clean or "like" in h_clean:
+                            col_map["like_enabled"] = idx
+                        elif "フォロー" in h_clean or "follow" in h_clean:
+                            col_map["follow_enabled"] = idx
+                    continue
+
+                is_auto_delete_row = any(m in col0_clean for m in [
+                    "自動削除", "自動解除", "フォロー解除", "いいね解除", "リプライ削除", "引用リツイート削除", "引用rt削除"
+                ])
+
+                if not is_auto_delete_row and len(r) > 1 and r[1] is not None and str(r[1]).strip() != "":
+                    val1 = str(r[1]).strip()
+                    if is_split_sheet and (col0_clean.startswith("命令実行") or col0_clean in ("命令実行", "実行", "実行on/off")):
+                        parsed_en = normalize_tri_state_bool(val1)
+                        if parsed_en is not None:
+                            target_cfg["enabled"] = parsed_en
+                        continue
+                    elif is_split_sheet and ("実行モード" in col0_clean or "対象取得モード" in col0_clean or col0_clean == "モード"):
+                        target_cfg["mode"] = val1
+                        target_cfg["target_mode"] = val1
+                        continue
+                    elif is_split_sheet and col0_clean.startswith("ai生成"):
+                        parsed_ai = normalize_tri_state_bool(val1)
+                        if parsed_ai is not None:
+                            target_cfg["ai_gen"] = parsed_ai
+                        continue
+                    elif is_split_sheet and (col0_clean.startswith("いいね") or "連動いいね" in col0_clean):
+                        parsed_lk = normalize_tri_state_bool(val1)
+                        if parsed_lk is not None:
+                            target_cfg["like_enabled"] = parsed_lk
+                        continue
+                    elif is_split_sheet and (col0_clean.startswith("フォロー") or "連動フォロー" in col0_clean):
+                        parsed_fl = normalize_tri_state_bool(val1)
+                        if parsed_fl is not None:
+                            target_cfg["follow_enabled"] = parsed_fl
+                        continue
+                    elif is_split_sheet and ("実行間隔最短" in col0_clean or "間隔最短" in col0_clean):
+                        try: target_cfg["min_interval"] = float(val1)
+                        except: pass
+                        continue
+                    elif is_split_sheet and ("実行間隔最長" in col0_clean or "間隔最長" in col0_clean):
+                        try: target_cfg["max_interval"] = float(val1)
+                        except: pass
+                        continue
+                    elif is_split_sheet and "連続処理件数最小" in col0_clean:
+                        try: target_cfg["min_batch"] = int(float(val1))
+                        except: pass
+                        continue
+                    elif is_split_sheet and "連続処理件数最大" in col0_clean:
+                        try: target_cfg["max_batch"] = int(float(val1))
+                        except: pass
+                        continue
+                    elif (not col0_clean.startswith("受信")) and (col0_clean in ("メモ", "memo") or col0_clean.startswith("メモ(") or col0_clean.startswith("メモ（")):
+                        target_cfg["memo"] = val1
+                        continue
+                    elif (not col0_clean.startswith("受信")) and ("固定1日最大" in col0_clean or ("固定" in col0_clean and "最大投稿数" in col0_clean)):
+                        target_cfg["fixed_daily_max"] = _parse_int_limit(val1, 0)
+                        continue
+                    elif (not col0_clean.startswith("受信")) and ("ai1日最大" in col0_clean or ("ai" in col0_clean and "最大投稿数" in col0_clean)):
+                        target_cfg["ai_daily_max"] = _parse_int_limit(val1, 0)
+                        continue
+
+                    if any(m in col0_clean for m in ["dmパスコード", "パスコード", "暗号化パスコード", "暗号化キー", "dmpin", "dmpasscode", "passcode"]):
+                        target_cfg["dm_passcode"] = val1[:-2] if val1.endswith(".0") and val1[:-2].isdigit() else val1
+                    elif "対象取得モード" in col0_clean:
+                        target_cfg["target_mode"] = val1
+                        if is_split_sheet:
+                            target_cfg["mode"] = val1
+                    elif "ランダムインターバル最小" in col0_clean:
+                        try: target_cfg["target_min_sec"] = float(val1)
+                        except: pass
+                    elif "ランダムインターバル最大" in col0_clean:
+                        try: target_cfg["target_max_sec"] = float(val1)
+                        except: pass
+                    elif "取得スクロール回数上限" in col0_clean:
+                        try: target_cfg["scroll_limit"] = int(float(val1))
+                        except: pass
+                    elif "ターゲット件数" in col0_clean:
+                        try: target_cfg["target_count"] = int(float(val1))
+                        except: pass
+                    elif "ホップ上限" in col0_clean or "parenthop" in col0_clean:
+                        try: target_cfg["reply_parent_hop_limit"] = max(0, int(float(val1)))
+                        except: pass
+                    elif "url巡回上限" in col0_clean or "巡回上限" in col0_clean or "urllooplimit" in col0_clean:
+                        try: target_cfg["reply_url_loop_limit"] = max(0, int(float(val1)))
+                        except: pass
+                    elif "aiエンジン" in col0_clean:
+                        target_cfg["ai_engine"] = val1
+                    elif "aiモデル" in col0_clean or col0_clean in ["モデル", "モデル名", "aimodel", "model"]:
+                        target_cfg["ai_model"] = val1
+                    elif (
+                        any(m in col0_clean for m in ["aiフォールバック", "フォールバック候補", "予備ai", "予備モデル", "切替ai", "aifallback"])
+                        or (("フォールバック" in col0_clean or "fallback" in col0_clean) and "失敗" not in col0_clean and "スキップ" not in col0_clean)
+                    ):
+                        target_cfg["ai_fallback_models"] = val1
+                    elif "ai専用ウィンドウ" in col0_clean:
+                        parsed_dw = normalize_tri_state_bool(val1)
+                        target_cfg["ai_dedicated_window"] = True if parsed_dw is None else parsed_dw
+                    elif "aiapiキー" in col0_clean or "接続url" in col0_clean:
+                        target_cfg["ai_api_key"] = val1
+                    elif "aiプロンプト" in col0_clean:
+                        target_cfg["ai_prompt"] = val1
+                    elif any(m in col0_clean for m in ["メディア読込ブロック", "通信軽量化", "ブロック方式"]):
+                        target_cfg["block_media"] = normalize_media_block_mode(val1, default="2")
+                    elif any(m in col0_clean for m in ["稼働時間帯", "稼働時間", "営業時間", "実行時間帯", "activehours", "activehour"]) or ("投稿時間" in col0_clean and "最大投稿数" not in col0_clean):
+                        target_cfg["active_hours"] = val1
+                    elif "ターゲット選別モード" in col0_clean or col0_clean == "ターゲット選別":
+                        flags["found_target_filter_section"] = True
+                        target_cfg["target_filter"]["mode"] = normalize_target_filter_mode(val1)
+                    elif "狙いたいターゲット条件" in col0_clean or "ターゲット条件" in col0_clean:
+                        flags["found_target_filter_section"] = True
+                        target_cfg["target_filter"]["target_condition"] = "" if val1.lower() in ("off", "none", "なし", "無効") else val1
+                    elif "除外したい対象" in col0_clean or "除外条件" in col0_clean or "判定ng条件" in col0_clean:
+                        flags["found_target_filter_section"] = True
+                        target_cfg["target_filter"]["exclude_condition"] = "" if val1.lower() in ("off", "none", "なし", "無効") else val1
+                    elif "高速ngワード" in col0_clean or "ngワード除外" in col0_clean:
+                        flags["found_target_filter_section"] = True
+                        target_cfg["target_filter"]["ng_words"] = "" if val1.lower() in ("off", "none", "なし", "無効") else val1
+                    elif "プロフ＆直近ポスト" in col0_clean or "プロフ&直近ポスト" in col0_clean or "直近ポスト追加取得" in col0_clean:
+                        flags["found_target_filter_section"] = True
+                        parsed_fp = normalize_tri_state_bool(val1)
+                        target_cfg["target_filter"]["fetch_profile_and_posts"] = True if parsed_fp is None else parsed_fp
+                    elif "ai判定失敗時" in col0_clean or "送信せずスキップ" in col0_clean:
+                        flags["found_target_filter_section"] = True
+                        parsed_snf = normalize_tri_state_bool(val1)
+                        target_cfg["target_filter"]["strict_no_fallback"] = True if parsed_snf is None else parsed_snf
+                    elif "画面表示" in col0_clean or "showbrowser" in col0_clean:
+                        flags["found_anti_detection_section"] = True
+                        parsed_sb = normalize_tri_state_bool(val1)
+                        if parsed_sb is not None:
+                            target_cfg["anti_detection"]["show_browser"] = parsed_sb
+                    elif "ヘッドレス" in col0_clean or "headless" in col0_clean:
+                        flags["found_anti_detection_section"] = True
+                        parsed_hl = normalize_tri_state_bool(val1, invert=True)
+                        if parsed_hl is not None:
+                            target_cfg["anti_detection"]["show_browser"] = parsed_hl
+                    elif any(m in col0_clean for m in ["同時稼働ガード", "同時起動ガード", "重複ガード", "simultaneousguard"]):
+                        flags["found_anti_detection_section"] = True
+                        parsed_sg = normalize_tri_state_bool(val1)
+                        if parsed_sg is not None:
+                            target_cfg["anti_detection"]["simultaneous_guard"] = parsed_sg
+                    elif any(m in col0_clean for m in ["ステルス", "環境整合", "stealthenv", "stealth"]):
+                        flags["found_anti_detection_section"] = True
+                        parsed_st = normalize_tri_state_bool(val1)
+                        if parsed_st is not None:
+                            target_cfg["anti_detection"]["stealth_env_guard"] = parsed_st
+                    elif any(m in col0_clean for m in ["起動時ウォームアップ", "アプリ起動時ウォームアップ", "初回起動時ウォームアップ", "startupwarmup"]):
+                        flags["found_anti_detection_section"] = True
+                        flags["found_startup_warmup_row"] = True
+                        parsed_su = normalize_tri_state_bool(val1)
+                        if parsed_su is not None:
+                            target_cfg["anti_detection"]["startup_warmup"] = parsed_su
+                    elif any(m in col0_clean for m in ["待機中ウォームアップ", "待機ウォームアップ", "waitwarmup"]):
+                        flags["found_anti_detection_section"] = True
+                        flags["found_wait_warmup_row"] = True
+                        parsed_wu_wait = normalize_tri_state_bool(val1)
+                        if parsed_wu_wait is not None:
+                            target_cfg["anti_detection"]["wait_warmup"] = parsed_wu_wait
+                    elif any(m in col0_clean for m in ["ウォームアップ", "warmup", "慣らし運転"]):
+                        flags["found_anti_detection_section"] = True
+                        parsed_wu = normalize_warmup_mode_excel(val1)
+                        if parsed_wu:
+                            target_cfg["anti_detection"]["warmup_mode"] = parsed_wu
+                    elif any(m in col0_clean for m in ["生成不可時", "同一ai再試行回数", "同一ai再試行", "retrysameai", "ai失敗時リトライ", "失敗時リトライ", "次エンジン"]):
+                        flags["found_skip_behavior_section"] = True
+                        if any(k in col0_clean for k in ("回数", "count", "リトライ", "次エンジン")):
+                            flags["found_skip_retry_count_row"] = True
+                            m_cnt = re.search(r'(\d+)', val1.translate(_FULLWIDTH_TRANS))
+                            if m_cnt:
+                                try:
+                                    target_cfg["skip_behavior"]["retry_same_ai_count"] = max(1, int(m_cnt.group(1)))
+                                except Exception:
+                                    pass
+                        else:
+                            flags["found_skip_retry_enabled_row"] = True
+                            parsed_sr = normalize_tri_state_bool(val1)
+                            if parsed_sr is not None:
+                                target_cfg["skip_behavior"]["retry_same_ai_enabled"] = parsed_sr
+                    elif any(m in col0_clean for m in ["スキップ時待機時間最小", "スキップ時待機最小", "スキップ待機最小", "skipwaitmin"]):
+                        flags["found_skip_behavior_section"] = True
+                        flags["found_skip_wait_min_row"] = True
+                        target_cfg["skip_behavior"]["skip_wait_min_minutes"] = _parse_float_minutes(val1, 0.0)
+                    elif any(m in col0_clean for m in ["スキップ時待機時間最大", "スキップ時待機最大", "スキップ待機最大", "skipwaitmax"]):
+                        flags["found_skip_behavior_section"] = True
+                        flags["found_skip_wait_max_row"] = True
+                        target_cfg["skip_behavior"]["skip_wait_max_minutes"] = _parse_float_minutes(val1, 0.0)
+                    elif "スキップ時待機" in col0_clean or "スキップ待機" in col0_clean:
+                        flags["found_skip_behavior_section"] = True
+                        norm_range = val1.translate(_FULLWIDTH_TRANS).replace("〜", "-").replace("~", "-")
+                        m_rng = re.search(r'(\d+(?:\.\d+)?)\s*[-]\s*(\d+(?:\.\d+)?)', norm_range)
+                        if m_rng:
+                            target_cfg["skip_behavior"]["skip_wait_min_minutes"] = _parse_float_minutes(m_rng.group(1), 0.0)
+                            target_cfg["skip_behavior"]["skip_wait_max_minutes"] = _parse_float_minutes(m_rng.group(2), 0.0)
+                        else:
+                            v_single = _parse_float_minutes(val1, 0.0)
+                            target_cfg["skip_behavior"]["skip_wait_min_minutes"] = v_single
+                            target_cfg["skip_behavior"]["skip_wait_max_minutes"] = v_single
+                    elif any(m in col0_clean for m in ["スキップ時db登録", "スキップ時データベース登録", "スキップdb登録", "recorddbonskip"]):
+                        flags["found_skip_behavior_section"] = True
+                        flags["found_skip_db_row"] = True
+                        parsed_sdb = normalize_tri_state_bool(val1)
+                        if parsed_sdb is not None:
+                            target_cfg["skip_behavior"]["record_db_on_skip"] = parsed_sdb
+                    elif any(m in col0_clean for m in ["ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
+                        flags["found_skip_behavior_section"] = True
+                        flags["found_skip_ng_check_row"] = True
+                        parsed_ngc = normalize_tri_state_bool(val1)
+                        if parsed_ngc is not None:
+                            target_cfg["skip_behavior"]["ai_output_ng_check_enabled"] = parsed_ngc
+                    elif any(m in col0_clean for m in ["制限・429検知時", "429検知", "レート制限即停止", "制限即停止", "即座停止", "ratelimitimmediatestop"]):
+                        flags["found_safety_guard_section"] = True
+                        flags["found_sg_rate_stop_row"] = True
+                        parsed_rls = normalize_tri_state_bool(val1)
+                        if parsed_rls is not None:
+                            target_cfg["safety_guard"]["rate_limit_immediate_stop"] = parsed_rls
+                    elif any(m in col0_clean for m in ["制限検知時の待機時間", "制限時待機時間", "クールダウン時間", "0=当日停止", "ratelimitcooldownhours"]):
+                        flags["found_safety_guard_section"] = True
+                        flags["found_sg_cooldown_row"] = True
+                        target_cfg["safety_guard"]["rate_limit_cooldown_hours"] = _parse_float_hours(val1, 12.0)
+                    elif any(m in col0_clean for m in ["人間らしい閲覧・寄り道行動", "寄り道行動", "人間らしい閲覧", "organicbrowsing"]):
+                        flags["found_safety_guard_section"] = True
+                        flags["found_sg_organic_row"] = True
+                        parsed_org = normalize_tri_state_bool(val1)
+                        if parsed_org is not None:
+                            target_cfg["safety_guard"]["organic_browsing_enabled"] = parsed_org
+                    elif any(m in col0_clean for m in ["送信文面重複チェック", "文面重複チェック", "文面重複", "重複チェック", "duplicatetextguard"]):
+                        flags["found_safety_guard_section"] = True
+                        flags["found_sg_dup_row"] = True
+                        parsed_dup = normalize_tri_state_bool(val1)
+                        if parsed_dup is not None:
+                            target_cfg["safety_guard"]["duplicate_text_guard_enabled"] = parsed_dup
+                    elif any(m in col0_clean for m in ["起動時シャドウバンチェック", "シャドウバンチェック", "shadowbancheck"]):
+                        flags["found_safety_guard_section"] = True
+                        flags["found_sg_shadowban_check_row"] = True
+                        parsed_sbc = normalize_tri_state_bool(val1)
+                        if parsed_sbc is not None:
+                            target_cfg["safety_guard"]["shadowban_check_enabled"] = parsed_sbc
+                    elif any(m in col0_clean for m in ["シャドウバン検知時の放置日数", "シャドウバン放置日数", "放置日数", "shadowbancooldowndays"]):
+                        flags["found_safety_guard_section"] = True
+                        flags["found_sg_shadowban_days_row"] = True
+                        target_cfg["safety_guard"]["shadowban_cooldown_days"] = _parse_float_days(val1, 7.0)
+                    elif any(m in col0_clean for m in ["シャドウバン復旧要請", "復旧要請ポスト", "復旧要請本文", "shadowbanappeal"]):
+                        flags["found_safety_guard_section"] = True
+                        flags["found_sg_shadowban_appeal_row"] = True
+                        target_cfg["safety_guard"]["shadowban_appeal_text"] = val1
+
+                is_target_filter_row = any(m in col0_clean for m in [
+                    "ターゲット選別", "狙いたいターゲット", "除外したい対象", "除外条件", "高速ngワード", "ngワード除外", "プロフ＆直近ポスト", "プロフ&直近ポスト", "ai判定失敗時"
+                ])
+                if is_target_filter_row:
+                    flags["found_target_filter_section"] = True
+                    if len(r) <= 1 or r[1] is None or str(r[1]).strip() == "":
+                        if "高速ngワード" in col0_clean or "ngワード除外" in col0_clean:
+                            target_cfg["target_filter"]["ng_words"] = ""
+                        elif "除外したい対象" in col0_clean or "除外条件" in col0_clean:
+                            target_cfg["target_filter"]["exclude_condition"] = ""
+                    continue
+
+                if any(m in col0_clean for m in ["画面表示", "showbrowser", "ヘッドレス", "headless", "同時稼働ガード", "同時起動ガード", "重複ガード", "ステルス", "環境整合", "起動時ウォームアップ", "待機中ウォームアップ", "ウォームアップ", "warmup", "検知対策項目"]):
+                    flags["found_anti_detection_section"] = True
+                    if any(m in col0_clean for m in ["起動時ウォームアップ", "アプリ起動時ウォームアップ", "初回起動時ウォームアップ", "startupwarmup"]):
+                        flags["found_startup_warmup_row"] = True
+                    if any(m in col0_clean for m in ["待機中ウォームアップ", "待機ウォームアップ", "waitwarmup"]):
+                        flags["found_wait_warmup_row"] = True
+                    continue
+
+                if any(m in col0_clean for m in ["高度凍結回避項目", "制限・429検知時", "429検知", "レート制限即停止", "制限即停止", "即座停止", "制限検知時の待機時間", "制限時待機時間", "クールダウン時間", "人間らしい閲覧", "寄り道行動", "送信文面重複チェック", "文面重複チェック", "重複チェック", "起動時シャドウバンチェック", "シャドウバンチェック", "shadowbancheck", "シャドウバン検知時の放置日数", "シャドウバン放置日数", "shadowbancooldowndays", "シャドウバン復旧要請", "復旧要請ポスト", "復旧要請本文"]):
+                    flags["found_safety_guard_section"] = True
+                    if any(m in col0_clean for m in ["制限・429検知時", "429検知", "レート制限即停止", "制限即停止", "即座停止"]):
+                        flags["found_sg_rate_stop_row"] = True
+                    elif any(m in col0_clean for m in ["制限検知時の待機時間", "制限時待機時間", "クールダウン時間", "0=当日停止"]):
+                        flags["found_sg_cooldown_row"] = True
+                    elif any(m in col0_clean for m in ["人間らしい閲覧", "寄り道行動"]):
+                        flags["found_sg_organic_row"] = True
+                    elif any(m in col0_clean for m in ["送信文面重複チェック", "文面重複チェック", "重複チェック"]):
+                        flags["found_sg_dup_row"] = True
+                    elif any(m in col0_clean for m in ["起動時シャドウバンチェック", "シャドウバンチェック", "shadowbancheck"]):
+                        flags["found_sg_shadowban_check_row"] = True
+                    elif any(m in col0_clean for m in ["シャドウバン検知時の放置日数", "シャドウバン放置日数", "放置日数", "shadowbancooldowndays"]):
+                        flags["found_sg_shadowban_days_row"] = True
+                    elif any(m in col0_clean for m in ["シャドウバン復旧要請", "復旧要請ポスト", "復旧要請本文"]):
+                        flags["found_sg_shadowban_appeal_row"] = True
+                    continue
+
+                if any(m in col0_clean for m in ["スキップ・再試行項目", "生成不可時", "同一ai再試行", "ai失敗時リトライ", "失敗時リトライ", "次エンジン", "スキップ時待機", "スキップ待機", "スキップ時db登録", "スキップ時データベース", "スキップdb登録", "ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
+                    flags["found_skip_behavior_section"] = True
+                    if any(k in col0_clean for k in ("回数", "count", "リトライ", "次エンジン")):
+                        flags["found_skip_retry_count_row"] = True
+                    elif any(m in col0_clean for m in ["生成不可時", "同一ai再試行", "retrysameai"]):
+                        flags["found_skip_retry_enabled_row"] = True
+                    if any(m in col0_clean for m in ["最小", "skipwaitmin"]):
+                        flags["found_skip_wait_min_row"] = True
+                    if any(m in col0_clean for m in ["最大", "skipwaitmax"]):
+                        flags["found_skip_wait_max_row"] = True
+                    if any(m in col0_clean for m in ["db登録", "データベース", "recorddbonskip"]):
+                        flags["found_skip_db_row"] = True
+                    if any(m in col0_clean for m in ["ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
+                        flags["found_skip_ng_check_row"] = True
+                    continue
+
+                def _parse_row_cell(idx, def_val):
+                    if idx is not None and len(r) > idx and r[idx] is not None and str(r[idx]).strip() != "":
+                        return str(r[idx]).strip()
+                    return def_val
+
+                if is_auto_delete_row and len(r) >= 3:
+                    flags["found_auto_delete_section"] = True
+                    del_key = None
+                    if "フォロー" in col0_clean or "follow" in col0_clean:
+                        del_key = "follow"
+                    elif "いいね" in col0_clean or "like" in col0_clean:
+                        del_key = "like"
+                    elif "リプライ" in col0_clean or "reply" in col0_clean:
+                        del_key = "reply"
+                    elif "引用" in col0_clean or "quote" in col0_clean:
+                        del_key = "quote"
+
+                    if del_key:
+                        d_cfg = target_cfg["auto_delete"][del_key]
+                        if auto_del_col_map is not None:
+                            idx_en = auto_del_col_map.get("enabled", 2)
+                            idx_min = auto_del_col_map.get("min_delay", 3)
+                            idx_max = auto_del_col_map.get("max_delay", 4)
+                            idx_max_run = auto_del_col_map.get("max_per_run", 5)
+                            idx_unit = auto_del_col_map.get("unit", 6)
+                        else:
+                            idx_en, idx_min, idx_max, idx_max_run, idx_unit = 2, 3, 4, 5, 6
+
+                        flag_raw = _parse_row_cell(idx_en, "0")
+                        parsed_del_en = normalize_tri_state_bool(flag_raw)
+                        d_cfg["enabled"] = bool(parsed_del_en) if parsed_del_en is not None else (flag_raw.lower() in ["1", "1.0", "true", "yes", "on", "実行", "有効", "○", "〇", "o"])
+
+                        raw_unit = _parse_row_cell(idx_unit, d_cfg["unit"])
+                        norm_unit = normalize_time_unit(raw_unit, d_cfg["unit"])
+                        d_cfg["unit"] = norm_unit
+
+                        raw_min = _parse_row_cell(idx_min, str(d_cfg["min_delay"]))
+                        raw_max = _parse_row_cell(idx_max, str(d_cfg["max_delay"]))
+                        min_sec = parse_delay_to_seconds(raw_min, default_unit=norm_unit)
+                        max_sec = parse_delay_to_seconds(raw_max, default_unit=norm_unit)
+
+                        try:
+                            m_min = re.search(r'(\d+(?:\.\d+)?)', str(raw_min).translate(_FULLWIDTH_TRANS))
+                            min_num = float(m_min.group(1)) if m_min else float(d_cfg["min_delay"])
+                        except Exception:
+                            min_num = float(d_cfg["min_delay"])
+                        try:
+                            m_max = re.search(r'(\d+(?:\.\d+)?)', str(raw_max).translate(_FULLWIDTH_TRANS))
+                            max_num = float(m_max.group(1)) if m_max else float(d_cfg["max_delay"])
+                        except Exception:
+                            max_num = float(d_cfg["max_delay"])
+
+                        if min_sec > max_sec:
+                            min_sec, max_sec = max_sec, min_sec
+                            min_num, max_num = max_num, min_num
+
+                        d_cfg["min_delay"] = min_num
+                        d_cfg["max_delay"] = max_num
+                        d_cfg["min_seconds"] = min_sec
+                        d_cfg["max_seconds"] = max_sec
+
+                        raw_mpr = _parse_row_cell(idx_max_run, str(d_cfg["max_per_run"]))
+                        try:
+                            d_cfg["max_per_run"] = max(0, int(float(str(raw_mpr).translate(_FULLWIDTH_TRANS))))
+                        except Exception:
+                            pass
+                    continue
+
+                if not is_split_sheet:
+                    is_passcode_row = any(m in col0_clean for m in ["パスコード", "passcode", "暗号化", "pin"])
+                    act_key = None
+                    if not is_passcode_row and not is_auto_delete_row:
+                        if "dm" in col0_clean: act_key = "dm"
+                        elif "いいね" in col0_clean: act_key = "like"
+                        elif "フォロー" in col0_clean: act_key = "follow"
+                        elif "リプライai" in col0_clean: act_key = "reply_ai"
+                        elif "引用" in col0_clean and "ai" in col0_clean: act_key = "quote_ai"
+                        elif "リプライ" in col0_clean: act_key = "reply"
+                        elif "引用" in col0_clean: act_key = "quote"
+
+                    if act_key and len(r) >= 2:
+                        if col_map is not None:
+                            idx_mode = col_map.get("mode")
+                            idx_en = col_map.get("enabled", 2 if idx_mode == 1 else 1)
+                            idx_min_i = col_map.get("min_interval", idx_en + 1)
+                            idx_max_i = col_map.get("max_interval", idx_en + 2)
+                            idx_min_b = col_map.get("min_batch", idx_en + 3)
+                            idx_max_b = col_map.get("max_batch", idx_en + 4)
+                            idx_ai = col_map.get("ai_gen", idx_en + 5)
+                            idx_like = col_map.get("like_enabled")
+                            idx_follow = col_map.get("follow_enabled")
+                        else:
+                            has_mode_col = False
+                            if len(r) >= 8:
+                                has_mode_col = True
+                            elif len(r) >= 3:
+                                c1_str = str(r[1] or "").strip()
+                                if any(mk in c1_str for mk in ["検索", "HOME", "URLリスト", "ニュース", "トレンド", ","]):
+                                    has_mode_col = True
+                            if has_mode_col:
+                                idx_mode, idx_en, idx_min_i, idx_max_i, idx_min_b, idx_max_b, idx_ai = 1, 2, 3, 4, 5, 6, 7
+                                idx_like = 8 if len(r) >= 10 else None
+                                idx_follow = 9 if len(r) >= 10 else None
+                            else:
+                                idx_mode, idx_en, idx_min_i, idx_max_i, idx_min_b, idx_max_b, idx_ai = None, 1, 2, 3, 4, 5, 6
+                                idx_like, idx_follow = None, None
+
+                        if idx_mode is not None:
+                            m_val = _parse_row_cell(idx_mode, "")
+                            if m_val:
+                                target_cfg["actions"][act_key]["mode"] = m_val
+                        elif target_cfg["target_mode"]:
+                            target_cfg["actions"][act_key]["mode"] = target_cfg["target_mode"]
+
+                        flag_str = _parse_row_cell(idx_en, "1" if target_cfg["actions"][act_key]["enabled"] else "0").lower()
+                        target_cfg["actions"][act_key]["enabled"] = flag_str in ["1", "1.0", "true", "yes", "on", "実行", "有効", "○", "〇", "o"]
+                        try: target_cfg["actions"][act_key]["min_interval"] = float(_parse_row_cell(idx_min_i, target_cfg["actions"][act_key]["min_interval"]))
+                        except: pass
+                        try: target_cfg["actions"][act_key]["max_interval"] = float(_parse_row_cell(idx_max_i, target_cfg["actions"][act_key]["max_interval"]))
+                        except: pass
+                        try: target_cfg["actions"][act_key]["min_batch"] = int(float(_parse_row_cell(idx_min_b, target_cfg["actions"][act_key]["min_batch"])))
+                        except: pass
+                        try: target_cfg["actions"][act_key]["max_batch"] = int(float(_parse_row_cell(idx_max_b, target_cfg["actions"][act_key]["max_batch"])))
+                        except: pass
+                        ai_str = _parse_row_cell(idx_ai, "1" if target_cfg["actions"][act_key]["ai_gen"] else "0").lower()
+                        target_cfg["actions"][act_key]["ai_gen"] = ai_str in ["1", "1.0", "true", "yes", "on", "実行", "有効", "○", "〇", "o"]
+                        like_str = _parse_row_cell(idx_like, "1" if target_cfg["actions"][act_key].get("like_enabled") else "0").lower()
+                        target_cfg["actions"][act_key]["like_enabled"] = like_str in ["1", "1.0", "true", "yes", "on", "実行", "有効", "○", "〇", "o"]
+                        follow_str = _parse_row_cell(idx_follow, "1" if target_cfg["actions"][act_key].get("follow_enabled") else "0").lower()
+                        target_cfg["actions"][act_key]["follow_enabled"] = follow_str in ["1", "1.0", "true", "yes", "on", "実行", "有効", "○", "〇", "o"]
+            return flags
+
+        # 2. アカウント専用Excel (例: wqwq1320.xlsx) の新4シート「DM / リプライ / 引用リツイート」＋「共通設定・NG語句」
+        #    （または7シート「DM_設定/リプライ_設定/引用RT_設定」、旧「動作設定DM/リプライ/引用リツイート」／旧「動作設定」）シートから優先読込
+        split_sheet_map = [
+            ("dm", ["DM", "DM_設定", "DM設定", "動作設定DM", "動作設定_DM", "動作設定dm"], {"dm"}),
+            ("reply", ["リプライ", "リプ", "リプライ_設定", "リプライ設定", "リプ_設定", "動作設定リプライ", "動作設定_リプライ", "動作設定リプ"], {"リプライ", "リプ"}),
+            ("quote", ["引用リツイート", "引用RT", "引用RT_設定", "引用RT設定", "引用リツイート_設定", "引用リツイート設定", "動作設定引用リツイート", "動作設定_引用リツイート", "動作設定引用RT", "動作設定_引用RT"], {"引用rt", "引用リツイート"}),
+        ]
+        legacy_sheet_names = ["動作設定", "設定", "アクション設定", "基本設定"]
+
+        parsed_split_domains = {}
+        flags_agg = {
+            "found_auto_delete_section": True,
+            "found_target_filter_section": True,
+            "found_anti_detection_section": True,
+            "found_startup_warmup_row": True,
+            "found_wait_warmup_row": True,
+            "found_skip_behavior_section": True,
+            "found_skip_retry_enabled_row": True,
+            "found_skip_retry_count_row": True,
+            "found_skip_wait_min_row": True,
+            "found_skip_wait_max_row": True,
+            "found_skip_db_row": True,
+            "found_skip_ng_check_row": True,
+            "found_safety_guard_section": True,
+            "found_sg_rate_stop_row": True,
+            "found_sg_cooldown_row": True,
+            "found_sg_organic_row": True,
+            "found_sg_dup_row": True,
+            "found_sg_shadowban_check_row": True,
+            "found_sg_shadowban_days_row": True,
+        }
+
+        if target_path and os.path.exists(target_path):
+            try:
+                wb = self._safe_load_workbook(target_path, read_only=True)
+                common_sheet = self._find_common_settings_sheet_from_wb(wb)
+                res["common_sheet_found"] = bool(common_sheet is not None)
+                common_flags = {}
+                if common_sheet is not None:
+                    common_flags = _parse_operation_sheet(common_sheet, res, is_split_sheet=False)
+                    _finalize_anti_det_and_sub_cfgs(res)
+
+                matched_splits = []
+                for dom_key, cand_names, bare_set in split_sheet_map:
+                    hit_s = None
+                    for sn in cand_names:
+                        if sn in wb.sheetnames:
+                            cand_ws = wb[sn]
+                            sn_clean = str(sn).replace(" ", "").replace("　", "").replace("_", "").lower()
+                            if sn_clean in bare_set and not _is_combined_action_sheet(cand_ws):
+                                continue
+                            hit_s = cand_ws
+                            break
+                    if hit_s is not None:
+                        matched_splits.append((dom_key, hit_s))
+
+                common_handled_keys = {
+                    "found_anti_detection_section",
+                    "found_startup_warmup_row",
+                    "found_wait_warmup_row",
+                    "found_safety_guard_section",
+                    "found_sg_rate_stop_row",
+                    "found_sg_cooldown_row",
+                    "found_sg_organic_row",
+                    "found_sg_dup_row",
+                    "found_sg_shadowban_check_row",
+                    "found_sg_shadowban_days_row",
+                }
+
+                if matched_splits:
+                    # 4/5シート・7シート・19シートモード
+                    for k in flags_agg:
+                        flags_agg[k] = True
+                    if common_sheet is not None:
+                        for ck in common_handled_keys:
+                            flags_agg[ck] = bool(common_flags.get(ck, True))
+                    # 未有効の旧アクション(reply_ai/quote_ai/like/follow等)が勝手にONにならないようリセット
+                    res["actions"]["reply_ai"]["enabled"] = False
+                    res["actions"]["quote_ai"]["enabled"] = False
+                    res["actions"]["like"]["enabled"] = False
+                    res["actions"]["follow"]["enabled"] = False
+
+                    for dom_key, op_sheet in matched_splits:
+                        dom_cfg = _make_domain_cfg(dom_key)
+                        dom_flags = _parse_operation_sheet(op_sheet, dom_cfg, is_split_sheet=True, domain_key=dom_key)
+                        if common_sheet is not None:
+                            # 共通設定・NG語句シートが存在する場合は、共通項目(安全ガード・ブラウザ対策)の値を最優先同期
+                            if common_flags.get("found_safety_guard_section"):
+                                dom_cfg["safety_guard"] = copy.deepcopy(res["safety_guard"])
+                            if common_flags.get("found_anti_detection_section"):
+                                dom_cfg["anti_detection"] = copy.deepcopy(res["anti_detection"])
+                        _finalize_anti_det_and_sub_cfgs(dom_cfg)
+                        parsed_split_domains[dom_key] = dom_cfg
+                        for fk, fv in dom_flags.items():
+                            if common_sheet is not None and fk in common_handled_keys:
+                                continue
+                            if not fv:
+                                flags_agg[fk] = False
+
+                        # res["actions"] へミラーリング（UI/スケジューラとの互換維持）
+                        res["actions"][dom_key] = {
+                            "enabled": bool(dom_cfg["enabled"]),
+                            "mode": str(dom_cfg["mode"]),
+                            "min_interval": float(dom_cfg["min_interval"]),
+                            "max_interval": float(dom_cfg["max_interval"]),
+                            "min_batch": int(dom_cfg["min_batch"]),
+                            "max_batch": int(dom_cfg["max_batch"]),
+                            "ai_gen": bool(dom_cfg["ai_gen"]),
+                            "like_enabled": bool(dom_cfg["like_enabled"]),
+                            "follow_enabled": bool(dom_cfg["follow_enabled"]),
+                        }
+                        if dom_key == "reply":
+                            res["actions"]["reply_ai"] = {
+                                **res["actions"]["reply"],
+                                "enabled": False,
+                                "ai_gen": True,
+                            }
+                        elif dom_key == "quote":
+                            res["actions"]["quote_ai"] = {
+                                **res["actions"]["quote"],
+                                "enabled": False,
+                                "ai_gen": True,
+                            }
+
+                    # 足りないドメインもデフォルト枠で埋めておく
+                    for dom_key in ("dm", "reply", "quote"):
+                        if dom_key not in parsed_split_domains:
+                            fallback_dom = _make_domain_cfg(dom_key)
+                            fallback_dom["enabled"] = False
+                            _finalize_anti_det_and_sub_cfgs(fallback_dom)
+                            parsed_split_domains[dom_key] = fallback_dom
+                            res["actions"][dom_key]["enabled"] = False
+
+                    # トップレベル共通キーは「最初に有効なドメイン」を優先（全てOFFなら dm → reply → quote）
+                    primary_dom = next(
+                        (parsed_split_domains[dk] for dk in ("dm", "reply", "quote") if parsed_split_domains[dk].get("enabled")),
+                        parsed_split_domains.get("dm") or parsed_split_domains.get("reply") or parsed_split_domains.get("quote"),
+                    )
+                    if primary_dom:
+                        for top_k in (
+                            "target_mode", "target_min_sec", "target_max_sec", "scroll_limit",
+                            "target_count", "reply_url_loop_limit", "reply_parent_hop_limit",
+                            "ai_engine", "ai_model", "ai_fallback_models", "ai_dedicated_window",
+                            "ai_api_key", "ai_prompt", "block_media", "active_hours",
+                        ):
+                            res[top_k] = primary_dom.get(top_k, res[top_k])
+                        # dm_passcode は DM シート優先
+                        dm_pc = str(parsed_split_domains.get("dm", {}).get("dm_passcode") or "").strip()
+                        any_pc = next((str(parsed_split_domains[dk].get("dm_passcode") or "").strip() for dk in ("dm", "reply", "quote") if str(parsed_split_domains[dk].get("dm_passcode") or "").strip()), "")
+                        if dm_pc or any_pc:
+                            res["dm_passcode"] = dm_pc or any_pc
+
+                        res["target_filter"] = copy.deepcopy(primary_dom["target_filter"])
+                        res["anti_detection"] = copy.deepcopy(res["anti_detection"]) if (common_sheet is not None and common_flags.get("found_anti_detection_section")) else copy.deepcopy(primary_dom["anti_detection"])
+                        res["skip_behavior"] = copy.deepcopy(primary_dom["skip_behavior"])
+                        res["safety_guard"] = copy.deepcopy(res["safety_guard"]) if (common_sheet is not None and common_flags.get("found_safety_guard_section")) else copy.deepcopy(primary_dom["safety_guard"])
+
+                        # 自動削除は各ドメインの該当アクション設定を統合（DM等の共通項目 follow/like も対応シート優先、無ければ primary）
+                        merged_del = copy.deepcopy(primary_dom["auto_delete"])
+                        for dk, act_del_key in (("reply", "reply"), ("quote", "quote")):
+                            if dk in parsed_split_domains:
+                                dk_del = parsed_split_domains[dk]["auto_delete"].get(act_del_key)
+                                if isinstance(dk_del, dict):
+                                    merged_del[act_del_key] = copy.deepcopy(dk_del)
+                        # follow / like 自動解除はいずれかの有効ドメインでONなら有効値採用
+                        for common_del_k in ("follow", "like"):
+                            for dk in ("dm", "reply", "quote"):
+                                d_sub = parsed_split_domains.get(dk, {}).get("auto_delete", {}).get(common_del_k)
+                                if isinstance(d_sub, dict) and d_sub.get("enabled"):
+                                    merged_del[common_del_k] = copy.deepcopy(d_sub)
+                                    break
+                        res["auto_delete"] = merged_del
+                else:
+                    # 旧1シート「動作設定」互換読込
+                    op_sheet = next((wb[sname] for sname in legacy_sheet_names if sname in wb.sheetnames), None)
+                    if op_sheet is not None:
+                        flags_agg = _parse_operation_sheet(op_sheet, res, is_split_sheet=False)
+                    _finalize_anti_det_and_sub_cfgs(res)
+                    for dom_key in ("dm", "reply", "quote"):
+                        dom_cfg = _make_domain_cfg(dom_key)
+                        # reply_ai / quote_ai がONなら reply / quote のドメインへ集約
+                        if dom_key == "reply" and not dom_cfg["enabled"] and res["actions"].get("reply_ai", {}).get("enabled"):
+                            dom_cfg.update({
+                                "enabled": True,
+                                "mode": res["actions"]["reply_ai"]["mode"],
+                                "min_interval": res["actions"]["reply_ai"]["min_interval"],
+                                "max_interval": res["actions"]["reply_ai"]["max_interval"],
+                                "min_batch": res["actions"]["reply_ai"]["min_batch"],
+                                "max_batch": res["actions"]["reply_ai"]["max_batch"],
+                                "ai_gen": True,
+                                "like_enabled": res["actions"]["reply_ai"].get("like_enabled", False),
+                                "follow_enabled": res["actions"]["reply_ai"].get("follow_enabled", False),
+                            })
+                        elif dom_key == "quote" and not dom_cfg["enabled"] and res["actions"].get("quote_ai", {}).get("enabled"):
+                            dom_cfg.update({
+                                "enabled": True,
+                                "mode": res["actions"]["quote_ai"]["mode"],
+                                "min_interval": res["actions"]["quote_ai"]["min_interval"],
+                                "max_interval": res["actions"]["quote_ai"]["max_interval"],
+                                "min_batch": res["actions"]["quote_ai"]["min_batch"],
+                                "max_batch": res["actions"]["quote_ai"]["max_batch"],
+                                "ai_gen": True,
+                                "like_enabled": res["actions"]["quote_ai"].get("like_enabled", False),
+                                "follow_enabled": res["actions"]["quote_ai"].get("follow_enabled", False),
+                            })
+                        parsed_split_domains[dom_key] = dom_cfg
+
+                wb.close()
+            except Exception:
+                pass
+
+            if not parsed_split_domains:
+                _finalize_anti_det_and_sub_cfgs(res)
+                for dom_key in ("dm", "reply", "quote"):
+                    parsed_split_domains[dom_key] = _make_domain_cfg(dom_key)
+            res["per_action"] = parsed_split_domains
+
+            if not flags_agg.get("found_auto_delete_section", True):
                 try:
                     self.ensure_auto_delete_section(target_path)
                 except Exception:
                     pass
-            if not found_target_filter_section:
+            if not flags_agg.get("found_target_filter_section", True):
                 try:
                     self.ensure_target_filter_section(target_path)
                 except Exception:
                     pass
-            if (not found_anti_detection_section) or (not found_startup_warmup_row) or (not found_wait_warmup_row):
+            if (not flags_agg.get("found_anti_detection_section", True)) or (not flags_agg.get("found_startup_warmup_row", True)) or (not flags_agg.get("found_wait_warmup_row", True)):
                 try:
                     self.ensure_anti_detection_section(target_path)
                 except Exception:
                     pass
             if (
-                (not found_skip_behavior_section)
-                or (not found_skip_retry_enabled_row)
-                or (not found_skip_retry_count_row)
-                or (not found_skip_wait_min_row)
-                or (not found_skip_wait_max_row)
-                or (not found_skip_db_row)
-                or (not found_skip_ng_check_row)
+                (not flags_agg.get("found_skip_behavior_section", True))
+                or (not flags_agg.get("found_skip_retry_enabled_row", True))
+                or (not flags_agg.get("found_skip_retry_count_row", True))
+                or (not flags_agg.get("found_skip_wait_min_row", True))
+                or (not flags_agg.get("found_skip_wait_max_row", True))
+                or (not flags_agg.get("found_skip_db_row", True))
+                or (not flags_agg.get("found_skip_ng_check_row", True))
             ):
                 try:
                     self.ensure_skip_behavior_section(target_path)
                 except Exception:
                     pass
-
-            sg_res = res["safety_guard"]
-            sg_res["rate_limit_cooldown_hours"] = max(0.0, float(sg_res.get("rate_limit_cooldown_hours", 12.0) or 0.0))
-
             if (
-                (not found_safety_guard_section)
-                or (not found_sg_rate_stop_row)
-                or (not found_sg_cooldown_row)
-                or (not found_sg_organic_row)
-                or (not found_sg_dup_row)
+                (not flags_agg.get("found_safety_guard_section", True))
+                or (not flags_agg.get("found_sg_rate_stop_row", True))
+                or (not flags_agg.get("found_sg_cooldown_row", True))
+                or (not flags_agg.get("found_sg_organic_row", True))
+                or (not flags_agg.get("found_sg_dup_row", True))
+                or (not flags_agg.get("found_sg_shadowban_check_row", True))
+                or (not flags_agg.get("found_sg_shadowban_days_row", True))
             ):
                 try:
                     self.ensure_safety_guard_section(target_path)
@@ -1277,12 +2602,96 @@ class ConfigManager:
                 self.ensure_ai_engine_notes(target_path)
             except Exception:
                 pass
+        else:
+            _finalize_anti_det_and_sub_cfgs(res)
+            for dom_key in ("dm", "reply", "quote"):
+                res["per_action"][dom_key] = _make_domain_cfg(dom_key)
 
         return res
 
-    def ensure_auto_delete_section(self, target_path: str) -> bool:
+    def _find_common_settings_sheet_from_wb(self, wb):
+        """Plan 2「共通設定・NG語句」シートを探索して返す（未存在時は None）"""
+        if wb is None:
+            return None
+        for cand in ("共通設定・NG語句", "共通設定NG語句", "共通設定_NG語句", "共通設定"):
+            if cand in wb.sheetnames:
+                return wb[cand]
+        for sname in wb.sheetnames:
+            sn = str(sname or "").replace(" ", "").replace("　", "").replace("_", "").replace("・", "").lower()
+            if sn in ("共通設定ng語句", "共通設定"):
+                return wb[sname]
+        return None
+
+    @staticmethod
+    def _is_combined_action_sheet(ws) -> bool:
+        return _is_combined_action_sheet(ws)
+
+    def _is_plan1_or_plan2_list_sheet(self, ws) -> bool:
+        if ws is None:
+            return False
+        t_clean = str(getattr(ws, "title", "") or "").replace(" ", "").replace("　", "").replace("_", "").lower()
+        if t_clean in ("dmリスト", "リプライリスト", "リプリスト", "引用rtリスト", "引用リツイートリスト"):
+            return True
+        return _is_combined_action_sheet(ws)
+
+    def _is_plan2_workbook(self, wb) -> bool:
+        """統合4シート（Plan 1）または7シート構成（Plan 2）ワークブックかどうかを判定"""
+        if wb is None:
+            return False
+        if self._find_common_settings_sheet_from_wb(wb) is not None:
+            return True
+        plan2_clean_names = {
+            "dm設定", "リプライ設定", "リプ設定", "引用rt設定", "引用リツイート設定",
+            "dmリスト", "リプライリスト", "リプリスト", "引用rtリスト", "引用リツイートリスト",
+        }
+        for sname in wb.sheetnames:
+            sn = str(sname or "").replace(" ", "").replace("　", "").replace("_", "").replace("・", "").lower()
+            if sn in plan2_clean_names or _is_combined_action_sheet(wb[sname]):
+                return True
+        return False
+
+    def _get_operation_sheets_from_wb(self, wb, action_type: str = "") -> list:
         """
-        既存の「<アカウント名>.xlsx」の「動作設定」シートに
+        統合4シート（DM / リプライ / 引用リツイート）、7シート（DM_設定 / リプライ_設定 / 引用RT_設定）、
+        旧3シート（動作設定DM / 動作設定リプライ / 動作設定引用リツイート）、または旧「動作設定」シートのリストを返す。
+        action_type が空の場合は該当する全シート、指定ありの場合は該当ドメインシートを返す。
+        """
+        split_map = {
+            "dm": (["DM", "DM_設定", "DM設定", "動作設定DM", "動作設定_DM", "動作設定dm"], {"dm"}),
+            "reply": (["リプライ", "リプ", "リプライ_設定", "リプライ設定", "リプ_設定", "動作設定リプライ", "動作設定_リプライ", "動作設定リプ"], {"リプライ", "リプ"}),
+            "quote": (["引用リツイート", "引用RT", "引用RT_設定", "引用RT設定", "引用リツイート_設定", "引用リツイート設定", "動作設定引用リツイート", "動作設定_引用リツイート", "動作設定引用RT", "動作設定_引用RT"], {"引用rt", "引用リツイート"}),
+        }
+        act_low = str(action_type or "").strip().lower()
+        split_found = []
+        for dom_k in ("dm", "reply", "quote"):
+            cand_names, bare_set = split_map[dom_k]
+            hit = None
+            for sn in cand_names:
+                if sn in wb.sheetnames:
+                    cand_ws = wb[sn]
+                    sn_clean = str(sn).replace(" ", "").replace("　", "").replace("_", "").lower()
+                    if sn_clean in bare_set and not _is_combined_action_sheet(cand_ws):
+                        continue
+                    hit = cand_ws
+                    break
+            if hit is not None:
+                split_found.append((dom_k, hit))
+        if split_found:
+            if act_low:
+                want_k = "dm" if "dm" in act_low else ("quote" if ("quote" in act_low or "引用" in act_low) else ("reply" if ("reply" in act_low or "リプ" in act_low) else ""))
+                if want_k:
+                    matched = [sh for dk, sh in split_found if dk == want_k]
+                    if matched:
+                        return matched
+            return [sh for _, sh in split_found]
+        for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
+            if sname in wb.sheetnames:
+                return [wb[sname]]
+        return []
+
+    def ensure_auto_delete_section(self, target_path: str, action_type: str = "") -> bool:
+        """
+        既存の「<アカウント名>.xlsx」の動作設定シート群に
         【実行後の自動削除・解除設定】セクションが無い場合のみ、初期値(すべてOFF=0)で自動追記する。
         Excel編集中(PermissionError)の場合は安全にスキップする。
         """
@@ -1292,30 +2701,10 @@ class ConfigManager:
             from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 
             wb = openpyxl.load_workbook(target_path)
-            op_sheet = None
-            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
-                if sname in wb.sheetnames:
-                    op_sheet = wb[sname]
-                    break
-            if op_sheet is None:
+            target_sheets = self._get_operation_sheets_from_wb(wb, action_type=action_type)
+            if not target_sheets:
                 wb.close()
                 return False
-
-            for r_idx in range(1, op_sheet.max_row + 1):
-                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
-                if "自動削除" in c0 or "自動解除" in c0 or "フォロー解除" in c0:
-                    wb.close()
-                    return False
-
-            last_row = 0
-            for r_idx in range(1, op_sheet.max_row + 1):
-                if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
-                    last_row = r_idx
-
-            spacer_row = last_row + 1
-            sec_row = spacer_row + 1
-            hdr_row = sec_row + 1
-            data_start = hdr_row + 1
 
             thin = Side(style="thin", color="94A3B8")
             border_std = Border(top=thin, left=thin, bottom=thin, right=thin)
@@ -1323,16 +2712,6 @@ class ConfigManager:
             border_sec = Border(top=rose_side, left=rose_side, bottom=rose_side, right=rose_side)
             note_side = Side(style="thin", color="FDA4AF")
             border_note = Border(top=note_side, left=note_side, bottom=note_side, right=note_side)
-
-            op_sheet.row_dimensions[spacer_row].height = 12
-            op_sheet.row_dimensions[sec_row].height = 26
-            op_sheet.cell(row=sec_row, column=1, value="【実行後の自動削除・解除設定（指定ランダム時間経過後に自動実行）】")
-            for c_idx in range(1, 12):
-                cell = op_sheet.cell(row=sec_row, column=c_idx)
-                cell.fill = PatternFill(start_color="9F1239", end_color="9F1239", fill_type="solid")
-                cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
-                cell.alignment = Alignment(horizontal="left", vertical="center")
-                cell.border = border_sec
 
             headers = [
                 ("自動削除アクション", "334155", "FFF1F2", "left", True),
@@ -1347,55 +2726,90 @@ class ConfigManager:
                 ("", "475569", "F8FAFC", "left", False),
                 ("安全仕様・補足", "475569", "F8FAFC", "left", False),
             ]
-            op_sheet.row_dimensions[hdr_row].height = 28
-            for c_idx, (h_lbl, h_fill, _, h_align, _) in enumerate(headers, start=1):
-                cell = op_sheet.cell(row=hdr_row, column=c_idx, value=h_lbl)
-                cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
-                cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
-                cell.alignment = Alignment(horizontal=h_align, vertical="center", wrap_text=True)
-                cell.border = border_std
-
             matrix = [
                 ["自動削除 フォロー解除", "ツールでフォローした相手を指定ランダム時間後に自動フォロー解除", 0, 60, 180, 10, "分", "ツール実行分のみ対象", "", "", "既存フォローは解除せずツール履歴(follow)のみ解除（1=ON / 0=OFF）"],
                 ["自動削除 いいね解除", "ツールでいいねした投稿を指定ランダム時間後に自動いいね解除", 0, 60, 180, 10, "分", "ツール実行分のみ対象", "", "", "連動いいね・単体いいね両方を対象に指定時間後に取り消し"],
                 ["自動削除 リプライ削除", "ツールが送信した自分のリプライを指定ランダム時間後に自動削除", 0, 120, 360, 10, "分", "自分の送信リプライのみ", "", "", "AI生成リプライ・定型リプライ両方の自ポストのみを削除（重複防止DBは維持）"],
                 ["自動削除 引用リツイート削除", "ツールが投稿した自分の引用RTを指定ランダム時間後に自動削除", 0, 120, 360, 10, "分", "自分の投稿引用RTのみ", "", "", "AI生成引用RT・定型引用RT両方の自ポストのみを削除（重複防止DBは維持）"],
             ]
-            for r_off, row_vals in enumerate(matrix):
-                r_num = data_start + r_off
-                op_sheet.row_dimensions[r_num].height = 28
-                for c_idx, val in enumerate(row_vals, start=1):
-                    _, _, c_fill, c_align, c_bold = headers[c_idx - 1]
-                    cell = op_sheet.cell(row=r_num, column=c_idx, value=val)
-                    cell.fill = PatternFill(start_color=c_fill, end_color=c_fill, fill_type="solid")
-                    cell.font = Font(name="Meiryo UI", size=10, bold=c_bold, color="0F172A")
-                    cell.alignment = Alignment(horizontal=c_align, vertical="center", wrap_text=(c_idx in (2, 11)))
+
+            any_updated = False
+            for op_sheet in target_sheets:
+                has_sec = False
+                for r_idx in range(1, op_sheet.max_row + 1):
+                    c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                    if "自動削除" in c0 or "自動解除" in c0 or "フォロー解除" in c0:
+                        has_sec = True
+                        break
+                if has_sec:
+                    continue
+
+                last_row = 0
+                for r_idx in range(1, op_sheet.max_row + 1):
+                    if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
+                        last_row = r_idx
+
+                spacer_row = last_row + 1
+                sec_row = spacer_row + 1
+                hdr_row = sec_row + 1
+                data_start = hdr_row + 1
+
+                op_sheet.row_dimensions[spacer_row].height = 12
+                op_sheet.row_dimensions[sec_row].height = 26
+                op_sheet.cell(row=sec_row, column=1, value="【実行後の自動削除・解除設定（指定ランダム時間経過後に自動実行）】")
+                for c_idx in range(1, 12):
+                    cell = op_sheet.cell(row=sec_row, column=c_idx)
+                    cell.fill = PatternFill(start_color="9F1239", end_color="9F1239", fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                    cell.border = border_sec
+
+                op_sheet.row_dimensions[hdr_row].height = 28
+                for c_idx, (h_lbl, h_fill, _, h_align, _) in enumerate(headers, start=1):
+                    cell = op_sheet.cell(row=hdr_row, column=c_idx, value=h_lbl)
+                    cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                    cell.alignment = Alignment(horizontal=h_align, vertical="center", wrap_text=True)
                     cell.border = border_std
 
-            note_spacer = data_start + len(matrix)
-            note_row = note_spacer + 1
-            op_sheet.row_dimensions[note_spacer].height = 10
-            op_sheet.row_dimensions[note_row].height = 26
-            op_sheet.cell(row=note_row, column=1, value="※時間単位の指定方法")
-            op_sheet.cell(row=note_row, column=2, value="G列に「分」「秒」「時間」を指定可（例: 30秒〜60秒、60分〜180分、2時間〜6時間 / 最小〜最大の間でランダム決定）")
-            for c_idx in range(1, 12):
-                cell = op_sheet.cell(row=note_row, column=c_idx)
-                cell.fill = PatternFill(start_color="FFF1F2", end_color="FFF1F2", fill_type="solid")
-                cell.font = Font(name="Meiryo UI", size=10, bold=(c_idx == 1), color="881337")
-                cell.alignment = Alignment(horizontal="left", vertical="center")
-                cell.border = border_note
+                for r_off, row_vals in enumerate(matrix):
+                    r_num = data_start + r_off
+                    op_sheet.row_dimensions[r_num].height = 28
+                    for c_idx, val in enumerate(row_vals, start=1):
+                        _, _, c_fill, c_align, c_bold = headers[c_idx - 1]
+                        cell = op_sheet.cell(row=r_num, column=c_idx, value=val)
+                        cell.fill = PatternFill(start_color=c_fill, end_color=c_fill, fill_type="solid")
+                        cell.font = Font(name="Meiryo UI", size=10, bold=c_bold, color="0F172A")
+                        cell.alignment = Alignment(horizontal=c_align, vertical="center", wrap_text=(c_idx in (2, 11)))
+                        cell.border = border_std
 
-            wb.save(target_path)
+                note_spacer = data_start + len(matrix)
+                note_row = note_spacer + 1
+                op_sheet.row_dimensions[note_spacer].height = 10
+                op_sheet.row_dimensions[note_row].height = 26
+                op_sheet.cell(row=note_row, column=1, value="※時間単位の指定方法")
+                op_sheet.cell(row=note_row, column=2, value="G列に「分」「秒」「時間」を指定可（例: 30秒〜60秒、60分〜180分、2時間〜6時間 / 最小〜最大の間でランダム決定）")
+                for c_idx in range(1, 12):
+                    cell = op_sheet.cell(row=note_row, column=c_idx)
+                    cell.fill = PatternFill(start_color="FFF1F2", end_color="FFF1F2", fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=10, bold=(c_idx == 1), color="881337")
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                    cell.border = border_note
+                any_updated = True
+
+            if any_updated:
+                normalize_workbook_styles(wb, repair_buffer_rows=True)
+                wb.save(target_path)
             wb.close()
-            return True
+            return any_updated
         except PermissionError:
             return False
         except Exception:
             return False
 
-    def ensure_target_filter_section(self, target_path: str) -> bool:
+    def ensure_target_filter_section(self, target_path: str, action_type: str = "") -> bool:
         """
-        既存の「<アカウント名>.xlsx」の「動作設定」シートに
+        既存の「<アカウント名>.xlsx」の動作設定シート群に
         【ターゲット自動選別・AIフィルタ設定】セクションが無い場合のみ、初期値(選別モード=0=OFF)で安全追記する。
         """
         if not target_path or not os.path.exists(target_path):
@@ -1404,59 +2818,15 @@ class ConfigManager:
             from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
 
             wb = openpyxl.load_workbook(target_path)
-            op_sheet = None
-            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
-                if sname in wb.sheetnames:
-                    op_sheet = wb[sname]
-                    break
-            if op_sheet is None:
+            target_sheets = self._get_operation_sheets_from_wb(wb, action_type=action_type)
+            if not target_sheets:
                 wb.close()
                 return False
-
-            for r_idx in range(1, op_sheet.max_row + 1):
-                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
-                if "ターゲット選別" in c0 or "狙いたいターゲット" in c0 or "高速NGワード" in c0:
-                    wb.close()
-                    return False
-
-            last_row = 0
-            for r_idx in range(1, op_sheet.max_row + 1):
-                if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
-                    last_row = r_idx
-
-            spacer_row = last_row + 1
-            sec_row = spacer_row + 1
-            hdr_row = sec_row + 1
-            data_start = hdr_row + 1
 
             thin = Side(style="thin", color="94A3B8")
             border_std = Border(top=thin, left=thin, bottom=thin, right=thin)
             teal_side = Side(style="thin", color="0F766E")
             border_sec = Border(top=teal_side, left=teal_side, bottom=teal_side, right=teal_side)
-
-            op_sheet.row_dimensions[spacer_row].height = 12
-            op_sheet.row_dimensions[sec_row].height = 26
-            op_sheet.cell(row=sec_row, column=1, value="【ターゲット自動選別・AIフィルタ設定（検索ノイズ除去＆誤爆防止）】")
-            for c_idx in range(1, 12):
-                cell = op_sheet.cell(row=sec_row, column=c_idx)
-                cell.fill = PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid")
-                cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
-                cell.alignment = Alignment(horizontal="left", vertical="center")
-                cell.border = border_sec
-
-            hdr_defs = [
-                (1, "ターゲット選別項目", "134E4A", "left"),
-                (2, "設定値", "0F766E", "left"),
-                (3, "説明・動作仕様", "475569", "left"),
-            ]
-            op_sheet.row_dimensions[hdr_row].height = 26
-            for col_i, h_lbl, h_fill, h_align in hdr_defs:
-                cell = op_sheet.cell(row=hdr_row, column=col_i, value=h_lbl)
-                cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
-                cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
-                cell.alignment = Alignment(horizontal=h_align, vertical="center")
-                cell.border = border_std
-
             d_tf = _default_target_filter_settings()
             rows_def = [
                 ("ターゲット選別モード", "0=OFF", "0=OFF(通常) / 1=判定して実行(合格者のみ送信＆スキップ分を自動補充) / 2=合格者抽出のみ(ターゲット履歴シートへ保存)", "right", "CCFBF1"),
@@ -1466,48 +2836,92 @@ class ConfigManager:
                 ("プロフ＆直近ポスト追加取得(1=ON/0=OFF)", 1, "1=NGワード通過後にプロフィール自己紹介＋直近ポスト最大3件も取得してAI判定精度を上げる", "right", "F0FDFA"),
                 ("AI判定失敗時は送信せずスキップ(1=安全スキップ/0=定型文フォールバック)", 1, "1=選別ON時にAIエラー・判定不能が起きても定型テンプレートを誤送信せず安全にスキップする（推奨）", "right", "FEF2F2"),
             ]
-            for r_off, (k_lbl, v_val, d_val, v_align, v_fill) in enumerate(rows_def):
-                r_num = data_start + r_off
-                op_sheet.row_dimensions[r_num].height = 42 if len(str(v_val)) > 30 else 28
-                c1 = op_sheet.cell(row=r_num, column=1, value=k_lbl)
-                c1.fill = PatternFill(start_color="CCFBF1", end_color="CCFBF1", fill_type="solid")
-                c1.font = Font(name="Meiryo UI", size=10, bold=True, color="134E4A")
-                c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-                c1.border = border_std
 
-                c2 = op_sheet.cell(row=r_num, column=2, value=v_val)
-                c2.fill = PatternFill(start_color=v_fill, end_color=v_fill, fill_type="solid")
-                c2.font = Font(name="Meiryo UI", size=10, bold=(v_align == "right"), color="0F172A")
-                c2.alignment = Alignment(horizontal=v_align, vertical="center", wrap_text=True)
-                c2.border = border_std
+            any_updated = False
+            for op_sheet in target_sheets:
+                has_sec = False
+                for r_idx in range(1, op_sheet.max_row + 1):
+                    c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                    if "ターゲット選別" in c0 or "狙いたいターゲット" in c0 or "高速NGワード" in c0:
+                        has_sec = True
+                        break
+                if has_sec:
+                    continue
 
-                c3 = op_sheet.cell(row=r_num, column=3, value=d_val)
-                c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
-                c3.font = Font(name="Meiryo UI", size=10, bold=False, color="475569")
-                c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-                c3.border = border_std
+                last_row = 0
+                for r_idx in range(1, op_sheet.max_row + 1):
+                    if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
+                        last_row = r_idx
 
-            wb.save(target_path)
+                spacer_row = last_row + 1
+                sec_row = spacer_row + 1
+                hdr_row = sec_row + 1
+                data_start = hdr_row + 1
+
+                op_sheet.row_dimensions[spacer_row].height = 12
+                op_sheet.row_dimensions[sec_row].height = 26
+                op_sheet.cell(row=sec_row, column=1, value="【ターゲット自動選別・AIフィルタ設定（検索ノイズ除去＆誤爆防止）】")
+                for c_idx in range(1, 12):
+                    cell = op_sheet.cell(row=sec_row, column=c_idx)
+                    cell.fill = PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
+                    cell.alignment = Alignment(horizontal="left", vertical="center")
+                    cell.border = border_sec
+
+                hdr_defs = [
+                    (1, "ターゲット選別項目", "134E4A", "left"),
+                    (2, "設定値", "0F766E", "left"),
+                    (3, "説明・動作仕様", "475569", "left"),
+                ]
+                op_sheet.row_dimensions[hdr_row].height = 26
+                for col_i, h_lbl, h_fill, h_align in hdr_defs:
+                    cell = op_sheet.cell(row=hdr_row, column=col_i, value=h_lbl)
+                    cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
+                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                    cell.alignment = Alignment(horizontal=h_align, vertical="center")
+                    cell.border = border_std
+
+                for r_off, (k_lbl, v_val, d_val, v_align, v_fill) in enumerate(rows_def):
+                    r_num = data_start + r_off
+                    op_sheet.row_dimensions[r_num].height = 42 if len(str(v_val)) > 30 else 28
+                    c1 = op_sheet.cell(row=r_num, column=1, value=k_lbl)
+                    c1.fill = PatternFill(start_color="CCFBF1", end_color="CCFBF1", fill_type="solid")
+                    c1.font = Font(name="Meiryo UI", size=10, bold=True, color="134E4A")
+                    c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                    c1.border = border_std
+
+                    c2 = op_sheet.cell(row=r_num, column=2, value=v_val)
+                    c2.fill = PatternFill(start_color=v_fill, end_color=v_fill, fill_type="solid")
+                    c2.font = Font(name="Meiryo UI", size=10, bold=(v_align == "right"), color="0F172A")
+                    c2.alignment = Alignment(horizontal=v_align, vertical="center", wrap_text=True)
+                    c2.border = border_std
+
+                    c3 = op_sheet.cell(row=r_num, column=3, value=d_val)
+                    c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                    c3.font = Font(name="Meiryo UI", size=10, bold=False, color="475569")
+                    c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                    c3.border = border_std
+                any_updated = True
+
+            if any_updated:
+                normalize_workbook_styles(wb, repair_buffer_rows=True)
+                wb.save(target_path)
             wb.close()
-            return True
+            return any_updated
         except PermissionError:
             return False
         except Exception:
             return False
 
-    def save_target_filter_settings(self, target_path: str, patch: dict) -> bool:
-        """<アカウント名>.xlsx の「動作設定」シート内のターゲット自動選別設定を安全に保存する"""
+    def save_target_filter_settings(self, target_path: str, patch: dict, action_type: str = "") -> bool:
+        """<アカウント名>.xlsx の動作設定シート内のターゲット自動選別設定を安全に保存する"""
         if not target_path or not os.path.exists(target_path) or not isinstance(patch, dict):
             return False
-        self.ensure_target_filter_section(target_path)
+        self.ensure_target_filter_section(target_path, action_type=action_type)
         wb = openpyxl.load_workbook(target_path)
         try:
-            op_sheet = None
-            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
-                if sname in wb.sheetnames:
-                    op_sheet = wb[sname]
-                    break
-            if op_sheet is None:
+            target_sheets = self._get_operation_sheets_from_wb(wb, action_type=action_type)
+            if not target_sheets:
                 return False
 
             mode_label_map = {
@@ -1515,29 +2929,31 @@ class ConfigManager:
                 "filter_and_run": "1=判定して実行",
                 "extract_only": "2=合格者抽出のみ",
             }
-            for r_idx in range(1, op_sheet.max_row + 1):
-                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
-                c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
-                if "ターゲット選別モード" in c0_clean or c0_clean == "ターゲット選別":
-                    if "mode" in patch:
-                        norm_m = normalize_target_filter_mode(patch["mode"])
-                        op_sheet.cell(row=r_idx, column=2, value=mode_label_map.get(norm_m, "0=OFF"))
-                elif "狙いたいターゲット条件" in c0_clean or "ターゲット条件" in c0_clean:
-                    if "target_condition" in patch:
-                        op_sheet.cell(row=r_idx, column=2, value=str(patch.get("target_condition") or "").strip())
-                elif "除外したい対象" in c0_clean or "除外条件" in c0_clean or "判定ng条件" in c0_clean:
-                    if "exclude_condition" in patch:
-                        op_sheet.cell(row=r_idx, column=2, value=str(patch.get("exclude_condition") or "").strip())
-                elif "高速ngワード" in c0_clean or "ngワード除外" in c0_clean:
-                    if "ng_words" in patch:
-                        op_sheet.cell(row=r_idx, column=2, value=str(patch.get("ng_words") or "").strip())
-                elif "プロフ＆直近ポスト" in c0_clean or "プロフ&直近ポスト" in c0_clean or "直近ポスト追加取得" in c0_clean:
-                    if "fetch_profile_and_posts" in patch:
-                        op_sheet.cell(row=r_idx, column=2, value=(1 if patch.get("fetch_profile_and_posts") else 0))
-                elif "ai判定失敗時" in c0_clean or "送信せずスキップ" in c0_clean:
-                    if "strict_no_fallback" in patch:
-                        op_sheet.cell(row=r_idx, column=2, value=(1 if patch.get("strict_no_fallback") else 0))
+            for op_sheet in target_sheets:
+                for r_idx in range(1, op_sheet.max_row + 1):
+                    c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                    c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
+                    if "ターゲット選別モード" in c0_clean or c0_clean == "ターゲット選別":
+                        if "mode" in patch:
+                            norm_m = normalize_target_filter_mode(patch["mode"])
+                            op_sheet.cell(row=r_idx, column=2, value=mode_label_map.get(norm_m, "0=OFF"))
+                    elif "狙いたいターゲット条件" in c0_clean or "ターゲット条件" in c0_clean:
+                        if "target_condition" in patch:
+                            op_sheet.cell(row=r_idx, column=2, value=str(patch.get("target_condition") or "").strip())
+                    elif "除外したい対象" in c0_clean or "除外条件" in c0_clean or "判定ng条件" in c0_clean:
+                        if "exclude_condition" in patch:
+                            op_sheet.cell(row=r_idx, column=2, value=str(patch.get("exclude_condition") or "").strip())
+                    elif "高速ngワード" in c0_clean or "ngワード除外" in c0_clean:
+                        if "ng_words" in patch:
+                            op_sheet.cell(row=r_idx, column=2, value=str(patch.get("ng_words") or "").strip())
+                    elif "プロフ＆直近ポスト" in c0_clean or "プロフ&直近ポスト" in c0_clean or "直近ポスト追加取得" in c0_clean:
+                        if "fetch_profile_and_posts" in patch:
+                            op_sheet.cell(row=r_idx, column=2, value=(1 if patch.get("fetch_profile_and_posts") else 0))
+                    elif "ai判定失敗時" in c0_clean or "送信せずスキップ" in c0_clean:
+                        if "strict_no_fallback" in patch:
+                            op_sheet.cell(row=r_idx, column=2, value=(1 if patch.get("strict_no_fallback") else 0))
 
+            normalize_workbook_styles(wb, repair_buffer_rows=True)
             wb.save(target_path)
             return True
         finally:
@@ -1546,13 +2962,12 @@ class ConfigManager:
             except Exception:
                 pass
 
-    def ensure_anti_detection_section(self, target_path: str) -> bool:
+    def ensure_anti_detection_section(self, target_path: str, action_type: str = "") -> bool:
         """
-        既存の「<アカウント名>.xlsx」の「動作設定」シートに
+        既存の「<アカウント名>.xlsx」の動作設定シート群に
         【検知・ログアウト対策設定（ブラウザ環境＆ウォームアップ）】セクションが無い場合、
-        または旧形式（GUI連動 / ウォームアップ統合1行）が入っている場合は、
-        5項目（画面表示・同時稼働ガード・ステルス環境整合・起動時ウォームアップ・待機中ウォームアップ）の
-        「1=ON / 0=OFF」＋わかりやすい説明付きフォーマットへ安全に自動追記・アップグレードする。
+        5項目（画面表示・同時稼働ガード・ステルス環境整合・起動時ウォームアップ・待機中ウォームアップ）を
+        安全に自動追記・アップグレードする。
         """
         if not target_path or not os.path.exists(target_path):
             return False
@@ -1561,45 +2976,9 @@ class ConfigManager:
             from openpyxl.worksheet.datavalidation import DataValidation
 
             wb = openpyxl.load_workbook(target_path)
-            op_sheet = None
-            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
-                if sname in wb.sheetnames:
-                    op_sheet = wb[sname]
-                    break
-            if op_sheet is None:
-                wb.close()
-                return False
-
-            existing_rows = {}
-            sec_row_found = None
-            hdr_row_found = None
-            has_legacy_gui_sync = False
-            for r_idx in range(1, op_sheet.max_row + 1):
-                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
-                c1 = str(op_sheet.cell(row=r_idx, column=2).value or "").strip()
-                c2 = str(op_sheet.cell(row=r_idx, column=3).value or "").strip()
-                c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
-                if "GUI連動" in c0 or "GUI連動" in c1 or "GUI連動" in c2 or "個別上書き可" in c0:
-                    has_legacy_gui_sync = True
-                if "検知・ログアウト対策" in c0:
-                    sec_row_found = r_idx
-                elif "検知対策項目" in c0:
-                    hdr_row_found = r_idx
-                elif "画面表示" in c0_clean or "showbrowser" in c0_clean:
-                    existing_rows["show_browser"] = r_idx
-                elif any(m in c0_clean for m in ["同時稼働ガード", "同時起動ガード", "重複ガード"]):
-                    existing_rows["simultaneous_guard"] = r_idx
-                elif any(m in c0_clean for m in ["ステルス", "環境整合"]):
-                    existing_rows["stealth_env_guard"] = r_idx
-                elif any(m in c0_clean for m in ["起動時ウォームアップ", "アプリ起動時ウォームアップ", "初回起動時ウォームアップ", "startupwarmup"]):
-                    existing_rows["startup_warmup"] = r_idx
-                elif any(m in c0_clean for m in ["待機中ウォームアップ", "待機ウォームアップ", "waitwarmup"]):
-                    existing_rows["wait_warmup"] = r_idx
-                elif any(m in c0_clean for m in ["ウォームアップ", "慣らし運転", "warmup"]):
-                    existing_rows["warmup_mode"] = r_idx
-
-            required_keys = ("show_browser", "simultaneous_guard", "stealth_env_guard", "startup_warmup", "wait_warmup")
-            if not has_legacy_gui_sync and all(k in existing_rows for k in required_keys):
+            common_sheet = self._find_common_settings_sheet_from_wb(wb)
+            target_sheets = [common_sheet] if common_sheet is not None else self._get_operation_sheets_from_wb(wb, action_type=action_type)
+            if not target_sheets:
                 wb.close()
                 return False
 
@@ -1645,153 +3024,186 @@ class ConfigManager:
                 b = normalize_tri_state_bool(raw_v)
                 return "0=OFF" if b is False else "1=ON"
 
-            def _write_anti_detection_block(sec_row: int, hdr_row: int, data_start: int, val_map: dict):
-                op_sheet.row_dimensions[sec_row].height = 26
-                op_sheet.cell(row=sec_row, column=1, value="【検知・ログアウト対策設定（ブラウザ環境＆ウォームアップ）】")
-                for c_idx in range(1, 12):
-                    cell = op_sheet.cell(row=sec_row, column=c_idx)
-                    cell.fill = PatternFill(start_color="312E81", end_color="312E81", fill_type="solid")
-                    cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
-                    cell.alignment = Alignment(horizontal="left", vertical="center")
-                    cell.border = border_sec
+            any_updated = False
+            for op_sheet in target_sheets:
+                existing_rows = {}
+                sec_row_found = None
+                hdr_row_found = None
+                has_legacy_gui_sync = False
+                for r_idx in range(1, op_sheet.max_row + 1):
+                    c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                    c1 = str(op_sheet.cell(row=r_idx, column=2).value or "").strip()
+                    c2 = str(op_sheet.cell(row=r_idx, column=3).value or "").strip()
+                    c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
+                    if "GUI連動" in c0 or "GUI連動" in c1 or "GUI連動" in c2 or "個別上書き可" in c0:
+                        has_legacy_gui_sync = True
+                    if "検知・ログアウト対策" in c0:
+                        sec_row_found = r_idx
+                    elif "検知対策項目" in c0:
+                        hdr_row_found = r_idx
+                    elif "画面表示" in c0_clean or "showbrowser" in c0_clean:
+                        existing_rows["show_browser"] = r_idx
+                    elif any(m in c0_clean for m in ["同時稼働ガード", "同時起動ガード", "重複ガード"]):
+                        existing_rows["simultaneous_guard"] = r_idx
+                    elif any(m in c0_clean for m in ["ステルス", "環境整合"]):
+                        existing_rows["stealth_env_guard"] = r_idx
+                    elif any(m in c0_clean for m in ["起動時ウォームアップ", "アプリ起動時ウォームアップ", "初回起動時ウォームアップ", "startupwarmup"]):
+                        existing_rows["startup_warmup"] = r_idx
+                    elif any(m in c0_clean for m in ["待機中ウォームアップ", "待機ウォームアップ", "waitwarmup"]):
+                        existing_rows["wait_warmup"] = r_idx
+                    elif any(m in c0_clean for m in ["ウォームアップ", "慣らし運転", "warmup"]):
+                        existing_rows["warmup_mode"] = r_idx
 
-                hdr_defs = [
-                    (1, "検知対策項目", "1E1B4B", "left"),
-                    (2, "設定値 (1=ON/0=OFF)", "3730A3", "right"),
-                    (3, "機能の説明・動作仕様", "475569", "left"),
-                ]
-                op_sheet.row_dimensions[hdr_row].height = 26
-                op_sheet.merge_cells(start_row=hdr_row, start_column=3, end_row=hdr_row, end_column=11)
-                for col_i, h_lbl, h_fill, h_align in hdr_defs:
-                    cell = op_sheet.cell(row=hdr_row, column=col_i, value=h_lbl)
-                    cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
-                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
-                    cell.alignment = Alignment(horizontal=h_align, vertical="center")
-                    cell.border = border_std
-                for c_idx in range(4, 12):
-                    cell = op_sheet.cell(row=hdr_row, column=c_idx)
-                    cell.value = None
-                    cell.fill = PatternFill(start_color="475569", end_color="475569", fill_type="solid")
-                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
-                    cell.border = border_std
+                required_keys = ("show_browser", "simultaneous_guard", "stealth_env_guard", "startup_warmup", "wait_warmup")
+                if not has_legacy_gui_sync and all(k in existing_rows for k in required_keys):
+                    continue
 
-                dv = DataValidation(type="list", formula1='"1=ON,0=OFF"', allow_blank=False)
-                op_sheet.add_data_validation(dv)
-                for r_off, (key, k_lbl, d_val, v_fill) in enumerate(rows_def):
-                    r_num = data_start + r_off
-                    op_sheet.row_dimensions[r_num].height = 50
-                    op_sheet.merge_cells(start_row=r_num, start_column=3, end_row=r_num, end_column=11)
-                    c1 = op_sheet.cell(row=r_num, column=1, value=k_lbl)
-                    c1.fill = PatternFill(start_color="E0E7FF", end_color="E0E7FF", fill_type="solid")
-                    c1.font = Font(name="Meiryo UI", size=10, bold=True, color="1E1B4B")
-                    c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-                    c1.border = border_std
+                def _write_anti_detection_block(sec_row: int, hdr_row: int, data_start: int, val_map: dict):
+                    op_sheet.row_dimensions[sec_row].height = 26
+                    op_sheet.cell(row=sec_row, column=1, value="【検知・ログアウト対策設定（ブラウザ環境＆ウォームアップ）】")
+                    for c_idx in range(1, 12):
+                        cell = op_sheet.cell(row=sec_row, column=c_idx)
+                        cell.fill = PatternFill(start_color="312E81", end_color="312E81", fill_type="solid")
+                        cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
+                        cell.alignment = Alignment(horizontal="left", vertical="center")
+                        cell.border = border_sec
 
-                    c2 = op_sheet.cell(row=r_num, column=2, value=val_map.get(key, "1=ON"))
-                    c2.fill = PatternFill(start_color=v_fill, end_color=v_fill, fill_type="solid")
-                    c2.font = Font(name="Meiryo UI", size=10, bold=True, color="0F172A")
-                    c2.alignment = Alignment(horizontal="right", vertical="center")
-                    c2.border = border_std
-                    dv.add(c2)
-
-                    c3 = op_sheet.cell(row=r_num, column=3, value=d_val)
-                    c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
-                    c3.font = Font(name="Meiryo UI", size=10, bold=False, color="475569")
-                    c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-                    c3.border = border_std
+                    hdr_defs = [
+                        (1, "検知対策項目", "1E1B4B", "left"),
+                        (2, "設定値 (1=ON/0=OFF)", "3730A3", "right"),
+                        (3, "機能の説明・動作仕様", "475569", "left"),
+                    ]
+                    op_sheet.row_dimensions[hdr_row].height = 26
+                    op_sheet.merge_cells(start_row=hdr_row, start_column=3, end_row=hdr_row, end_column=11)
+                    for col_i, h_lbl, h_fill, h_align in hdr_defs:
+                        cell = op_sheet.cell(row=hdr_row, column=col_i, value=h_lbl)
+                        cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
+                        cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                        cell.alignment = Alignment(horizontal=h_align, vertical="center")
+                        cell.border = border_std
                     for c_idx in range(4, 12):
-                        cc = op_sheet.cell(row=r_num, column=c_idx)
-                        cc.value = None
-                        cc.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
-                        cc.border = border_std
+                        cell = op_sheet.cell(row=hdr_row, column=c_idx)
+                        cell.value = None
+                        cell.fill = PatternFill(start_color="475569", end_color="475569", fill_type="solid")
+                        cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                        cell.border = border_std
 
-            if existing_rows or sec_row_found or hdr_row_found:
-                # 既存のSection 1-D（GUI連動形式または統合1行ウォームアップ形式）を5項目へ安全アップグレード
-                val_map = {}
-                for k in ("show_browser", "simultaneous_guard", "stealth_env_guard"):
-                    if k in existing_rows:
-                        val_map[k] = _to_on_off(op_sheet.cell(row=existing_rows[k], column=2).value)
+                    dv = DataValidation(type="list", formula1='"1=ON,0=OFF"', allow_blank=False)
+                    op_sheet.add_data_validation(dv)
+                    for r_off, (key, k_lbl, d_val, v_fill) in enumerate(rows_def):
+                        r_num = data_start + r_off
+                        op_sheet.row_dimensions[r_num].height = 50
+                        op_sheet.merge_cells(start_row=r_num, start_column=3, end_row=r_num, end_column=11)
+                        c1 = op_sheet.cell(row=r_num, column=1, value=k_lbl)
+                        c1.fill = PatternFill(start_color="E0E7FF", end_color="E0E7FF", fill_type="solid")
+                        c1.font = Font(name="Meiryo UI", size=10, bold=True, color="1E1B4B")
+                        c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                        c1.border = border_std
+
+                        c2 = op_sheet.cell(row=r_num, column=2, value=val_map.get(key, "1=ON"))
+                        c2.fill = PatternFill(start_color=v_fill, end_color=v_fill, fill_type="solid")
+                        c2.font = Font(name="Meiryo UI", size=10, bold=True, color="0F172A")
+                        c2.alignment = Alignment(horizontal="right", vertical="center")
+                        c2.border = border_std
+                        dv.add(c2)
+
+                        c3 = op_sheet.cell(row=r_num, column=3, value=d_val)
+                        c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                        c3.font = Font(name="Meiryo UI", size=10, bold=False, color="475569")
+                        c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                        c3.border = border_std
+                        for c_idx in range(4, 12):
+                            cc = op_sheet.cell(row=r_num, column=c_idx)
+                            cc.value = None
+                            cc.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                            cc.border = border_std
+
+                if existing_rows or sec_row_found or hdr_row_found:
+                    val_map = {}
+                    for k in ("show_browser", "simultaneous_guard", "stealth_env_guard"):
+                        if k in existing_rows:
+                            val_map[k] = _to_on_off(op_sheet.cell(row=existing_rows[k], column=2).value)
+                        else:
+                            val_map[k] = "1=ON"
+
+                    legacy_wu = ""
+                    if "warmup_mode" in existing_rows:
+                        legacy_wu = normalize_warmup_mode_excel(op_sheet.cell(row=existing_rows["warmup_mode"], column=2).value)
+
+                    if "startup_warmup" in existing_rows:
+                        val_map["startup_warmup"] = _to_on_off(op_sheet.cell(row=existing_rows["startup_warmup"], column=2).value)
+                    elif legacy_wu in ("off", "wait_only", "migration"):
+                        val_map["startup_warmup"] = "0=OFF"
                     else:
-                        val_map[k] = "1=ON"
+                        val_map["startup_warmup"] = "1=ON"
 
-                legacy_wu = ""
-                if "warmup_mode" in existing_rows:
-                    legacy_wu = normalize_warmup_mode_excel(op_sheet.cell(row=existing_rows["warmup_mode"], column=2).value)
+                    if "wait_warmup" in existing_rows:
+                        val_map["wait_warmup"] = _to_on_off(op_sheet.cell(row=existing_rows["wait_warmup"], column=2).value)
+                    elif legacy_wu in ("off", "startup_only", "migration"):
+                        val_map["wait_warmup"] = "0=OFF"
+                    else:
+                        val_map["wait_warmup"] = "1=ON"
 
-                if "startup_warmup" in existing_rows:
-                    val_map["startup_warmup"] = _to_on_off(op_sheet.cell(row=existing_rows["startup_warmup"], column=2).value)
-                elif legacy_wu in ("off", "wait_only", "migration"):
-                    val_map["startup_warmup"] = "0=OFF"
-                else:
-                    val_map["startup_warmup"] = "1=ON"
+                    ad_row_candidates = [r for r in ([sec_row_found, hdr_row_found] + list(existing_rows.values())) if r]
+                    old_min_row = min(ad_row_candidates)
+                    old_max_row = max(ad_row_candidates)
 
-                if "wait_warmup" in existing_rows:
-                    val_map["wait_warmup"] = _to_on_off(op_sheet.cell(row=existing_rows["wait_warmup"], column=2).value)
-                elif legacy_wu in ("off", "startup_only", "migration"):
-                    val_map["wait_warmup"] = "0=OFF"
-                else:
-                    val_map["wait_warmup"] = "1=ON"
+                    if sec_row_found:
+                        sec_row = sec_row_found
+                    elif hdr_row_found:
+                        sec_row = max(1, hdr_row_found - 1)
+                    else:
+                        sec_row = max(1, old_min_row - 2)
+                    hdr_row = sec_row + 1
+                    data_start = hdr_row + 1
+                    new_max_row = data_start + len(rows_def) - 1
 
-                ad_row_candidates = [r for r in ([sec_row_found, hdr_row_found] + list(existing_rows.values())) if r]
-                old_min_row = min(ad_row_candidates)
-                old_max_row = max(ad_row_candidates)
+                    for m_range in list(op_sheet.merged_cells.ranges):
+                        if not (m_range.max_row < sec_row or m_range.min_row > max(old_max_row, new_max_row)):
+                            try:
+                                op_sheet.unmerge_cells(str(m_range))
+                            except Exception:
+                                pass
 
-                if sec_row_found:
-                    sec_row = sec_row_found
-                elif hdr_row_found:
-                    sec_row = max(1, hdr_row_found - 1)
-                else:
-                    sec_row = max(1, old_min_row - 2)
+                    has_rows_below = any(
+                        any(op_sheet.cell(row=r_i, column=c_i).value not in (None, "") for c_i in range(1, 12))
+                        for r_i in range(old_max_row + 1, op_sheet.max_row + 1)
+                    )
+                    if has_rows_below and new_max_row > old_max_row:
+                        op_sheet.insert_rows(old_max_row + 1, amount=(new_max_row - old_max_row))
+
+                    _write_anti_detection_block(sec_row, hdr_row, data_start, val_map)
+                    any_updated = True
+                    continue
+
+                last_row = 0
+                for r_idx in range(1, op_sheet.max_row + 1):
+                    if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
+                        last_row = r_idx
+
+                spacer_row = last_row + 1
+                sec_row = spacer_row + 1
                 hdr_row = sec_row + 1
                 data_start = hdr_row + 1
-                new_max_row = data_start + len(rows_def) - 1
 
-                # 対象セクション内の既存セル結合を一旦解除してから再構築
-                for m_range in list(op_sheet.merged_cells.ranges):
-                    if not (m_range.max_row < sec_row or m_range.min_row > max(old_max_row, new_max_row)):
-                        try:
-                            op_sheet.unmerge_cells(str(m_range))
-                        except Exception:
-                            pass
+                op_sheet.row_dimensions[spacer_row].height = 12
+                _write_anti_detection_block(sec_row, hdr_row, data_start, {})
+                any_updated = True
 
-                # もし下に別データ行がある場合のみ必要行数を挿入
-                has_rows_below = any(
-                    any(op_sheet.cell(row=r_i, column=c_i).value not in (None, "") for c_i in range(1, 12))
-                    for r_i in range(old_max_row + 1, op_sheet.max_row + 1)
-                )
-                if has_rows_below and new_max_row > old_max_row:
-                    op_sheet.insert_rows(old_max_row + 1, amount=(new_max_row - old_max_row))
-
-                _write_anti_detection_block(sec_row, hdr_row, data_start, val_map)
+            if any_updated:
+                normalize_workbook_styles(wb, repair_buffer_rows=True)
                 wb.save(target_path)
-                wb.close()
-                return True
-
-            last_row = 0
-            for r_idx in range(1, op_sheet.max_row + 1):
-                if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
-                    last_row = r_idx
-
-            spacer_row = last_row + 1
-            sec_row = spacer_row + 1
-            hdr_row = sec_row + 1
-            data_start = hdr_row + 1
-
-            op_sheet.row_dimensions[spacer_row].height = 12
-            _write_anti_detection_block(sec_row, hdr_row, data_start, {})
-
-            wb.save(target_path)
             wb.close()
-            return True
+            return any_updated
         except PermissionError:
             return False
         except Exception:
             return False
 
-    def ensure_skip_behavior_section(self, target_path: str) -> bool:
+    def ensure_skip_behavior_section(self, target_path: str, action_type: str = "") -> bool:
         """
-        既存の「<アカウント名>.xlsx」の「動作設定」シートに
-        【AI生成・スキップ時動作設定】セクション（5項目）が無い・不足している場合に安全追記/更新する。
+        既存の「<アカウント名>.xlsx」の動作設定シート群に
+        【AI生成・スキップ時動作設定】セクション（6項目）が無い・不足している場合に安全追記/更新する。
         Excel編集中(PermissionError)の場合は安全にスキップする。
         """
         if not target_path or not os.path.exists(target_path):
@@ -1801,50 +3213,10 @@ class ConfigManager:
             from openpyxl.worksheet.datavalidation import DataValidation
 
             wb = self._safe_load_workbook(target_path, read_only=False)
-            op_sheet = None
-            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
-                if sname in wb.sheetnames:
-                    op_sheet = wb[sname]
-                    break
-            if not op_sheet:
+            target_sheets = self._get_operation_sheets_from_wb(wb, action_type=action_type)
+            if not target_sheets:
                 wb.close()
                 return False
-
-            existing_rows = {}
-            sec_row_found = None
-            hdr_row_found = None
-            for r_idx in range(1, op_sheet.max_row + 1):
-                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
-                c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
-                if c0.startswith("【") and ("スキップ時動作設定" in c0 or "再試行回数" in c0):
-                    sec_row_found = r_idx
-                elif c0_clean in ("スキップ・再試行項目",):
-                    hdr_row_found = r_idx
-                elif any(m in col0 for m in ["生成不可時", "同一ai再試行回数", "同一ai再試行", "retrysameai"] for col0 in [c0_clean]):
-                    if "回数" in c0_clean or "count" in c0_clean:
-                        existing_rows["retry_same_ai_count"] = r_idx
-                    else:
-                        existing_rows["retry_same_ai_enabled"] = r_idx
-                elif any(m in c0_clean for m in ["スキップ時待機時間最小", "スキップ時待機最小", "スキップ待機最小", "skipwaitmin"]):
-                    existing_rows["skip_wait_min_minutes"] = r_idx
-                elif any(m in c0_clean for m in ["スキップ時待機時間最大", "スキップ時待機最大", "スキップ待機最大", "skipwaitmax"]):
-                    existing_rows["skip_wait_max_minutes"] = r_idx
-                elif any(m in c0_clean for m in ["スキップ時db登録", "スキップ時データベース登録", "スキップdb登録", "recorddbonskip"]):
-                    existing_rows["record_db_on_skip"] = r_idx
-                elif any(m in c0_clean for m in ["ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
-                    existing_rows["ai_output_ng_check_enabled"] = r_idx
-
-            required_keys = (
-                "retry_same_ai_enabled",
-                "retry_same_ai_count",
-                "skip_wait_min_minutes",
-                "skip_wait_max_minutes",
-                "record_db_on_skip",
-                "ai_output_ng_check_enabled",
-            )
-            if all(k in existing_rows for k in required_keys):
-                wb.close()
-                return True
 
             thin_std = Side(border_style="thin", color="94A3B8")
             border_std = Border(left=thin_std, right=thin_std, top=thin_std, bottom=thin_std)
@@ -1896,145 +3268,184 @@ class ConfigManager:
                     True,
                 ),
             ]
+            required_keys = (
+                "retry_same_ai_enabled",
+                "retry_same_ai_count",
+                "skip_wait_min_minutes",
+                "skip_wait_max_minutes",
+                "record_db_on_skip",
+                "ai_output_ng_check_enabled",
+            )
 
-            val_map = {
-                "retry_same_ai_enabled": "1=ON" if d_sb["retry_same_ai_enabled"] else "0=OFF",
-                "retry_same_ai_count": int(d_sb["retry_same_ai_count"]),
-                "skip_wait_min_minutes": float(d_sb["skip_wait_min_minutes"]),
-                "skip_wait_max_minutes": float(d_sb["skip_wait_max_minutes"]),
-                "record_db_on_skip": "1=ON" if d_sb["record_db_on_skip"] else "0=OFF",
-                "ai_output_ng_check_enabled": "1=ON" if d_sb.get("ai_output_ng_check_enabled", True) else "0=OFF",
-            }
-            if "retry_same_ai_enabled" in existing_rows:
-                b_sr = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["retry_same_ai_enabled"], column=2).value)
-                if b_sr is not None:
-                    val_map["retry_same_ai_enabled"] = "1=ON" if b_sr else "0=OFF"
-            if "retry_same_ai_count" in existing_rows:
-                raw_c = str(op_sheet.cell(row=existing_rows["retry_same_ai_count"], column=2).value or "").translate(_FULLWIDTH_TRANS)
-                m_c = re.search(r'(\d+)', raw_c)
-                if m_c:
-                    val_map["retry_same_ai_count"] = max(1, int(m_c.group(1)))
-            if "skip_wait_min_minutes" in existing_rows:
-                val_map["skip_wait_min_minutes"] = _parse_float_minutes(op_sheet.cell(row=existing_rows["skip_wait_min_minutes"], column=2).value, 0.0)
-            if "skip_wait_max_minutes" in existing_rows:
-                val_map["skip_wait_max_minutes"] = _parse_float_minutes(op_sheet.cell(row=existing_rows["skip_wait_max_minutes"], column=2).value, 0.0)
-            if "record_db_on_skip" in existing_rows:
-                b_db = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["record_db_on_skip"], column=2).value)
-                if b_db is not None:
-                    val_map["record_db_on_skip"] = "1=ON" if b_db else "0=OFF"
-            if "ai_output_ng_check_enabled" in existing_rows:
-                b_ngc = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["ai_output_ng_check_enabled"], column=2).value)
-                if b_ngc is not None:
-                    val_map["ai_output_ng_check_enabled"] = "1=ON" if b_ngc else "0=OFF"
+            any_updated = False
+            for op_sheet in target_sheets:
+                existing_rows = {}
+                sec_row_found = None
+                hdr_row_found = None
+                for r_idx in range(1, op_sheet.max_row + 1):
+                    c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                    c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
+                    if c0.startswith("【") and ("スキップ時動作設定" in c0 or "再試行回数" in c0):
+                        sec_row_found = r_idx
+                    elif c0_clean in ("スキップ・再試行項目",):
+                        hdr_row_found = r_idx
+                    elif any(m in col0 for m in ["生成不可時", "同一ai再試行回数", "同一ai再試行", "retrysameai"] for col0 in [c0_clean]):
+                        if "回数" in c0_clean or "count" in c0_clean:
+                            existing_rows["retry_same_ai_count"] = r_idx
+                        else:
+                            existing_rows["retry_same_ai_enabled"] = r_idx
+                    elif any(m in c0_clean for m in ["スキップ時待機時間最小", "スキップ時待機最小", "スキップ待機最小", "skipwaitmin"]):
+                        existing_rows["skip_wait_min_minutes"] = r_idx
+                    elif any(m in c0_clean for m in ["スキップ時待機時間最大", "スキップ時待機最大", "スキップ待機最大", "skipwaitmax"]):
+                        existing_rows["skip_wait_max_minutes"] = r_idx
+                    elif any(m in c0_clean for m in ["スキップ時db登録", "スキップ時データベース登録", "スキップdb登録", "recorddbonskip"]):
+                        existing_rows["record_db_on_skip"] = r_idx
+                    elif any(m in c0_clean for m in ["ai出力ng語句チェック", "ai出力ngチェック", "出力ng語句チェック", "aioutputngcheck"]):
+                        existing_rows["ai_output_ng_check_enabled"] = r_idx
 
-            def _write_skip_behavior_block(sec_row: int, hdr_row: int, data_start: int):
-                op_sheet.row_dimensions[sec_row].height = 26
-                op_sheet.cell(row=sec_row, column=1, value="【AI生成・スキップ時動作設定（再試行回数・スキップ時待機時間・DB登録）】")
-                for c_idx in range(1, 12):
-                    cell = op_sheet.cell(row=sec_row, column=c_idx)
-                    cell.fill = PatternFill(start_color="92400E", end_color="92400E", fill_type="solid")
-                    cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
-                    cell.alignment = Alignment(horizontal="left", vertical="center")
-                    cell.border = border_sec
+                if all(k in existing_rows for k in required_keys):
+                    continue
 
-                hdr_defs = [
-                    (1, "スキップ・再試行項目", "78350F", "left"),
-                    (2, "設定値", "B45309", "right"),
-                    (3, "機能の説明・動作仕様", "475569", "left"),
-                ]
-                op_sheet.row_dimensions[hdr_row].height = 26
-                op_sheet.merge_cells(start_row=hdr_row, start_column=3, end_row=hdr_row, end_column=11)
-                for col_i, h_lbl, h_fill, h_align in hdr_defs:
-                    cell = op_sheet.cell(row=hdr_row, column=col_i, value=h_lbl)
-                    cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
-                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
-                    cell.alignment = Alignment(horizontal=h_align, vertical="center")
-                    cell.border = border_std
-                for c_idx in range(4, 12):
-                    cell = op_sheet.cell(row=hdr_row, column=c_idx)
-                    cell.value = None
-                    cell.fill = PatternFill(start_color="475569", end_color="475569", fill_type="solid")
-                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
-                    cell.border = border_std
+                val_map = {
+                    "retry_same_ai_enabled": "1=ON" if d_sb["retry_same_ai_enabled"] else "0=OFF",
+                    "retry_same_ai_count": int(d_sb["retry_same_ai_count"]),
+                    "skip_wait_min_minutes": float(d_sb["skip_wait_min_minutes"]),
+                    "skip_wait_max_minutes": float(d_sb["skip_wait_max_minutes"]),
+                    "record_db_on_skip": "1=ON" if d_sb["record_db_on_skip"] else "0=OFF",
+                    "ai_output_ng_check_enabled": "1=ON" if d_sb.get("ai_output_ng_check_enabled", True) else "0=OFF",
+                }
+                if "retry_same_ai_enabled" in existing_rows:
+                    b_sr = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["retry_same_ai_enabled"], column=2).value)
+                    if b_sr is not None:
+                        val_map["retry_same_ai_enabled"] = "1=ON" if b_sr else "0=OFF"
+                if "retry_same_ai_count" in existing_rows:
+                    raw_c = str(op_sheet.cell(row=existing_rows["retry_same_ai_count"], column=2).value or "").translate(_FULLWIDTH_TRANS)
+                    m_c = re.search(r'(\d+)', raw_c)
+                    if m_c:
+                        val_map["retry_same_ai_count"] = max(1, int(m_c.group(1)))
+                if "skip_wait_min_minutes" in existing_rows:
+                    val_map["skip_wait_min_minutes"] = _parse_float_minutes(op_sheet.cell(row=existing_rows["skip_wait_min_minutes"], column=2).value, 0.0)
+                if "skip_wait_max_minutes" in existing_rows:
+                    val_map["skip_wait_max_minutes"] = _parse_float_minutes(op_sheet.cell(row=existing_rows["skip_wait_max_minutes"], column=2).value, 0.0)
+                if "record_db_on_skip" in existing_rows:
+                    b_db = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["record_db_on_skip"], column=2).value)
+                    if b_db is not None:
+                        val_map["record_db_on_skip"] = "1=ON" if b_db else "0=OFF"
+                if "ai_output_ng_check_enabled" in existing_rows:
+                    b_ngc = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["ai_output_ng_check_enabled"], column=2).value)
+                    if b_ngc is not None:
+                        val_map["ai_output_ng_check_enabled"] = "1=ON" if b_ngc else "0=OFF"
 
-                dv = DataValidation(type="list", formula1='"1=ON,0=OFF"', allow_blank=False)
-                op_sheet.add_data_validation(dv)
-                for r_off, (key, k_lbl, d_val, v_fill, is_onoff) in enumerate(rows_def):
-                    r_num = data_start + r_off
-                    op_sheet.row_dimensions[r_num].height = 38
-                    op_sheet.merge_cells(start_row=r_num, start_column=3, end_row=r_num, end_column=11)
-                    c1 = op_sheet.cell(row=r_num, column=1, value=k_lbl)
-                    c1.fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
-                    c1.font = Font(name="Meiryo UI", size=10, bold=True, color="78350F")
-                    c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-                    c1.border = border_std
+                def _write_skip_behavior_block(sec_row: int, hdr_row: int, data_start: int):
+                    op_sheet.row_dimensions[sec_row].height = 26
+                    op_sheet.cell(row=sec_row, column=1, value="【AI生成・スキップ時動作設定（再試行回数・スキップ時待機時間・DB登録）】")
+                    for c_idx in range(1, 12):
+                        cell = op_sheet.cell(row=sec_row, column=c_idx)
+                        cell.fill = PatternFill(start_color="92400E", end_color="92400E", fill_type="solid")
+                        cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
+                        cell.alignment = Alignment(horizontal="left", vertical="center")
+                        cell.border = border_sec
 
-                    c2 = op_sheet.cell(row=r_num, column=2, value=val_map.get(key))
-                    c2.fill = PatternFill(start_color=v_fill, end_color=v_fill, fill_type="solid")
-                    c2.font = Font(name="Meiryo UI", size=10, bold=True, color="0F172A")
-                    c2.alignment = Alignment(horizontal="right", vertical="center")
-                    c2.border = border_std
-                    if is_onoff:
-                        dv.add(c2)
-
-                    c3 = op_sheet.cell(row=r_num, column=3, value=d_val)
-                    c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
-                    c3.font = Font(name="Meiryo UI", size=10, bold=False, color="475569")
-                    c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-                    c3.border = border_std
+                    hdr_defs = [
+                        (1, "スキップ・再試行項目", "78350F", "left"),
+                        (2, "設定値", "B45309", "right"),
+                        (3, "機能の説明・動作仕様", "475569", "left"),
+                    ]
+                    op_sheet.row_dimensions[hdr_row].height = 26
+                    op_sheet.merge_cells(start_row=hdr_row, start_column=3, end_row=hdr_row, end_column=11)
+                    for col_i, h_lbl, h_fill, h_align in hdr_defs:
+                        cell = op_sheet.cell(row=hdr_row, column=col_i, value=h_lbl)
+                        cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
+                        cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                        cell.alignment = Alignment(horizontal=h_align, vertical="center")
+                        cell.border = border_std
                     for c_idx in range(4, 12):
-                        cc = op_sheet.cell(row=r_num, column=c_idx)
-                        cc.value = None
-                        cc.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
-                        cc.border = border_std
+                        cell = op_sheet.cell(row=hdr_row, column=c_idx)
+                        cell.value = None
+                        cell.fill = PatternFill(start_color="475569", end_color="475569", fill_type="solid")
+                        cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                        cell.border = border_std
 
-            if existing_rows or sec_row_found or hdr_row_found:
-                candidates = [r for r in ([sec_row_found, hdr_row_found] + list(existing_rows.values())) if r]
-                old_min_row = min(candidates)
-                old_max_row = max(candidates)
-                if sec_row_found:
-                    sec_row = sec_row_found
-                elif hdr_row_found:
-                    sec_row = max(1, hdr_row_found - 1)
-                else:
-                    sec_row = max(1, old_min_row - 2)
+                    dv = DataValidation(type="list", formula1='"1=ON,0=OFF"', allow_blank=False)
+                    op_sheet.add_data_validation(dv)
+                    for r_off, (key, k_lbl, d_val, v_fill, is_onoff) in enumerate(rows_def):
+                        r_num = data_start + r_off
+                        op_sheet.row_dimensions[r_num].height = 38
+                        op_sheet.merge_cells(start_row=r_num, start_column=3, end_row=r_num, end_column=11)
+                        c1 = op_sheet.cell(row=r_num, column=1, value=k_lbl)
+                        c1.fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+                        c1.font = Font(name="Meiryo UI", size=10, bold=True, color="78350F")
+                        c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                        c1.border = border_std
+
+                        c2 = op_sheet.cell(row=r_num, column=2, value=val_map.get(key))
+                        c2.fill = PatternFill(start_color=v_fill, end_color=v_fill, fill_type="solid")
+                        c2.font = Font(name="Meiryo UI", size=10, bold=True, color="0F172A")
+                        c2.alignment = Alignment(horizontal="right", vertical="center")
+                        c2.border = border_std
+                        if is_onoff:
+                            dv.add(c2)
+
+                        c3 = op_sheet.cell(row=r_num, column=3, value=d_val)
+                        c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                        c3.font = Font(name="Meiryo UI", size=10, bold=False, color="475569")
+                        c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                        c3.border = border_std
+                        for c_idx in range(4, 12):
+                            cc = op_sheet.cell(row=r_num, column=c_idx)
+                            cc.value = None
+                            cc.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                            cc.border = border_std
+
+                if existing_rows or sec_row_found or hdr_row_found:
+                    candidates = [r for r in ([sec_row_found, hdr_row_found] + list(existing_rows.values())) if r]
+                    old_min_row = min(candidates)
+                    old_max_row = max(candidates)
+                    if sec_row_found:
+                        sec_row = sec_row_found
+                    elif hdr_row_found:
+                        sec_row = max(1, hdr_row_found - 1)
+                    else:
+                        sec_row = max(1, old_min_row - 2)
+                    hdr_row = sec_row + 1
+                    data_start = hdr_row + 1
+                    new_max_row = data_start + len(rows_def) - 1
+
+                    for m_range in list(op_sheet.merged_cells.ranges):
+                        if not (m_range.max_row < sec_row or m_range.min_row > max(old_max_row, new_max_row)):
+                            try:
+                                op_sheet.unmerge_cells(str(m_range))
+                            except Exception:
+                                pass
+
+                    has_rows_below = any(
+                        any(op_sheet.cell(row=r_i, column=c_i).value not in (None, "") for c_i in range(1, 12))
+                        for r_i in range(old_max_row + 1, op_sheet.max_row + 1)
+                    )
+                    if has_rows_below and new_max_row > old_max_row:
+                        op_sheet.insert_rows(old_max_row + 1, amount=(new_max_row - old_max_row))
+
+                    _write_skip_behavior_block(sec_row, hdr_row, data_start)
+                    any_updated = True
+                    continue
+
+                last_row = 0
+                for r_idx in range(1, op_sheet.max_row + 1):
+                    if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
+                        last_row = r_idx
+
+                spacer_row = last_row + 1
+                sec_row = spacer_row + 1
                 hdr_row = sec_row + 1
                 data_start = hdr_row + 1
-                new_max_row = data_start + len(rows_def) - 1
 
-                for m_range in list(op_sheet.merged_cells.ranges):
-                    if not (m_range.max_row < sec_row or m_range.min_row > max(old_max_row, new_max_row)):
-                        try:
-                            op_sheet.unmerge_cells(str(m_range))
-                        except Exception:
-                            pass
-
-                has_rows_below = any(
-                    any(op_sheet.cell(row=r_i, column=c_i).value not in (None, "") for c_i in range(1, 12))
-                    for r_i in range(old_max_row + 1, op_sheet.max_row + 1)
-                )
-                if has_rows_below and new_max_row > old_max_row:
-                    op_sheet.insert_rows(old_max_row + 1, amount=(new_max_row - old_max_row))
-
+                op_sheet.row_dimensions[spacer_row].height = 12
                 _write_skip_behavior_block(sec_row, hdr_row, data_start)
+                any_updated = True
+
+            if any_updated:
+                normalize_workbook_styles(wb, repair_buffer_rows=True)
                 wb.save(target_path)
-                wb.close()
-                return True
-
-            last_row = 0
-            for r_idx in range(1, op_sheet.max_row + 1):
-                if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
-                    last_row = r_idx
-
-            spacer_row = last_row + 1
-            sec_row = spacer_row + 1
-            hdr_row = sec_row + 1
-            data_start = hdr_row + 1
-
-            op_sheet.row_dimensions[spacer_row].height = 12
-            _write_skip_behavior_block(sec_row, hdr_row, data_start)
-
-            wb.save(target_path)
             wb.close()
             return True
         except PermissionError:
@@ -2042,9 +3453,9 @@ class ConfigManager:
         except Exception:
             return False
 
-    def ensure_safety_guard_section(self, target_path: str) -> bool:
+    def ensure_safety_guard_section(self, target_path: str, action_type: str = "") -> bool:
         """
-        既存の「<アカウント名>.xlsx」の「動作設定」シートに
+        既存の「<アカウント名>.xlsx」の動作設定シート群に
         【凍結・スパム判定回避 高度ガード設定（レート制限即停止・寄り道行動・文面重複回避）】セクション（4項目）
         が無い・不足している場合に安全追記/更新する。
         Excel編集中(PermissionError)の場合は安全にスキップする。
@@ -2056,43 +3467,11 @@ class ConfigManager:
             from openpyxl.worksheet.datavalidation import DataValidation
 
             wb = self._safe_load_workbook(target_path, read_only=False)
-            op_sheet = None
-            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
-                if sname in wb.sheetnames:
-                    op_sheet = wb[sname]
-                    break
-            if not op_sheet:
+            common_sheet = self._find_common_settings_sheet_from_wb(wb)
+            target_sheets = [common_sheet] if common_sheet is not None else self._get_operation_sheets_from_wb(wb, action_type=action_type)
+            if not target_sheets:
                 wb.close()
                 return False
-
-            existing_rows = {}
-            sec_row_found = None
-            hdr_row_found = None
-            for r_idx in range(1, op_sheet.max_row + 1):
-                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
-                c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
-                if c0.startswith("【") and ("高度ガード設定" in c0 or "レート制限即停止" in c0 or "スパム判定回避" in c0):
-                    sec_row_found = r_idx
-                elif c0_clean in ("高度凍結回避項目",):
-                    hdr_row_found = r_idx
-                elif any(m in c0_clean for m in ["制限・429検知時", "429検知", "レート制限即停止", "制限即停止", "即座停止", "ratelimitimmediatestop"]):
-                    existing_rows["rate_limit_immediate_stop"] = r_idx
-                elif any(m in c0_clean for m in ["制限検知時の待機時間", "制限時待機時間", "クールダウン時間", "0=当日停止", "ratelimitcooldownhours"]):
-                    existing_rows["rate_limit_cooldown_hours"] = r_idx
-                elif any(m in c0_clean for m in ["人間らしい閲覧・寄り道行動", "寄り道行動", "人間らしい閲覧", "organicbrowsing"]):
-                    existing_rows["organic_browsing_enabled"] = r_idx
-                elif any(m in c0_clean for m in ["送信文面重複チェック", "文面重複チェック", "文面重複", "重複チェック", "duplicatetextguard"]):
-                    existing_rows["duplicate_text_guard_enabled"] = r_idx
-
-            required_keys = (
-                "rate_limit_immediate_stop",
-                "rate_limit_cooldown_hours",
-                "organic_browsing_enabled",
-                "duplicate_text_guard_enabled",
-            )
-            if all(k in existing_rows for k in required_keys):
-                wb.close()
-                return True
 
             thin_std = Side(border_style="thin", color="94A3B8")
             border_std = Border(left=thin_std, right=thin_std, top=thin_std, bottom=thin_std)
@@ -2129,140 +3508,221 @@ class ConfigManager:
                     "CCFBF1",
                     True,
                 ),
+                (
+                    "shadowban_check_enabled",
+                    "起動時シャドウバンチェック(1=ON/0=OFF)",
+                    "アカウント起動ごとに shadowbanradar.com/ja でIDを自動検査し、シャドウバン検知時はリプライ・いいね・フォロー（＆引用RT）を停止→既存ポスト/リプライ全削除→復旧要請ポストを投稿して下の指定日数放置します（※DMモードON時はDMのみ継続送信）。",
+                    "CCFBF1",
+                    True,
+                ),
+                (
+                    "shadowban_cooldown_days",
+                    "シャドウバン検知時の放置日数(日)",
+                    "上のチェックでシャドウバン検知時、全削除＆復旧要請ポスト投稿後にリプライ・いいね・フォローを休止して放置する日数（既定: 7日 / 0=当日のみ停止解除後も即時再判定）。DMモードON時は休止中もDMのみ送ります。",
+                    "F0FDFA",
+                    False,
+                ),
             ]
+            required_keys = (
+                "rate_limit_immediate_stop",
+                "rate_limit_cooldown_hours",
+                "organic_browsing_enabled",
+                "duplicate_text_guard_enabled",
+                "shadowban_check_enabled",
+                "shadowban_cooldown_days",
+            )
 
-            val_map = {
-                "rate_limit_immediate_stop": "1=ON" if d_sg["rate_limit_immediate_stop"] else "0=OFF",
-                "rate_limit_cooldown_hours": float(d_sg["rate_limit_cooldown_hours"]),
-                "organic_browsing_enabled": "1=ON" if d_sg["organic_browsing_enabled"] else "0=OFF",
-                "duplicate_text_guard_enabled": "1=ON" if d_sg["duplicate_text_guard_enabled"] else "0=OFF",
-            }
-            if "rate_limit_immediate_stop" in existing_rows:
-                b_rl = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["rate_limit_immediate_stop"], column=2).value)
-                if b_rl is not None:
-                    val_map["rate_limit_immediate_stop"] = "1=ON" if b_rl else "0=OFF"
-            if "rate_limit_cooldown_hours" in existing_rows:
-                val_map["rate_limit_cooldown_hours"] = _parse_float_hours(op_sheet.cell(row=existing_rows["rate_limit_cooldown_hours"], column=2).value, 12.0)
-            if "organic_browsing_enabled" in existing_rows:
-                b_ob = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["organic_browsing_enabled"], column=2).value)
-                if b_ob is not None:
-                    val_map["organic_browsing_enabled"] = "1=ON" if b_ob else "0=OFF"
-            if "duplicate_text_guard_enabled" in existing_rows:
-                b_dt = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["duplicate_text_guard_enabled"], column=2).value)
-                if b_dt is not None:
-                    val_map["duplicate_text_guard_enabled"] = "1=ON" if b_dt else "0=OFF"
+            any_updated = False
+            for op_sheet in target_sheets:
+                existing_rows = {}
+                sec_row_found = None
+                hdr_row_found = None
+                for r_idx in range(1, op_sheet.max_row + 1):
+                    c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                    c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
+                    if c0.startswith("【") and ("高度ガード設定" in c0 or "レート制限即停止" in c0 or "スパム判定回避" in c0):
+                        sec_row_found = r_idx
+                    elif c0_clean in ("高度凍結回避項目",):
+                        hdr_row_found = r_idx
+                    elif any(m in c0_clean for m in ["制限・429検知時", "429検知", "レート制限即停止", "制限即停止", "即座停止", "ratelimitimmediatestop"]):
+                        existing_rows["rate_limit_immediate_stop"] = r_idx
+                    elif any(m in c0_clean for m in ["制限検知時の待機時間", "制限時待機時間", "クールダウン時間", "0=当日停止", "ratelimitcooldownhours"]):
+                        existing_rows["rate_limit_cooldown_hours"] = r_idx
+                    elif any(m in c0_clean for m in ["人間らしい閲覧・寄り道行動", "寄り道行動", "人間らしい閲覧", "organicbrowsing"]):
+                        existing_rows["organic_browsing_enabled"] = r_idx
+                    elif any(m in c0_clean for m in ["送信文面重複チェック", "文面重複チェック", "文面重複", "重複チェック", "duplicatetextguard"]):
+                        existing_rows["duplicate_text_guard_enabled"] = r_idx
+                    elif any(m in c0_clean for m in ["起動時シャドウバンチェック", "シャドウバンチェック", "shadowbancheck"]):
+                        existing_rows["shadowban_check_enabled"] = r_idx
+                    elif any(m in c0_clean for m in ["シャドウバン検知時の放置日数", "シャドウバン放置日数", "放置日数", "shadowbancooldowndays"]):
+                        existing_rows["shadowban_cooldown_days"] = r_idx
 
-            def _write_safety_guard_block(sec_row: int, hdr_row: int, data_start: int):
-                op_sheet.row_dimensions[sec_row].height = 26
-                op_sheet.cell(row=sec_row, column=1, value="【凍結・スパム判定回避 高度ガード設定（レート制限即停止・寄り道行動・文面重複回避）】")
-                for c_idx in range(1, 12):
-                    cell = op_sheet.cell(row=sec_row, column=c_idx)
-                    cell.fill = PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid")
-                    cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
-                    cell.alignment = Alignment(horizontal="left", vertical="center")
-                    cell.border = border_sec
+                if all(k in existing_rows for k in required_keys):
+                    continue
 
-                hdr_defs = [
-                    (1, "高度凍結回避項目", "134E4A", "left"),
-                    (2, "設定値", "0D9488", "right"),
-                    (3, "機能の説明・動作仕様", "475569", "left"),
-                ]
-                op_sheet.row_dimensions[hdr_row].height = 26
-                op_sheet.merge_cells(start_row=hdr_row, start_column=3, end_row=hdr_row, end_column=11)
-                for col_i, h_lbl, h_fill, h_align in hdr_defs:
-                    cell = op_sheet.cell(row=hdr_row, column=col_i, value=h_lbl)
-                    cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
-                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
-                    cell.alignment = Alignment(horizontal=h_align, vertical="center")
-                    cell.border = border_std
-                for c_idx in range(4, 12):
-                    cell = op_sheet.cell(row=hdr_row, column=c_idx)
-                    cell.value = None
-                    cell.fill = PatternFill(start_color="475569", end_color="475569", fill_type="solid")
-                    cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
-                    cell.border = border_std
+                val_map = {
+                    "rate_limit_immediate_stop": "1=ON" if d_sg["rate_limit_immediate_stop"] else "0=OFF",
+                    "rate_limit_cooldown_hours": float(d_sg["rate_limit_cooldown_hours"]),
+                    "organic_browsing_enabled": "1=ON" if d_sg["organic_browsing_enabled"] else "0=OFF",
+                    "duplicate_text_guard_enabled": "1=ON" if d_sg["duplicate_text_guard_enabled"] else "0=OFF",
+                    "shadowban_check_enabled": "1=ON" if d_sg["shadowban_check_enabled"] else "0=OFF",
+                    "shadowban_cooldown_days": float(d_sg["shadowban_cooldown_days"]),
+                }
+                if "rate_limit_immediate_stop" in existing_rows:
+                    b_rl = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["rate_limit_immediate_stop"], column=2).value)
+                    if b_rl is not None:
+                        val_map["rate_limit_immediate_stop"] = "1=ON" if b_rl else "0=OFF"
+                if "rate_limit_cooldown_hours" in existing_rows:
+                    val_map["rate_limit_cooldown_hours"] = _parse_float_hours(op_sheet.cell(row=existing_rows["rate_limit_cooldown_hours"], column=2).value, 12.0)
+                if "organic_browsing_enabled" in existing_rows:
+                    b_ob = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["organic_browsing_enabled"], column=2).value)
+                    if b_ob is not None:
+                        val_map["organic_browsing_enabled"] = "1=ON" if b_ob else "0=OFF"
+                if "duplicate_text_guard_enabled" in existing_rows:
+                    b_dt = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["duplicate_text_guard_enabled"], column=2).value)
+                    if b_dt is not None:
+                        val_map["duplicate_text_guard_enabled"] = "1=ON" if b_dt else "0=OFF"
+                if "shadowban_check_enabled" in existing_rows:
+                    b_sb = normalize_tri_state_bool(op_sheet.cell(row=existing_rows["shadowban_check_enabled"], column=2).value)
+                    if b_sb is not None:
+                        val_map["shadowban_check_enabled"] = "1=ON" if b_sb else "0=OFF"
+                if "shadowban_cooldown_days" in existing_rows:
+                    val_map["shadowban_cooldown_days"] = _parse_float_days(op_sheet.cell(row=existing_rows["shadowban_cooldown_days"], column=2).value, 7.0)
 
-                dv = DataValidation(type="list", formula1='"1=ON,0=OFF"', allow_blank=False)
-                op_sheet.add_data_validation(dv)
-                for r_off, (key, k_lbl, d_val, v_fill, is_onoff) in enumerate(rows_def):
-                    r_num = data_start + r_off
-                    op_sheet.row_dimensions[r_num].height = 42
-                    op_sheet.merge_cells(start_row=r_num, start_column=3, end_row=r_num, end_column=11)
-                    c1 = op_sheet.cell(row=r_num, column=1, value=k_lbl)
-                    c1.fill = PatternFill(start_color="CCFBF1", end_color="CCFBF1", fill_type="solid")
-                    c1.font = Font(name="Meiryo UI", size=10, bold=True, color="134E4A")
-                    c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-                    c1.border = border_std
+                def _write_safety_guard_block(sec_row: int, hdr_row: int, data_start: int):
+                    op_sheet.row_dimensions[sec_row].height = 26
+                    op_sheet.cell(row=sec_row, column=1, value="【凍結・スパム判定回避 高度ガード設定（レート制限即停止・寄り道行動・文面重複回避・シャドウバン監視）】")
+                    for c_idx in range(1, 12):
+                        cell = op_sheet.cell(row=sec_row, column=c_idx)
+                        cell.fill = PatternFill(start_color="0F766E", end_color="0F766E", fill_type="solid")
+                        cell.font = Font(name="Meiryo UI", size=11, bold=True, color="FFFFFF")
+                        cell.alignment = Alignment(horizontal="left", vertical="center")
+                        cell.border = border_sec
 
-                    raw_v = val_map.get(key)
-                    if key == "rate_limit_cooldown_hours" and isinstance(raw_v, float) and raw_v.is_integer():
-                        raw_v = int(raw_v)
-                    c2 = op_sheet.cell(row=r_num, column=2, value=raw_v)
-                    c2.fill = PatternFill(start_color=v_fill, end_color=v_fill, fill_type="solid")
-                    c2.font = Font(name="Meiryo UI", size=10, bold=True, color="0F172A")
-                    c2.alignment = Alignment(horizontal="right", vertical="center")
-                    c2.border = border_std
-                    if is_onoff:
-                        dv.add(c2)
-
-                    c3 = op_sheet.cell(row=r_num, column=3, value=d_val)
-                    c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
-                    c3.font = Font(name="Meiryo UI", size=10, bold=False, color="475569")
-                    c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-                    c3.border = border_std
+                    hdr_defs = [
+                        (1, "高度凍結回避項目", "134E4A", "left"),
+                        (2, "設定値", "0D9488", "right"),
+                        (3, "機能の説明・動作仕様", "475569", "left"),
+                    ]
+                    op_sheet.row_dimensions[hdr_row].height = 26
+                    op_sheet.merge_cells(start_row=hdr_row, start_column=3, end_row=hdr_row, end_column=11)
+                    for col_i, h_lbl, h_fill, h_align in hdr_defs:
+                        cell = op_sheet.cell(row=hdr_row, column=col_i, value=h_lbl)
+                        cell.fill = PatternFill(start_color=h_fill, end_color=h_fill, fill_type="solid")
+                        cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                        cell.alignment = Alignment(horizontal=h_align, vertical="center")
+                        cell.border = border_std
                     for c_idx in range(4, 12):
-                        cc = op_sheet.cell(row=r_num, column=c_idx)
-                        cc.value = None
-                        cc.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
-                        cc.border = border_std
+                        cell = op_sheet.cell(row=hdr_row, column=c_idx)
+                        cell.value = None
+                        cell.fill = PatternFill(start_color="475569", end_color="475569", fill_type="solid")
+                        cell.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                        cell.border = border_std
 
-            if existing_rows or sec_row_found or hdr_row_found:
-                candidates = [r for r in ([sec_row_found, hdr_row_found] + list(existing_rows.values())) if r]
-                old_min_row = min(candidates)
-                old_max_row = max(candidates)
-                if sec_row_found:
-                    sec_row = sec_row_found
-                elif hdr_row_found:
-                    sec_row = max(1, hdr_row_found - 1)
+                    dv = DataValidation(type="list", formula1='"1=ON,0=OFF"', allow_blank=False)
+                    op_sheet.add_data_validation(dv)
+                    for r_off, (key, k_lbl, d_val, v_fill, is_onoff) in enumerate(rows_def):
+                        r_num = data_start + r_off
+                        op_sheet.row_dimensions[r_num].height = 42
+                        op_sheet.merge_cells(start_row=r_num, start_column=3, end_row=r_num, end_column=11)
+                        c1 = op_sheet.cell(row=r_num, column=1, value=k_lbl)
+                        c1.fill = PatternFill(start_color="CCFBF1", end_color="CCFBF1", fill_type="solid")
+                        c1.font = Font(name="Meiryo UI", size=10, bold=True, color="134E4A")
+                        c1.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                        c1.border = border_std
+
+                        raw_v = val_map.get(key)
+                        if key in ("rate_limit_cooldown_hours", "shadowban_cooldown_days") and isinstance(raw_v, float) and raw_v.is_integer():
+                            raw_v = int(raw_v)
+                        c2 = op_sheet.cell(row=r_num, column=2, value=raw_v)
+                        c2.fill = PatternFill(start_color=v_fill, end_color=v_fill, fill_type="solid")
+                        c2.font = Font(name="Meiryo UI", size=10, bold=True, color="0F172A")
+                        c2.alignment = Alignment(horizontal="right", vertical="center")
+                        c2.border = border_std
+                        if is_onoff:
+                            dv.add(c2)
+
+                        c3 = op_sheet.cell(row=r_num, column=3, value=d_val)
+                        c3.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                        c3.font = Font(name="Meiryo UI", size=10, bold=False, color="475569")
+                        c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                        c3.border = border_std
+                        for c_idx in range(4, 12):
+                            cc = op_sheet.cell(row=r_num, column=c_idx)
+                            cc.value = None
+                            cc.fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
+                            cc.border = border_std
+
+                if existing_rows or sec_row_found or hdr_row_found:
+                    candidates = [r for r in ([sec_row_found, hdr_row_found] + list(existing_rows.values())) if r]
+                    old_min_row = min(candidates)
+                    old_max_row = max(candidates)
+                    if sec_row_found:
+                        sec_row = sec_row_found
+                    elif hdr_row_found:
+                        sec_row = max(1, hdr_row_found - 1)
+                    else:
+                        sec_row = max(1, old_min_row - 2)
+                    hdr_row = sec_row + 1
+                    data_start = hdr_row + 1
+                    new_max_row = data_start + len(rows_def) - 1
+
+                    for m_range in list(op_sheet.merged_cells.ranges):
+                        if not (m_range.max_row < sec_row or m_range.min_row > max(old_max_row, new_max_row)):
+                            try:
+                                op_sheet.unmerge_cells(str(m_range))
+                            except Exception:
+                                pass
+
+                    has_rows_below = any(
+                        any(op_sheet.cell(row=r_i, column=c_i).value not in (None, "") for c_i in range(1, 12))
+                        for r_i in range(old_max_row + 1, op_sheet.max_row + 1)
+                    )
+                    if has_rows_below and new_max_row > old_max_row:
+                        op_sheet.insert_rows(old_max_row + 1, amount=(new_max_row - old_max_row))
+
+                    _write_safety_guard_block(sec_row, hdr_row, data_start)
+                    any_updated = True
+                    continue
+
+                ng_sec_row = None
+                for r_idx in range(1, op_sheet.max_row + 1):
+                    c0_ng = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                    if c0_ng.startswith("【") and "ai出力ng" in c0_ng.lower():
+                        ng_sec_row = r_idx
+                        break
+
+                if ng_sec_row is not None:
+                    need_rows = 3 + len(rows_def)
+                    for m_range in list(op_sheet.merged_cells.ranges):
+                        if m_range.max_row >= ng_sec_row:
+                            try:
+                                op_sheet.unmerge_cells(str(m_range))
+                            except Exception:
+                                pass
+                    op_sheet.insert_rows(ng_sec_row, amount=need_rows)
+                    spacer_row = ng_sec_row
+                    sec_row = ng_sec_row + 1
+                    hdr_row = sec_row + 1
+                    data_start = hdr_row + 1
                 else:
-                    sec_row = max(1, old_min_row - 2)
-                hdr_row = sec_row + 1
-                data_start = hdr_row + 1
-                new_max_row = data_start + len(rows_def) - 1
+                    last_row = 0
+                    for r_idx in range(1, op_sheet.max_row + 1):
+                        if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
+                            last_row = r_idx
 
-                for m_range in list(op_sheet.merged_cells.ranges):
-                    if not (m_range.max_row < sec_row or m_range.min_row > max(old_max_row, new_max_row)):
-                        try:
-                            op_sheet.unmerge_cells(str(m_range))
-                        except Exception:
-                            pass
+                    spacer_row = last_row + 1
+                    sec_row = spacer_row + 1
+                    hdr_row = sec_row + 1
+                    data_start = hdr_row + 1
 
-                has_rows_below = any(
-                    any(op_sheet.cell(row=r_i, column=c_i).value not in (None, "") for c_i in range(1, 12))
-                    for r_i in range(old_max_row + 1, op_sheet.max_row + 1)
-                )
-                if has_rows_below and new_max_row > old_max_row:
-                    op_sheet.insert_rows(old_max_row + 1, amount=(new_max_row - old_max_row))
-
+                op_sheet.row_dimensions[spacer_row].height = 12
                 _write_safety_guard_block(sec_row, hdr_row, data_start)
+                any_updated = True
+
+            if any_updated:
+                normalize_workbook_styles(wb, repair_buffer_rows=True)
                 wb.save(target_path)
-                wb.close()
-                return True
-
-            last_row = 0
-            for r_idx in range(1, op_sheet.max_row + 1):
-                if any(op_sheet.cell(row=r_idx, column=c_idx).value not in (None, "") for c_idx in range(1, 12)):
-                    last_row = r_idx
-
-            spacer_row = last_row + 1
-            sec_row = spacer_row + 1
-            hdr_row = sec_row + 1
-            data_start = hdr_row + 1
-
-            op_sheet.row_dimensions[spacer_row].height = 12
-            _write_safety_guard_block(sec_row, hdr_row, data_start)
-
-            wb.save(target_path)
             wb.close()
             return True
         except PermissionError:
@@ -2270,70 +3730,70 @@ class ConfigManager:
         except Exception:
             return False
 
-    def ensure_ai_engine_notes(self, target_path: str) -> bool:
+    def ensure_ai_engine_notes(self, target_path: str, action_type: str = "") -> bool:
         """
-        既存の「<アカウント名>.xlsx」の「動作設定」シートにあるAIエンジン関連のラベル・説明欄に
+        既存の「<アカウント名>.xlsx」の動作設定シート群にあるAIエンジン関連のラベル・説明欄に
         旧表記（talkai 等）が残っている場合のみ、①/②グループ説明文へ安全更新する（B列のユーザー設定値は変更しない）。
         """
         if not target_path or not os.path.exists(target_path):
             return False
         try:
             wb = self._safe_load_workbook(target_path, read_only=False)
-            op_sheet = None
-            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
-                if sname in wb.sheetnames:
-                    op_sheet = wb[sname]
-                    break
-            if not op_sheet:
+            target_sheets = self._get_operation_sheets_from_wb(wb, action_type=action_type)
+            if not target_sheets:
                 wb.close()
                 return False
 
             updated = False
-            for r_idx in range(1, min(op_sheet.max_row + 1, 40)):
-                c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
-                c2 = str(op_sheet.cell(row=r_idx, column=3).value or "").strip()
-                c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
-                if "aiエンジン" in c0_clean and ("talkai" in c0.lower() or "talkai" in c2.lower() or "①不要" not in c0):
-                    op_sheet.cell(row=r_idx, column=1).value = (
-                        "AIエンジン(①不要:duckai/gemini/venice/plai/deepai/copilot/pollinations"
-                        " | ②他:groq/chatgpt/grok/claude/perplexity/deepseek/qwen/mistral/openrouter/ollama/lmstudio/chrome_builtin)"
-                    )
-                    op_sheet.cell(row=r_idx, column=3).value = (
-                        "①ログイン・API不要(7種): duckai→gemini→venice→plai→deepai→copilot→pollinations / "
-                        "②その他(13種・API設定済/ローカル起動中/開いているタブのみ対象): "
-                        "groq→gemini→chatgpt→grok→claude→perplexity→deepseek→qwen→mistral→openrouter→ollama→lmstudio→chrome_builtin"
-                    )
-                    updated = True
-                elif any(m in c0_clean for m in ["aiフォールバック", "フォールバック", "切替ai"]) and (
-                    "talkai" in c2.lower() or "①→②" not in c0
-                ):
-                    op_sheet.cell(row=r_idx, column=1).value = "AIフォールバック候補(空欄=①→②自動切替/off=切替なし)"
-                    op_sheet.cell(row=r_idx, column=3).value = (
-                        "空欄=①(duckai→gemini→venice→plai→deepai→copilot→pollinations)のあと"
-                        "②(APIキー設定済/ローカル起動中/開いているタブのみ)へ自動移行 / カンマ区切りでカスタム指定可 / off=切替なし"
-                    )
-                    updated = True
-                elif any(m in c0_clean for m in ["メディア読込ブロック", "通信軽量化", "ブロック方式"]) and (
-                    "2=安全軽量" not in c0 or "2=安全軽量" not in c2
-                ):
-                    op_sheet.cell(row=r_idx, column=1).value = "通信軽量化・ブロック方式(2=安全軽量/1=全遮断/0=通常読込)"
-                    cur_b = op_sheet.cell(row=r_idx, column=2).value
-                    if cur_b is None or str(cur_b).strip() == "":
-                        op_sheet.cell(row=r_idx, column=2).value = "2=安全軽量"
-                    op_sheet.cell(row=r_idx, column=3).value = (
-                        "2=安全軽量(推奨初期値: タイムラインの画像・動画のみ遮断しWebフォントやUIアイコンは通常読込) / "
-                        "1=全遮断(画像・動画・フォントすべて遮断) / 0=通常読込(ブロックなし)"
-                    )
-                    try:
-                        from openpyxl.worksheet.datavalidation import DataValidation
-                        dv_m = DataValidation(type="list", formula1='"2=安全軽量,1=全遮断,0=通常読込"', allow_blank=False)
-                        op_sheet.add_data_validation(dv_m)
-                        dv_m.add(op_sheet.cell(row=r_idx, column=2))
-                    except Exception:
-                        pass
-                    updated = True
+            for op_sheet in target_sheets:
+                for r_idx in range(1, min(op_sheet.max_row + 1, 55)):
+                    c0 = str(op_sheet.cell(row=r_idx, column=1).value or "").strip()
+                    c2 = str(op_sheet.cell(row=r_idx, column=3).value or "").strip()
+                    c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
+                    if c0.startswith("【") and "aiプロンプト" in c0_clean:
+                        break
+                    if "aiエンジン" in c0_clean and ("talkai" in c0.lower() or "talkai" in c2.lower() or "①不要" not in c0):
+                        op_sheet.cell(row=r_idx, column=1).value = (
+                            "AIエンジン(①不要:duckai/gemini/venice/plai/deepai/copilot/pollinations"
+                            " | ②他:groq/chatgpt/grok/claude/perplexity/deepseek/qwen/mistral/openrouter/ollama/lmstudio/chrome_builtin)"
+                        )
+                        op_sheet.cell(row=r_idx, column=3).value = (
+                            "①ログイン・API不要(7種): duckai→gemini→venice→plai→deepai→copilot→pollinations / "
+                            "②その他(13種・API設定済/ローカル起動中/開いているタブのみ対象): "
+                            "groq→gemini→chatgpt→grok→claude→perplexity→deepseek→qwen→mistral→openrouter→ollama→lmstudio→chrome_builtin"
+                        )
+                        updated = True
+                    elif any(m in c0_clean for m in ["aiフォールバック", "フォールバック", "切替ai"]) and (
+                        "talkai" in c2.lower() or "①→②" not in c0
+                    ):
+                        op_sheet.cell(row=r_idx, column=1).value = "AIフォールバック候補(空欄=①→②自動切替/off=切替なし)"
+                        op_sheet.cell(row=r_idx, column=3).value = (
+                            "空欄=①(duckai→gemini→venice→plai→deepai→copilot→pollinations)のあと"
+                            "②(APIキー設定済/ローカル起動中/開いているタブのみ)へ自動移行 / カンマ区切りでカスタム指定可 / off=切替なし"
+                        )
+                        updated = True
+                    elif any(m in c0_clean for m in ["メディア読込ブロック", "通信軽量化", "ブロック方式"]) and (
+                        "2=安全軽量" not in c0 or "2=安全軽量" not in c2
+                    ):
+                        op_sheet.cell(row=r_idx, column=1).value = "通信軽量化・ブロック方式(2=安全軽量/1=全遮断/0=通常読込)"
+                        cur_b = op_sheet.cell(row=r_idx, column=2).value
+                        if cur_b is None or str(cur_b).strip() == "":
+                            op_sheet.cell(row=r_idx, column=2).value = "2=安全軽量"
+                        op_sheet.cell(row=r_idx, column=3).value = (
+                            "2=安全軽量(推奨初期値: タイムラインの画像・動画のみ遮断しWebフォントやUIアイコンは通常読込) / "
+                            "1=全遮断(画像・動画・フォントすべて遮断) / 0=通常読込(ブロックなし)"
+                        )
+                        try:
+                            from openpyxl.worksheet.datavalidation import DataValidation
+                            dv_m = DataValidation(type="list", formula1='"2=安全軽量,1=全遮断,0=通常読込"', allow_blank=False)
+                            op_sheet.add_data_validation(dv_m)
+                            dv_m.add(op_sheet.cell(row=r_idx, column=2))
+                        except Exception:
+                            pass
+                        updated = True
 
             if updated:
+                normalize_workbook_styles(wb, repair_buffer_rows=True)
                 wb.save(target_path)
             wb.close()
             return updated
@@ -2354,6 +3814,9 @@ class ConfigManager:
             from openpyxl.worksheet.datavalidation import DataValidation
 
             wb = self._safe_load_workbook(target_path, read_only=False)
+            if self._find_common_settings_sheet_from_wb(wb) is not None or self._is_plan2_workbook(wb):
+                wb.close()
+                return False
             ng_sheet_aliases = {"ai出力ng語句", "ai出力ngワード", "出力ng語句", "出力ngワード", "ng語句", "aing語句"}
             for sname in wb.sheetnames:
                 sn_clean = sname.replace(" ", "").replace("　", "").replace("_", "").lower()
@@ -2415,6 +3878,7 @@ class ConfigManager:
                 c3.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
                 c3.border = border_cell
 
+            normalize_workbook_styles(wb, repair_buffer_rows=True)
             wb.save(target_path)
             wb.close()
             return True
@@ -2486,7 +3950,59 @@ class ConfigManager:
                             seen_phrases.add(low_p)
                             out.append(phrase)
                     return out
+                common_sheet = self._find_common_settings_sheet_from_wb(wb)
+                if common_sheet is not None:
+                    found_any_sheet = True
+                    rows = list(common_sheet.iter_rows(values_only=True))
+                    wb.close()
+                    ng_hdr_idx = None
+                    phrase_col = 0
+                    enabled_col = 1
+                    for r_i, row_v in enumerate(rows):
+                        if not row_v:
+                            continue
+                        c0_raw = str(row_v[0] or "").strip()
+                        if not c0_raw or c0_raw.startswith(("【", "※")):
+                            continue
+                        hdr_cells = [str(c or "").replace(" ", "").replace("　", "").replace("_", "").lower() for c in row_v]
+                        if any(any(k in h for k in ("ng語句", "ngワード", "禁止語句")) for h in hdr_cells):
+                            ng_hdr_idx = r_i
+                            for ci, h in enumerate(hdr_cells):
+                                if any(k in h for k in ("有効", "enabled", "on/off", "onoff")):
+                                    enabled_col = ci
+                                elif any(k in h for k in ("ng語句", "ngワード", "語句", "ワード", "phrase", "word", "禁止語句")):
+                                    phrase_col = ci
+                            break
+                    if ng_hdr_idx is None:
+                        return []
+                    out: list[str] = []
+                    seen_phrases = set()
+                    for r in rows[ng_hdr_idx + 1:]:
+                        if not r:
+                            continue
+                        first_s = str(r[0] or "").strip()
+                        if first_s.startswith("【"):
+                            break
+                        if len(r) <= phrase_col or r[phrase_col] is None:
+                            continue
+                        phrase = str(r[phrase_col]).strip()
+                        if not phrase or phrase.startswith(("【", "※")):
+                            continue
+                        if enabled_col is not None and len(r) > enabled_col and r[enabled_col] is not None:
+                            en_raw = str(r[enabled_col]).strip()
+                            if en_raw:
+                                en_bool = normalize_tri_state_bool(en_raw)
+                                if en_bool is False:
+                                    continue
+                        low_p = phrase.lower()
+                        if low_p not in seen_phrases:
+                            seen_phrases.add(low_p)
+                            out.append(phrase)
+                    return out
+                is_p2 = self._is_plan2_workbook(wb)
                 wb.close()
+                if is_p2:
+                    continue
                 if path == target_file and os.path.exists(target_file):
                     try:
                         if self.ensure_ai_output_ng_words_sheet(target_file):
@@ -2503,124 +4019,296 @@ class ConfigManager:
                 pass
         return [d["phrase"] for d in _default_ai_output_ng_words() if d["enabled"]]
 
+    @staticmethod
+    def _normalize_fixed_text_mode(v: str) -> str:
+        sv = str(v or "").strip().lower()
+        if not sv or sv in ("off", "none", "false", "0", "なし", "無効", "不要", "使わない", "挿入しない"):
+            return "off"
+        if any(t in sv for t in ("ランダム", "乱数", "抽選", "random", "rand")):
+            return "random"
+        if any(t in sv for t in ("順番", "順", "ローテ", "sequential", "order", "on", "1", "true", "有効", "する")):
+            return "sequential"
+        return "off"
+
+    @staticmethod
+    def _is_fixed_text_meta_row(row) -> bool:
+        if not row:
+            return True
+        c0 = str(row[0] or "").strip()
+        if not c0:
+            return False
+        if c0.startswith("【") or c0.startswith("※"):
+            return True
+        c0_clean = c0.replace(" ", "").replace("　", "").replace("_", "").lower()
+        if any(m in c0_clean for m in ["固定文章挿入", "固定文章モード", "固定文挿入", "固定文モード", "固定文章の挿入", "fixedtextmode"]):
+            return True
+        return False
+
     def _extract_sheet_messages(self, sheet) -> list[str]:
-        """シートから登録文章（全文）を確実に抽出。列順（タイトル先頭等）や空行に柔軟対応"""
-        rows = list(sheet.iter_rows(values_only=True))
-        if not rows:
+        """シートから登録文章（全文）を確実に抽出。統合4シート右側(M〜S列) / バナー/設定行・列順・空行に柔軟対応"""
+        raw_rows = list(sheet.iter_rows(values_only=True))
+        if not raw_rows:
             return []
-        
-        # 1行目がヘッダーか判定
-        header_row = [str(c or "").strip().lower() for c in rows[0]]
-        content_keywords = ["dm内容", "本文", "メッセージ", "内容", "文章", "テキスト", "content", "message", "text", "送信文"]
-        title_keywords = ["タイトル", "title", "件名", "見出し", "概要", "区分", "カテゴリ", "category", "id", "no", "番号", "項目"]
-        
+
+        is_combined = _is_combined_action_sheet(sheet) or any(
+            r and len(r) >= 13 and (
+                str(r[0] or "").strip().startswith("【動作パラメータ")
+                or any(str(c or "").strip() == "固定文章挿入" or str(c or "").strip().startswith("【") for c in r[12:19])
+            )
+            for r in raw_rows[:6]
+        )
+        min_col = 12 if is_combined else 0
+
+        def _row_is_meta(r) -> bool:
+            if not is_combined:
+                return self._is_fixed_text_meta_row(r)
+            return self._is_fixed_text_meta_row(r[min_col:] if r and len(r) > min_col else ())
+
+        content_keywords = [
+            "dm固定文章", "リプライ固定文章", "引用リツイート固定文章", "引用rt固定文章", "固定文章",
+            "dm内容", "リプライ内容", "引用リツイート内容", "引用rt内容",
+            "本文", "メッセージ", "内容", "文章", "テキスト", "content", "message", "text", "送信文",
+        ]
+        title_keywords = [
+            "タイトル・メモ", "タイトルメモ", "タイトル", "title", "件名", "見出し",
+            "概要", "区分", "カテゴリ", "category", "用途・メモ", "用途メモ", "メモ",
+            "id", "no", "番号", "項目",
+        ]
+
+        header_idx = None
         target_col = None
-        # ヘッダーから本文列を特定
-        for col_idx, h in enumerate(header_row):
-            h_clean = h.replace(" ", "").replace("　", "").replace("_", "")
-            if any(k in h_clean for k in content_keywords) and not any(tk in h_clean for tk in title_keywords):
-                target_col = col_idx
+        scan_limit = min(len(raw_rows), 10)
+        for idx in range(scan_limit):
+            row = raw_rows[idx]
+            if not row or _row_is_meta(row):
+                continue
+            header_cells = [str(c or "").strip().lower() for c in row]
+            matched_col = None
+            has_any_header_kw = False
+            fallback_col = None
+            for col_idx, h in enumerate(header_cells):
+                if col_idx < min_col:
+                    continue
+                h_clean = h.replace(" ", "").replace("　", "").replace("_", "").replace("(", "").replace(")", "").replace("（", "").replace("）", "")
+                if not h_clean:
+                    continue
+                is_title_like = any(tk.replace("・", "") in h_clean.replace("・", "") for tk in title_keywords)
+                is_content_like = any(ck in h_clean for ck in content_keywords)
+                if is_content_like or is_title_like:
+                    has_any_header_kw = True
+                if is_content_like and (not is_title_like or "本文" in h_clean):
+                    if matched_col is None:
+                        matched_col = col_idx
+                elif is_content_like and not any(t in h_clean for t in ("タイトル", "title", "見出し", "メモ", "備考")):
+                    if fallback_col is None:
+                        fallback_col = col_idx
+            if matched_col is None:
+                matched_col = fallback_col
+            if has_any_header_kw:
+                header_idx = idx
+                target_col = matched_col
                 break
-        
-        data_rows = rows[1:] if any(any(k in h for k in content_keywords + title_keywords) for h in header_row) else rows
-        
+
+        candidate_rows = raw_rows[header_idx + 1:] if header_idx is not None else raw_rows
+        data_rows = [
+            r for r in candidate_rows
+            if r and len(r) > min_col and any(c is not None and str(c).strip() != "" for c in r[min_col:]) and not _row_is_meta(r)
+        ]
+
         if target_col is None:
-            # ヘッダーが見当たらない場合、各列の平均文字列長を比較して本文列（一番文章が長い列）を判定
-            best_col = 0
+            # ヘッダーから特定できない場合、メタ行除外後の各列の平均文字列長を比較して本文列（一番文章が長い列）を判定
+            best_col = min_col
             max_len = -1
             if data_rows:
-                num_cols = max((len(r) for r in data_rows if r), default=1)
-                for c in range(num_cols):
-                    col_texts = [str(r[c]).strip() for r in data_rows if r and len(r) > c and r[c] is not None]
-                    avg_len = sum(len(t) for t in col_texts) / (len(col_texts) or 1)
+                num_cols = max((len(r) for r in data_rows if r), default=min_col + 1)
+                for c in range(min_col, num_cols):
+                    col_texts = [str(r[c]).strip() for r in data_rows if r and len(r) > c and r[c] is not None and str(r[c]).strip()]
+                    if not col_texts:
+                        continue
+                    avg_len = sum(len(t) for t in col_texts) / len(col_texts)
                     if avg_len > max_len:
                         max_len = avg_len
                         best_col = c
             target_col = best_col
 
         templates = []
+        skip_exact = set(
+            content_keywords
+            + title_keywords
+            + [
+                "off", "none", "順番", "ランダム",
+                "検索キーワード", "検索タイプ", "リプurl", "フォローurl",
+                "固定文章本文", "固定文章タイトル", "備考・メモ", "備考メモ", "備考",
+            ]
+        )
         for row in data_rows:
             if not row or len(row) <= target_col:
                 continue
             val = row[target_col]
             if val is not None:
                 s = str(val).strip()
-                # ヘッダー文字列そのものの混入を除外
-                if s and s.lower() not in content_keywords and s.lower() not in title_keywords:
+                s_low = s.lower()
+                s_clean = s_low.replace(" ", "").replace("　", "").replace("_", "")
+                if s and not s.startswith("【") and not s.startswith("※") and s_low not in skip_exact and s_clean not in skip_exact:
                     templates.append(s)
         return templates
 
-    def load_dm_templates(self, target_path_override: str = None) -> list[str]:
-        """「アカウント名.xlsx」の「DM内容」シートから送信テキスト一覧を読込（文章全体の完全抽出対応）"""
-        templates = []
+    def _read_fixed_text_sheet_from_wb(self, wb, action_type: str = "reply") -> dict:
+        """開いているWorkbookから『DM / リプライ / 引用リツイート』(Plan 2『*_リスト』・旧『*固定文章』『*内容』互換)を読込"""
+        act_low = str(action_type or "").strip().lower()
+        if "dm" in act_low:
+            plan1_cands = ["DM", "dm"]
+            sheet_candidates = ["DM_リスト", "DMリスト", "DM固定文章", "dm固定文章", "DM内容", "dm内容", "DM", "dm", "メッセージ内容", "DM文面"]
+        elif "quote" in act_low or "引用" in act_low:
+            plan1_cands = ["引用リツイート", "引用RT", "引用rt"]
+            sheet_candidates = ["引用RT_リスト", "引用RTリスト", "引用リツイート_リスト", "引用リツイートリスト", "引用リツイート固定文章", "引用RT固定文章", "引用固定文章", "引用リツイート内容", "引用RT内容", "引用リツイート"]
+        else:
+            plan1_cands = ["リプライ", "リプ"]
+            sheet_candidates = ["リプライ_リスト", "リプライリスト", "リプ_リスト", "リプリスト", "リプライ固定文章", "リプ固定文章", "リプライ内容", "リプライ文面", "リプライ"]
+
+        res = {"fixed_text_mode": "off", "found_mode": False, "fixed_texts": [], "has_sheet": False}
+        sheet = None
+        for p1_name in plan1_cands:
+            if p1_name in wb.sheetnames and _is_combined_action_sheet(wb[p1_name]):
+                sheet = wb[p1_name]
+                break
+        if sheet is None:
+            for sname in sheet_candidates:
+                if sname in wb.sheetnames:
+                    sheet = wb[sname]
+                    break
+        if sheet is None:
+            norm_map = {
+                s.replace(" ", "").replace("　", "").replace("_", "").lower(): s
+                for s in wb.sheetnames
+            }
+            for cand in sheet_candidates:
+                ck = cand.replace(" ", "").replace("　", "").replace("_", "").lower()
+                if ck in norm_map:
+                    sheet = wb[norm_map[ck]]
+                    break
+        if sheet is None:
+            return res
+
+        res["has_sheet"] = True
+        is_comb = _is_combined_action_sheet(sheet)
+        start_c = 12 if is_comb else 0
+        try:
+            rows = list(sheet.iter_rows(min_row=1, max_row=12, values_only=True))
+            for r in rows:
+                if not r:
+                    continue
+                found_in_row = False
+                for col_i in range(start_c, max(start_c, len(r) - 1)):
+                    k_raw = str(r[col_i] or "").strip()
+                    if not k_raw or k_raw.startswith(("【", "※", "▼", "──")):
+                        continue
+                    k_clean = k_raw.replace(" ", "").replace("　", "").replace("_", "").lower()
+                    if any(m in k_clean for m in ["固定文章挿入", "固定文章モード", "固定文挿入", "固定文モード", "固定文章の挿入", "fixedtextmode"]):
+                        val = str(r[col_i + 1]).strip() if len(r) > (col_i + 1) and r[col_i + 1] is not None else ""
+                        res["fixed_text_mode"] = self._normalize_fixed_text_mode(val)
+                        res["found_mode"] = True
+                        found_in_row = True
+                        break
+                if found_in_row:
+                    break
+        except Exception:
+            pass
+        res["fixed_texts"] = self._extract_sheet_messages(sheet)
+        return res
+
+    def _read_legacy_fixed_texts_from_ai_sheet(self, wb, action_type: str = "reply") -> dict:
+        """旧形式（AIプロンプト_*シート内に記載された固定文章挿入/固定文章1..30）の後方互換読込"""
+        act_low = str(action_type or "").strip().lower()
+        if "dm" in act_low:
+            dedicated_names = ["aiプロンプトdm", "aiプロンプト(dm)", "dmaiプロンプト", "dmプロンプト", "aiプロンプトダイレクトメッセージ"]
+        elif "quote" in act_low or "引用" in act_low:
+            dedicated_names = ["aiプロンプト引用リツイート", "aiプロンプト引用rt", "aiプロンプト引用", "aiプロンプト(引用リツイート)", "aiプロンプト(引用rt)"]
+        else:
+            dedicated_names = ["aiプロンプトリプライ", "aiプロンプト(リプライ)", "aiプロンプト返信", "リプライaiプロンプト"]
+        legacy_names = ["aiプロンプト", "aiプロンプト設定", "プロンプトai"]
+
+        ai_sheet = None
+        legacy_sheet = None
+        for sname in wb.sheetnames:
+            sc = sname.replace(" ", "").replace("　", "").replace("_", "").replace("（", "(").replace("）", ")").lower()
+            if sc in dedicated_names:
+                ai_sheet = wb[sname]
+                break
+            if sc in legacy_names and legacy_sheet is None:
+                legacy_sheet = wb[sname]
+        if ai_sheet is None:
+            ai_sheet = legacy_sheet
+        res = {"fixed_text_mode": "off", "found_mode": False, "fixed_texts": []}
+        if ai_sheet is None:
+            return res
+        try:
+            for row in ai_sheet.iter_rows(values_only=True):
+                if not row:
+                    continue
+                k_raw = str(row[0] or "").strip()
+                if not k_raw or k_raw.startswith(("【", "※", "▼", "──")):
+                    continue
+                k_clean = k_raw.replace(" ", "").replace("　", "").replace("_", "").lower()
+                val = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ""
+                if any(m in k_clean for m in ["固定文章挿入", "固定文章モード", "固定文挿入", "固定文モード", "固定文章の挿入", "fixedtextmode"]):
+                    res["fixed_text_mode"] = self._normalize_fixed_text_mode(val)
+                    res["found_mode"] = True
+                elif any(m in k_clean for m in ["固定文章", "固定文", "末尾固定", "追加固定", "fixedtext"]):
+                    if val and val.lower() not in ("off", "none", "false", "0", "なし", "無効", "不要", "使わない"):
+                        res["fixed_texts"].append(val)
+        except Exception:
+            pass
+        return res
+
+    def load_fixed_text_settings(self, target_path_override: str = None, action_type: str = "reply") -> dict:
+        """『DM固定文章 / リプライ固定文章 / 引用リツイート固定文章』(旧『*内容』及び旧AIプロンプト互換)から固定文章設定と一覧を取得"""
+        res = {"fixed_text_mode": "off", "fixed_texts": [], "has_sheet": False}
         target_file = target_path_override or self.target_list_path
         paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
         seen_paths = set()
         for path in paths:
-            if path in seen_paths:
+            if path in seen_paths or not os.path.exists(path):
                 continue
             seen_paths.add(path)
-            if os.path.exists(path):
+            try:
                 wb = self._safe_load_workbook(path, read_only=True)
-                for sname in ["DM内容", "dm内容", "DM", "dm", "メッセージ内容", "DM文面"]:
-                    if sname in wb.sheetnames:
-                        sheet = wb[sname]
-                        extracted = self._extract_sheet_messages(sheet)
-                        if extracted:
-                            templates.extend(extracted)
-                            break
+                ft_res = self._read_fixed_text_sheet_from_wb(wb, action_type=action_type)
+                legacy_ft = None
+                if not ft_res["found_mode"] or not ft_res["fixed_texts"]:
+                    legacy_ft = self._read_legacy_fixed_texts_from_ai_sheet(wb, action_type=action_type)
                 wb.close()
-                if templates:
-                    break
-        return templates
+
+                mode = ft_res["fixed_text_mode"] if ft_res["found_mode"] else (
+                    legacy_ft["fixed_text_mode"] if legacy_ft and legacy_ft["found_mode"] else "off"
+                )
+                texts = ft_res["fixed_texts"] if ft_res["fixed_texts"] else (
+                    legacy_ft["fixed_texts"] if legacy_ft else []
+                )
+                if ft_res["has_sheet"] or texts or (legacy_ft and legacy_ft["found_mode"]):
+                    return {
+                        "fixed_text_mode": mode,
+                        "fixed_texts": texts,
+                        "has_sheet": bool(ft_res["has_sheet"]),
+                    }
+            except Exception:
+                pass
+        return res
+
+    def load_dm_templates(self, target_path_override: str = None) -> list[str]:
+        """「アカウント名.xlsx」の「DM固定文章」（旧「DM内容」）シートから送信テキスト一覧を読込"""
+        ft = self.load_fixed_text_settings(target_path_override=target_path_override, action_type="dm")
+        return list(ft.get("fixed_texts") or [])
 
     def load_reply_templates(self, target_path_override: str = None) -> list[str]:
-        """「アカウント名.xlsx」の「リプライ内容」シートから送信テキスト一覧を読込"""
-        templates = []
-        target_file = target_path_override or self.target_list_path
-        paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
-        seen_paths = set()
-        for path in paths:
-            if path in seen_paths:
-                continue
-            seen_paths.add(path)
-            if os.path.exists(path):
-                wb = self._safe_load_workbook(path, read_only=True)
-                for sname in ["リプライ内容", "リプライ文面", "リプライ"]:
-                    if sname in wb.sheetnames:
-                        sheet = wb[sname]
-                        extracted = self._extract_sheet_messages(sheet)
-                        if extracted:
-                            templates.extend(extracted)
-                            break
-                wb.close()
-                if templates:
-                    break
-        return templates
+        """「アカウント名.xlsx」の「リプライ固定文章」（旧「リプライ内容」）シートから送信テキスト一覧を読込"""
+        ft = self.load_fixed_text_settings(target_path_override=target_path_override, action_type="reply")
+        return list(ft.get("fixed_texts") or [])
 
     def load_quote_templates(self, target_path_override: str = None) -> list[str]:
-        """「アカウント名.xlsx」の「引用リツイート内容」シートから送信テキスト一覧を読込"""
-        templates = []
-        target_file = target_path_override or self.target_list_path
-        paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
-        seen_paths = set()
-        for path in paths:
-            if path in seen_paths:
-                continue
-            seen_paths.add(path)
-            if os.path.exists(path):
-                wb = self._safe_load_workbook(path, read_only=True)
-                for sname in ["引用リツイート内容", "引用RT内容", "引用リツイート"]:
-                    if sname in wb.sheetnames:
-                        sheet = wb[sname]
-                        extracted = self._extract_sheet_messages(sheet)
-                        if extracted:
-                            templates.extend(extracted)
-                            break
-                wb.close()
-                if templates:
-                    break
-        return templates
+        """「アカウント名.xlsx」の「引用リツイート固定文章」（旧「引用リツイート内容」）シートから送信テキスト一覧を読込"""
+        ft = self.load_fixed_text_settings(target_path_override=target_path_override, action_type="quote")
+        return list(ft.get("fixed_texts") or [])
 
     def _resolve_action_sheet_suffixes(self, action_type: str = "") -> tuple[str, list[str]]:
         act_low = str(action_type or "").strip().lower()
@@ -2634,10 +4322,110 @@ class ConfigManager:
             return "リプライ", ["リプライ", "リプ"]
         return "", []
 
+    def _get_plan2_list_sheet_candidates(self, action_type: str = "") -> list[tuple[str, list[str]]]:
+        act_low = str(action_type or "").strip().lower()
+        if not act_low:
+            return [
+                ("DM", ["DM", "DM_リスト", "DMリスト"]),
+                ("リプライ", ["リプライ", "リプ", "リプライ_リスト", "リプライリスト", "リプ_リスト", "リプリスト"]),
+                ("引用RT", ["引用リツイート", "引用RT", "引用RT_リスト", "引用RTリスト", "引用リツイート_リスト", "引用リツイートリスト"]),
+            ]
+        if "dm" in act_low:
+            return [("DM", ["DM", "DM_リスト", "DMリスト"])]
+        if "quote" in act_low or "引用" in act_low:
+            return [("引用RT", ["引用リツイート", "引用RT", "引用RT_リスト", "引用RTリスト", "引用リツイート_リスト", "引用リツイートリスト"])]
+        if "reply" in act_low or "リプ" in act_low:
+            return [("リプライ", ["リプライ", "リプ", "リプライ_リスト", "リプライリスト", "リプ_リスト", "リプリスト"])]
+        return []
+
+    def _detect_plan2_list_sheet_columns(self, sheet) -> tuple[int, dict, list]:
+        raw_rows = list(sheet.iter_rows(values_only=True))
+        is_combined = _is_combined_action_sheet(sheet) or any(
+            r and len(r) >= 13 and (
+                str(r[0] or "").strip().startswith("【動作パラメータ")
+                or any(str(c or "").strip() == "固定文章挿入" or str(c or "").strip().startswith("【") for c in r[12:19])
+            )
+            for r in raw_rows[:6]
+        )
+        min_col = 12 if is_combined else 0
+        hdr_idx = None
+        cols = {
+            "kw": None,
+            "kw_type": None,
+            "reply_url": None,
+            "follow_url": None,
+            "fixed_body": None,
+            "fixed_title": None,
+            "note": None,
+        }
+        scan_limit = min(len(raw_rows), 15)
+        for idx in range(scan_limit):
+            row = raw_rows[idx]
+            if not row:
+                continue
+            r_slice = row[min_col:] if len(row) > min_col else ()
+            if not r_slice or self._is_fixed_text_meta_row(r_slice):
+                continue
+            cand_cols = dict(cols)
+            matched_list_hdr = False
+            for c_i, cell_v in enumerate(row):
+                if c_i < min_col:
+                    continue
+                h_clean = (
+                    str(cell_v or "")
+                    .strip()
+                    .lower()
+                    .replace(" ", "")
+                    .replace("　", "")
+                    .replace("_", "")
+                    .replace("(", "")
+                    .replace(")", "")
+                    .replace("（", "")
+                    .replace("）", "")
+                )
+                if not h_clean:
+                    continue
+                if "検索キーワード" in h_clean or h_clean == "キーワード":
+                    if cand_cols["kw"] is None:
+                        cand_cols["kw"] = c_i
+                    matched_list_hdr = True
+                elif "検索タイプ" in h_clean or h_clean == "タイプ":
+                    if cand_cols["kw_type"] is None:
+                        cand_cols["kw_type"] = c_i
+                    matched_list_hdr = True
+                elif "リプurl" in h_clean or "リプライurl" in h_clean:
+                    if cand_cols["reply_url"] is None:
+                        cand_cols["reply_url"] = c_i
+                    matched_list_hdr = True
+                elif "フォローurl" in h_clean:
+                    if cand_cols["follow_url"] is None:
+                        cand_cols["follow_url"] = c_i
+                    matched_list_hdr = True
+                elif "固定文章" in h_clean and ("本文" in h_clean or "タイトル" not in h_clean):
+                    if cand_cols["fixed_body"] is None:
+                        cand_cols["fixed_body"] = c_i
+                    matched_list_hdr = True
+                elif "固定文章タイトル" in h_clean:
+                    if cand_cols["fixed_title"] is None:
+                        cand_cols["fixed_title"] = c_i
+                elif "備考" in h_clean or h_clean == "メモ":
+                    if cand_cols["note"] is None:
+                        cand_cols["note"] = c_i
+            if matched_list_hdr:
+                hdr_idx = idx
+                cols = cand_cols
+                break
+        if hdr_idx is None:
+            if is_combined:
+                return -1, {"kw": 12, "kw_type": 13, "reply_url": 14, "follow_url": 15, "fixed_body": 16, "fixed_title": 17, "note": 18}, raw_rows
+            return -1, {"kw": 0, "kw_type": 1, "reply_url": 2, "follow_url": 3, "fixed_body": 4, "fixed_title": 5, "note": 6}, raw_rows
+        return hdr_idx, cols, raw_rows
+
     def load_search_keywords(self, target_path_override: str = None, action_type: str = "") -> list[dict]:
-        """「アカウント名.xlsx」の「検索_{DM/リプライ/引用RT}」（または旧「検索キーワード_*」「検索キーワード」）シートからキーワード一覧を読込"""
+        """「アカウント名.xlsx」の「DM / リプライ / 引用リツイート」(Plan 2『*_リスト』・旧『検索_*』) シートからキーワード一覧を読込"""
         keywords = []
         _, suffixes = self._resolve_action_sheet_suffixes(action_type)
+        p2_groups = self._get_plan2_list_sheet_candidates(action_type)
         target_file = target_path_override or self.target_list_path
         paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
         seen_paths = set()
@@ -2648,6 +4436,34 @@ class ConfigManager:
             if os.path.exists(path):
                 wb = self._safe_load_workbook(path, read_only=True)
                 try:
+                    # 1. 新4シート構成 (DM / リプライ / 引用リツイート) / Plan 2 (DM_リスト / リプライ_リスト / 引用RT_リスト) 優先
+                    matched_p2_sheets = []
+                    for _, cand_names in p2_groups:
+                        hit_s = next((wb[sn] for sn in cand_names if sn in wb.sheetnames and self._is_plan1_or_plan2_list_sheet(wb[sn])), None)
+                        if hit_s is not None:
+                            matched_p2_sheets.append(hit_s)
+                    if matched_p2_sheets:
+                        seen_kws = set()
+                        for sheet in matched_p2_sheets:
+                            hdr_idx, cols, raw_rows = self._detect_plan2_list_sheet_columns(sheet)
+                            kw_col = cols["kw"] if cols["kw"] is not None else 0
+                            kt_col = cols["kw_type"] if cols["kw_type"] is not None else 1
+                            start_i = (hdr_idx + 1) if hdr_idx >= 0 else 4
+                            for row in raw_rows[start_i:]:
+                                if not row or len(row) <= kw_col or not row[kw_col]:
+                                    continue
+                                kw = str(row[kw_col]).strip()
+                                if not kw or kw.startswith(("【", "※")) or kw in ("検索キーワード", "キーワード"):
+                                    continue
+                                search_type = str(row[kt_col]).strip() if len(row) > kt_col and row[kt_col] else "最新"
+                                if not suffixes:
+                                    kp = (kw.lower(), search_type)
+                                    if kp in seen_kws:
+                                        continue
+                                    seen_kws.add(kp)
+                                keywords.append({"keyword": kw, "search_type": search_type})
+                        return keywords
+
                     if suffixes:
                         split_cands = []
                         for sfx in suffixes:
@@ -2690,9 +4506,10 @@ class ConfigManager:
         return keywords
 
     def load_reply_urls(self, target_path_override: str = None, action_type: str = "") -> list[str]:
-        """「アカウント名.xlsx」の「リプURL_{DM/リプライ/引用RT}」（または旧「URLリスト_リプライ_*」「URLリスト_リプライ」）シートからリプライURL一覧を読込"""
+        """「アカウント名.xlsx」の「DM / リプライ / 引用リツイート」(Plan 2『*_リスト』・旧『リプURL_*』) シートからリプライURL一覧を読込"""
         urls = []
         _, suffixes = self._resolve_action_sheet_suffixes(action_type)
+        p2_groups = self._get_plan2_list_sheet_candidates(action_type)
         target_file = target_path_override or self.target_list_path
         paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
         seen_paths = set()
@@ -2703,6 +4520,30 @@ class ConfigManager:
             if os.path.exists(path):
                 wb = self._safe_load_workbook(path, read_only=True)
                 try:
+                    matched_p2_sheets = []
+                    for _, cand_names in p2_groups:
+                        hit_s = next((wb[sn] for sn in cand_names if sn in wb.sheetnames and self._is_plan1_or_plan2_list_sheet(wb[sn])), None)
+                        if hit_s is not None:
+                            matched_p2_sheets.append(hit_s)
+                    if matched_p2_sheets:
+                        seen_urls = set()
+                        for sheet in matched_p2_sheets:
+                            hdr_idx, cols, raw_rows = self._detect_plan2_list_sheet_columns(sheet)
+                            url_col = cols["reply_url"] if cols["reply_url"] is not None else 2
+                            start_i = (hdr_idx + 1) if hdr_idx >= 0 else 4
+                            for row in raw_rows[start_i:]:
+                                if not row or len(row) <= url_col or not row[url_col]:
+                                    continue
+                                u = str(row[url_col]).strip()
+                                if not u or u.startswith(("【", "※")) or u in ("リプURL", "リプライURL"):
+                                    continue
+                                if not suffixes:
+                                    if u.lower() in seen_urls:
+                                        continue
+                                    seen_urls.add(u.lower())
+                                urls.append(u)
+                        return urls
+
                     if suffixes:
                         split_cands = []
                         for sfx in suffixes:
@@ -2743,9 +4584,10 @@ class ConfigManager:
         return urls
 
     def load_follow_urls(self, target_path_override: str = None, action_type: str = "") -> list[str]:
-        """「アカウント名.xlsx」の「フォローURL_{DM/リプライ/引用RT}」（または旧「URLリスト_フォロー_*」「URLリスト_フォロー」）シートからフォローURL一覧を読込"""
+        """「アカウント名.xlsx」の「DM / リプライ / 引用リツイート」(Plan 2『*_リスト』・旧『フォローURL_*』) シートからフォローURL一覧を読込"""
         urls = []
         _, suffixes = self._resolve_action_sheet_suffixes(action_type)
+        p2_groups = self._get_plan2_list_sheet_candidates(action_type)
         target_file = target_path_override or self.target_list_path
         paths = [p for p in [target_file, self.target_list_path, self.account_config_path] if p]
         seen_paths = set()
@@ -2756,6 +4598,30 @@ class ConfigManager:
             if os.path.exists(path):
                 wb = self._safe_load_workbook(path, read_only=True)
                 try:
+                    matched_p2_sheets = []
+                    for _, cand_names in p2_groups:
+                        hit_s = next((wb[sn] for sn in cand_names if sn in wb.sheetnames and self._is_plan1_or_plan2_list_sheet(wb[sn])), None)
+                        if hit_s is not None:
+                            matched_p2_sheets.append(hit_s)
+                    if matched_p2_sheets:
+                        seen_urls = set()
+                        for sheet in matched_p2_sheets:
+                            hdr_idx, cols, raw_rows = self._detect_plan2_list_sheet_columns(sheet)
+                            url_col = cols["follow_url"] if cols["follow_url"] is not None else 3
+                            start_i = (hdr_idx + 1) if hdr_idx >= 0 else 4
+                            for row in raw_rows[start_i:]:
+                                if not row or len(row) <= url_col or not row[url_col]:
+                                    continue
+                                u = str(row[url_col]).strip()
+                                if not u or u.startswith(("【", "※")) or u in ("フォローURL",):
+                                    continue
+                                if not suffixes:
+                                    if u.lower() in seen_urls:
+                                        continue
+                                    seen_urls.add(u.lower())
+                                urls.append(u)
+                        return urls
+
                     if suffixes:
                         split_cands = []
                         for sfx in suffixes:
@@ -3037,17 +4903,23 @@ class ConfigManager:
                 "aiプロンプトdm", "aiプロンプト(dm)", "dmaiプロンプト", "dmプロンプト",
                 "aiプロンプトダイレクトメッセージ", "aiプロンプト(ダイレクトメッセージ)", "aiプロンプトメッセージ",
             ]
+            plan1_names = ["dm"]
+            plan2_names = ["dm設定"]
         elif is_quote:
             dedicated_names = [
                 "aiプロンプト引用リツイート", "aiプロンプト引用rt", "aiプロンプト引用",
                 "aiプロンプト(引用リツイート)", "aiプロンプト(引用rt)", "aiプロンプト(引用)",
                 "引用リツイートaiプロンプト", "引用rtプロンプト", "引用プロンプト",
             ]
+            plan1_names = ["引用リツイート", "引用rt"]
+            plan2_names = ["引用rt設定", "引用リツイート設定"]
         else:
             dedicated_names = [
                 "aiプロンプトリプライ", "aiプロンプト(リプライ)", "aiプロンプト返信",
                 "aiプロンプト(返信)", "リプライaiプロンプト", "リプライプロンプト",
             ]
+            plan1_names = ["リプライ", "リプ"]
+            plan2_names = ["リプライ設定", "リプ設定"]
         legacy_names = ["aiプロンプト", "aiプロンプト設定", "プロンプトai"]
 
         for path in paths:
@@ -3057,6 +4929,8 @@ class ConfigManager:
             try:
                 wb = self._safe_load_workbook(path, read_only=True)
                 ai_sheet = None
+                plan1_sheet = None
+                plan2_sheet = None
                 legacy_sheet = None
                 for sname in wb.sheetnames:
                     sc = (
@@ -3070,9 +4944,20 @@ class ConfigManager:
                     if sc in dedicated_names:
                         ai_sheet = wb[sname]
                         break
+                    if sc in plan1_names and plan1_sheet is None and _is_combined_action_sheet(wb[sname]):
+                        plan1_sheet = wb[sname]
+                    if sc in plan2_names and plan2_sheet is None:
+                        plan2_sheet = wb[sname]
                     if sc in legacy_names and legacy_sheet is None:
                         legacy_sheet = wb[sname]
-                if ai_sheet is None:
+                is_combined_settings_sheet = False
+                if ai_sheet is None and plan1_sheet is not None:
+                    ai_sheet = plan1_sheet
+                    is_combined_settings_sheet = True
+                elif ai_sheet is None and plan2_sheet is not None:
+                    ai_sheet = plan2_sheet
+                    is_combined_settings_sheet = True
+                elif ai_sheet is None:
                     ai_sheet = legacy_sheet
                 if ai_sheet is not None:
                     res = {
@@ -3096,31 +4981,38 @@ class ConfigManager:
                     }
 
                     def _norm_fixed_mode(v: str) -> str:
-                        sv = (v or "").strip().lower()
-                        if not sv or sv in ("off", "none", "false", "0", "なし", "無効", "不要", "使わない", "挿入しない"):
-                            return "off"
-                        if any(t in sv for t in ("ランダム", "乱数", "抽選", "random", "rand")):
-                            return "random"
-                        if any(t in sv for t in ("順番", "順", "ローテ", "sequential", "order", "on", "1", "true", "有効", "する")):
-                            return "sequential"
-                        return "off"
+                        return self._normalize_fixed_text_mode(v)
 
                     saw_post_row = False
+                    saw_fixed_mode_in_ai = False
                     post_format_parts = []
                     rows = list(ai_sheet.iter_rows(values_only=True))
+                    in_prompt_block = not is_combined_settings_sheet
                     for row in rows:
                         if not row:
                             continue
                         k_raw = str(row[0] or "").strip()
-                        if not k_raw:
+                        if is_combined_settings_sheet:
+                            if k_raw.startswith("【"):
+                                if "aiプロンプト" in k_raw.lower():
+                                    in_prompt_block = True
+                                    continue
+                                elif in_prompt_block:
+                                    break
+                                else:
+                                    continue
+                            if not in_prompt_block:
+                                continue
+                        if not k_raw or k_raw.startswith(("【", "※", "▼", "──")):
                             continue
                         k_clean = k_raw.replace(" ", "").replace("　", "").replace("_", "").lower()
-                        if k_clean in ["項目", "設定項目", "キー", "key", "item"]:
+                        if k_clean in ["項目", "設定項目", "プロンプト項目", "キー", "key", "item"]:
                             continue
                         val = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ""
                         is_legacy_auto = val.startswith(("（実行時に自動挿入", "(実行時に自動挿入"))
                         if any(m in k_clean for m in ["固定文章挿入", "固定文章モード", "固定文挿入", "固定文モード", "固定文章の挿入", "fixedtextmode"]):
                             res["fixed_text_mode"] = _norm_fixed_mode(val)
+                            saw_fixed_mode_in_ai = True
                         elif any(m in k_clean for m in ["固定文章", "固定文", "末尾固定", "追加固定", "fixedtext"]):
                             norm_ft = _norm_prompt_cell(val)
                             if norm_ft:
@@ -3167,6 +5059,12 @@ class ConfigManager:
                             res["post_format"] = "__AUTO__"
                         else:
                             res["post_format"] = ""
+                    # 新仕様（DM固定文章 / リプライ固定文章 / 引用リツイート固定文章 シート側）の固定文章設定・本文を優先反映
+                    ft_sheet_cfg = self._read_fixed_text_sheet_from_wb(wb, action_type=action_type)
+                    if ft_sheet_cfg.get("found_mode") or not saw_fixed_mode_in_ai:
+                        res["fixed_text_mode"] = ft_sheet_cfg.get("fixed_text_mode", res["fixed_text_mode"])
+                    if ft_sheet_cfg.get("fixed_texts"):
+                        res["fixed_texts"] = list(ft_sheet_cfg["fixed_texts"])
                     wb.close()
                     return res
 
@@ -3261,7 +5159,15 @@ class ConfigManager:
                     dest_url = tweet_url if tweet_url else f"https://x.com/{clean_name}"
                     source_label = f"自動抽出: {source_url}" + (f" (表示名: {display_name})" if display_name else "")
                     new_row = [f"@{clean_name}", dest_url, "", "未送信", "", source_label]
-                    sheet.append(new_row)
+                    last_data_row = 1
+                    scan_cols = max(6, min(sheet.max_column, 10))
+                    for r_chk in range(2, sheet.max_row + 1):
+                        if any(sheet.cell(row=r_chk, column=c_chk).value not in (None, "") for c_chk in range(1, scan_cols + 1)):
+                            last_data_row = r_chk
+                    write_row = last_data_row + 1
+                    for c_i, val_i in enumerate(new_row, start=1):
+                        sheet.cell(row=write_row, column=c_i, value=val_i)
+                    normalize_workbook_styles(wb, repair_buffer_rows=True)
                     wb.save(target_file)
 
                 wb.close()
@@ -3349,7 +5255,16 @@ class ConfigManager:
                 memo_str = " / ".join(memo_parts)
                 src_str = f"AI選別抽出: {source_label or datetime.now().strftime('%Y-%m-%d %H:%M')}"
 
-                sheet.append([f"@{clean_name}", dest_url, "", "未送信", memo_str, src_str])
+                new_vals = [f"@{clean_name}", dest_url, "", "未送信", memo_str, src_str]
+                last_data_row = 1
+                scan_cols = max(6, min(sheet.max_column, 10))
+                for r_chk in range(2, sheet.max_row + 1):
+                    if any(sheet.cell(row=r_chk, column=c_chk).value not in (None, "") for c_chk in range(1, scan_cols + 1)):
+                        last_data_row = r_chk
+                write_row = last_data_row + 1
+                for c_i, val_i in enumerate(new_vals, start=1):
+                    sheet.cell(row=write_row, column=c_i, value=val_i)
+                normalize_workbook_styles(wb, repair_buffer_rows=True)
                 wb.save(target_file)
                 wb.close()
                 return True, "ADDED"
@@ -3482,6 +5397,7 @@ class ConfigManager:
                             sheet.cell(row=row_idx, column=detail_col, value=detail)
                         break
 
+                normalize_workbook_styles(wb, repair_buffer_rows=True)
                 wb.save(target_file)
                 wb.close()
                 return
@@ -3539,6 +5455,185 @@ class ConfigManager:
             except Exception:
                 pass
         return default
+
+    def _find_sent_log_sheet_from_wb(self, wb):
+        """「送信ログ」シートを探索して返す（未存在時は None）"""
+        if wb is None:
+            return None
+        for cand in ("送信ログ", "送信履歴"):
+            if cand in wb.sheetnames:
+                return wb[cand]
+        for sname in wb.sheetnames:
+            sn = str(sname or "").replace(" ", "").replace("　", "").replace("_", "").lower()
+            if sn in ("送信ログ", "送信履歴", "sentlog", "sentlogs"):
+                return wb[sname]
+        return None
+
+    def ensure_sent_log_sheet(self, wb):
+        """「送信ログ」シートが無ければ作成し、ヘッダーと列幅を整備して返す"""
+        from openpyxl.styles import Font, PatternFill, Alignment
+        ws = self._find_sent_log_sheet_from_wb(wb)
+        headers = ["送信日時", "アクション種別", "送信先ID", "対象URL", "送信本文", "生成方式", "使用AI", "結果", "メモ"]
+        widths = [20, 18, 20, 38, 58, 14, 22, 14, 26]
+        if ws is None:
+            ws = wb.create_sheet(title="送信ログ")
+            for idx, (h, w) in enumerate(zip(headers, widths), start=1):
+                c = ws.cell(row=1, column=idx, value=h)
+                c.font = Font(name="Meiryo UI", size=10, bold=True, color="FFFFFF")
+                c.fill = PatternFill(start_color="1E3A8A", end_color="1E3A8A", fill_type="solid")
+                c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+                col_letter = openpyxl.utils.get_column_letter(idx)
+                ws.column_dimensions[col_letter].width = w
+            ws.row_dimensions[1].height = 24
+        return ws
+
+    def append_sent_log(
+        self,
+        target_path_override: str = None,
+        action_type: str = "",
+        target_id: str = "",
+        target_url: str = "",
+        sent_text: str = "",
+        gen_mode: str = "",
+        ai_label: str = "",
+        result: str = "SUCCESS",
+        memo: str = "",
+    ) -> bool:
+        """Excelの「送信ログ」シートへ1件送信ログを追記（ファイル開中PermissionError時は安全スキップ）"""
+        from openpyxl.styles import Font, Alignment
+        target_file = target_path_override or self.target_list_path
+        if not target_file or not os.path.exists(target_file):
+            return False
+
+        clean_target = normalize_screen_name(target_id or "") or str(target_id or "").strip().lstrip("@")
+        target_disp = f"@{clean_target}" if clean_target else ""
+        ts_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        row_vals = [
+            ts_str,
+            str(action_type or "").strip(),
+            target_disp,
+            str(target_url or "").strip(),
+            str(sent_text or "").strip(),
+            str(gen_mode or "").strip(),
+            str(ai_label or "").strip(),
+            str(result or "SUCCESS").strip(),
+            str(memo or "").strip(),
+        ]
+
+        wb = None
+        for attempt in range(3):
+            try:
+                wb = openpyxl.load_workbook(target_file)
+                ws = self.ensure_sent_log_sheet(wb)
+                last_row = 1
+                for r_idx in range(ws.max_row, 0, -1):
+                    if any(ws.cell(row=r_idx, column=c_i).value not in (None, "") for c_i in range(1, 10)):
+                        last_row = r_idx
+                        break
+                next_row = max(2, last_row + 1)
+                for c_idx, val in enumerate(row_vals, start=1):
+                    cell = ws.cell(row=next_row, column=c_idx, value=val)
+                    cell.font = Font(name="Meiryo UI", size=10, bold=(c_idx in (2, 3, 6, 8)), color="1E293B")
+                    cell.alignment = Alignment(horizontal=("center" if c_idx in (6, 8) else "left"), vertical="center", wrap_text=True)
+                ws.row_dimensions[next_row].height = 28 if "\n" not in row_vals[4] and len(row_vals[4]) <= 45 else 46
+                wb.save(target_file)
+                wb.close()
+                wb = None
+                return True
+            except PermissionError:
+                if wb is not None:
+                    try:
+                        wb.close()
+                    except Exception:
+                        pass
+                    wb = None
+                if attempt < 2:
+                    time.sleep(0.5)
+                continue
+            except Exception:
+                if wb is not None:
+                    try:
+                        wb.close()
+                    except Exception:
+                        pass
+                return False
+        return False
+
+    def load_recent_sent_texts_from_excel(
+        self,
+        target_path_override: str = None,
+        action_type: str = "",
+        limit: int = 20,
+    ) -> list[str]:
+        """Excel「送信ログ」シートから直近の送信本文（新しい順・重複除外）を取得"""
+        target_file = target_path_override or self.target_list_path
+        if not target_file or not os.path.exists(target_file):
+            return []
+
+        lim = max(1, int(limit or 20))
+        act_raw = str(action_type or "").strip().lower()
+        act_aliases: set[str] = set()
+        if act_raw:
+            if act_raw in ("dm",):
+                act_aliases = {"dm", "受信dm返信"}
+            elif act_raw in ("reply", "reply_ai", "リプライ"):
+                act_aliases = {"reply", "reply_ai", "リプライ", "受信リプ返信"}
+            elif act_raw in ("quote", "quote_ai", "引用rt", "引用リツイート"):
+                act_aliases = {"quote", "quote_ai", "引用rt", "引用リツイート"}
+            elif act_raw in ("incoming_dm", "受信dm返信"):
+                act_aliases = {"受信dm返信", "dm"}
+            elif act_raw in ("incoming_reply", "受信リプ返信"):
+                act_aliases = {"受信リプ返信", "リプライ", "reply"}
+            else:
+                act_aliases = {act_raw}
+
+        wb = None
+        try:
+            wb = self._safe_load_workbook(target_file, read_only=True)
+            ws = self._find_sent_log_sheet_from_wb(wb)
+            if ws is None:
+                wb.close()
+                return []
+            rows = list(ws.iter_rows(values_only=True))
+            wb.close()
+            wb = None
+            if len(rows) < 2:
+                return []
+
+            headers = [str(h or "").replace(" ", "").replace("　", "").lower() for h in rows[0]]
+            idx_act = next((i for i, h in enumerate(headers) if "アクション" in h or "種別" in h), 1)
+            idx_body = next((i for i, h in enumerate(headers) if "送信本文" in h or "本文" in h or "メッセージ" in h), 4)
+            idx_res = next((i for i, h in enumerate(headers) if "結果" in h or "ステータス" in h), 7)
+
+            collected: list[str] = []
+            seen: set[str] = set()
+            for r in reversed(rows[1:]):
+                if not r or len(r) <= idx_body:
+                    continue
+                body = str(r[idx_body] or "").strip()
+                if not body:
+                    continue
+                if len(r) > idx_res and r[idx_res] is not None:
+                    r_stat = str(r[idx_res] or "").strip().upper()
+                    if r_stat and any(bad in r_stat for bad in ("FAILED", "ERROR", "SKIP", "REJECTED")):
+                        continue
+                if act_aliases and len(r) > idx_act:
+                    row_act = str(r[idx_act] or "").strip().lower()
+                    if row_act and row_act not in act_aliases:
+                        continue
+                if body not in seen:
+                    seen.add(body)
+                    collected.append(body)
+                    if len(collected) >= lim:
+                        break
+            return collected
+        except Exception:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
+            return []
 
 
 # ==============================================================================
@@ -3822,7 +5917,8 @@ def _normalize_excel_paths_after_import(excel_path: str, base_dir: str, clean_id
                         if updated != cell.value:
                             cell.value = updated
                             changed += 1
-        if changed > 0:
+        did_style = normalize_workbook_styles(wb, repair_buffer_rows=True)
+        if changed > 0 or did_style:
             wb.save(excel_path)
         wb.close()
     except Exception:
@@ -4140,6 +6236,7 @@ def upsert_account_excel_row(
             ws.cell(row=1, column=c_idx, value=h)
             val = row_dict.get(h, clean_id if c_idx == 1 else "")
             ws.cell(row=2, column=c_idx, value="" if val is None else val)
+        normalize_workbook_styles(wb, repair_buffer_rows=True)
         wb.save(acc_path)
         wb.close()
         return "inserted"
@@ -4260,6 +6357,7 @@ def upsert_account_excel_row(
                     ws.cell(row=insert_row_idx, column=c_idx, value=str(account_id or clean_id))
             action_res = "inserted"
 
+        normalize_workbook_styles(wb, repair_buffer_rows=True)
         for save_try in range(4):
             try:
                 wb.save(acc_path)

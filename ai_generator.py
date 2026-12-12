@@ -997,6 +997,7 @@ class AIGenerator:
         profile_info: str = "",
         recent_posts: Optional[list[str]] = None,
         quoted_text: str = "",
+        recent_sent_messages: Optional[list[str]] = None,
     ) -> str:
         if isinstance(prompt_config, dict) and prompt_config.get("_raw_prompt_override"):
             return str(prompt_config.get("_raw_prompt_override") or "")
@@ -1023,6 +1024,28 @@ class AIGenerator:
                 recent_posts = list(prompt_config.get("_runtime_recent_posts") or [])
             if not quoted_text:
                 quoted_text = str(prompt_config.get("_runtime_quoted_text", "") or "").strip()
+            if recent_sent_messages is None and prompt_config.get("_runtime_recent_sent_messages") is not None:
+                recent_sent_messages = list(prompt_config.get("_runtime_recent_sent_messages") or [])
+
+        is_screening_cfg = bool(isinstance(prompt_config, dict) and prompt_config.get("_screening_mode"))
+        recent_sent_clean: list[str] = []
+        if not is_screening_cfg:
+            seen_rs = set()
+            for rs_item in (recent_sent_messages or []):
+                rs_s = re.sub(r"\s+", " ", str(rs_item or "")).strip()
+                if rs_s and rs_s not in seen_rs:
+                    seen_rs.add(rs_s)
+                    recent_sent_clean.append(rs_s[:200])
+                if len(recent_sent_clean) >= 12:
+                    break
+        sent_history_avoidance_block = ""
+        if recent_sent_clean:
+            hist_lines = "\n".join(f"- {s}" for s in recent_sent_clean)
+            sent_history_avoidance_block = (
+                "【直近の送信履歴（表現・切り口・語尾の重複回避指示）】\n"
+                "以下は直近で送信・投稿済みの文面履歴です。同じ書き出し・定型表現・構成・語尾の繰り返しは必ず避け、毎回異なる切り口と自然な言い回しで作成してください：\n"
+                f"{hist_lines}"
+            )
 
         raw_media_str = media_info.strip() if media_info else ""
         raw_profile_str = profile_info.strip() if profile_info else ""
@@ -1286,6 +1309,8 @@ class AIGenerator:
 
             if raw_sections:
                 formatted_sections = [f"{sec_idx}.【{sec_title}】\n{sec_body}" for sec_idx, (sec_title, sec_body) in enumerate(raw_sections, start=1)]
+                if sent_history_avoidance_block:
+                    formatted_sections.append(sent_history_avoidance_block)
                 return "\n\n\n\n".join(formatted_sections)
 
         has_custom = bool(custom_instruction and custom_instruction.strip())
@@ -1320,6 +1345,8 @@ class AIGenerator:
             f"4.【{selection_title}】\n{internal_selection_body}",
             f"5.【出力ルール】\n{output_target_line}\n・{forbidden_hdr_sample}等の見出し・挨拶・前置き・引用符（「」\"\")・文字数メモ・補足説明は一切出力しないでください。\n{length_rule}",
         ]
+        if sent_history_avoidance_block:
+            legacy_sections.append(sent_history_avoidance_block)
         return "\n\n\n\n".join(legacy_sections)
 
     @classmethod
@@ -1791,6 +1818,7 @@ class AIGenerator:
         output_ng_words: Optional[list[str]] = None,
         recent_posts: Optional[list[str]] = None,
         quoted_text: str = "",
+        recent_sent_messages: Optional[list[str]] = None,
     ) -> Tuple[bool, str, str]:
         """
         プライマリAI生成を実行し、生成不可/拒否応答時は同じAIへ最大3回まで再試行してからスキップする。
@@ -1807,7 +1835,7 @@ class AIGenerator:
                     pass
             print(msg)
 
-        eff_prompt_cfg = dict(prompt_config) if isinstance(prompt_config, dict) else ({} if (recent_posts or quoted_text or media_info or profile_info or author_id or my_account_id) else prompt_config)
+        eff_prompt_cfg = dict(prompt_config) if isinstance(prompt_config, dict) else ({} if (recent_posts or quoted_text or media_info or profile_info or author_id or my_account_id or recent_sent_messages) else prompt_config)
         if isinstance(eff_prompt_cfg, dict):
             eff_prompt_cfg["_runtime_media_info"] = media_info or eff_prompt_cfg.get("_runtime_media_info", "")
             eff_prompt_cfg["_runtime_profile_info"] = profile_info or eff_prompt_cfg.get("_runtime_profile_info", "")
@@ -1817,6 +1845,8 @@ class AIGenerator:
                 eff_prompt_cfg["_runtime_recent_posts"] = [str(p or "").strip() for p in recent_posts if str(p or "").strip()]
             if quoted_text:
                 eff_prompt_cfg["_runtime_quoted_text"] = quoted_text
+            if recent_sent_messages is not None:
+                eff_prompt_cfg["_runtime_recent_sent_messages"] = [str(m or "").strip() for m in recent_sent_messages if str(m or "").strip()]
             if "_resolved_post_format" not in eff_prompt_cfg:
                 raw_pf = str(eff_prompt_cfg.get("post_format", "__AUTO__") if "post_format" in eff_prompt_cfg else "__AUTO__").strip()
                 eff_prompt_cfg["_resolved_post_format"] = cls._resolve_post_format_pattern(raw_pf)
@@ -1844,6 +1874,7 @@ class AIGenerator:
             profile_info=profile_info,
             recent_posts=recent_posts,
             quoted_text=quoted_text,
+            recent_sent_messages=recent_sent_messages,
         )
         est_prompt_tok = cls.estimate_tokens(preview_prompt)
         if not is_screening:
@@ -3310,8 +3341,30 @@ class AIDedicatedWindowManager:
     def close_ai_window(cls):
         """AI専用ウィンドウを安全に閉じる（プロファイル・ログイン状態保存）"""
         st = cls._get_state()
+        st.closing = True
         try:
+            if st.ai_page is not None:
+                try:
+                    st.ai_page.unroute_all(behavior="ignoreErrors")
+                except Exception:
+                    pass
             if st.ai_context is not None:
+                try:
+                    st.ai_context.unroute_all(behavior="ignoreErrors")
+                except Exception:
+                    pass
+                try:
+                    for ap in list(st.ai_context.pages or ()):
+                        try:
+                            ap.unroute_all(behavior="ignoreErrors")
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+                try:
+                    time.sleep(0.1)
+                except Exception:
+                    pass
                 st.ai_context.close()
         except Exception:
             pass
@@ -3321,6 +3374,7 @@ class AIDedicatedWindowManager:
         except Exception:
             pass
         finally:
+            st.closing = False
             st.ai_page = None
             st.ai_context = None
             st.playwright_ref = None

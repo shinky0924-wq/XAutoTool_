@@ -190,7 +190,7 @@ def save_account_passcode(base_dir: str, account_id: str, passcode: str) -> bool
         return False
 
 def update_excel_passcode(base_dir: str, account_id: str, passcode: str) -> bool:
-    """アカウント名.xlsx (<account_id>.xlsx) の「動作設定」シート【全体動作パラメータ】へDMパスコードを保存"""
+    """アカウント名.xlsx (<account_id>.xlsx) の動作設定シート（「動作設定DM/リプライ/引用リツイート」または旧「動作設定」）へDMパスコードを保存"""
     if not account_id or not passcode:
         return False
     clean_acc = normalize_screen_name(account_id) or str(account_id).strip().lstrip("@")
@@ -218,31 +218,59 @@ def update_excel_passcode(base_dir: str, account_id: str, passcode: str) -> bool
         try:
             import openpyxl
             wb = openpyxl.load_workbook(excel_path)
-            op_sheet = None
-            for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
+            target_sheets = []
+            for sname in ["DM", "DM_設定", "DM設定"]:
                 if sname in wb.sheetnames:
-                    op_sheet = wb[sname]
+                    cand_ws = wb[sname]
+                    if sname == "DM":
+                        is_comb = False
+                        for r_i in range(1, min(cand_ws.max_row + 1, 25)):
+                            c0 = str(cand_ws.cell(row=r_i, column=1).value or "").strip()
+                            if c0.startswith(("【動作パラメータ", "▼")) or "命令実行" in c0 or "DMパスコード" in c0:
+                                is_comb = True
+                                break
+                        if not is_comb:
+                            continue
+                    target_sheets.append(cand_ws)
                     break
-            if op_sheet is not None:
-                found_row = None
-                action_header_row = None
-                for row_idx in range(1, op_sheet.max_row + 1):
-                    col0 = str(op_sheet.cell(row=row_idx, column=1).value or "").strip()
-                    col0_clean = col0.replace(" ", "").replace("　", "").replace("_", "").lower()
-                    if any(k in col0_clean for k in ["dmパスコード", "パスコード", "暗号化パスコード", "暗号化キー", "dmpin", "passcode"]):
-                        found_row = row_idx
+            if not target_sheets:
+                target_sheets = [
+                    wb[sname]
+                    for sname in ["動作設定DM", "動作設定リプライ", "動作設定引用リツイート"]
+                    if sname in wb.sheetnames
+                ]
+            if not target_sheets:
+                for sname in ["動作設定", "設定", "アクション設定", "基本設定"]:
+                    if sname in wb.sheetnames:
+                        target_sheets.append(wb[sname])
                         break
-                    if "【アクション別" in col0 and action_header_row is None:
-                        action_header_row = row_idx
-                if found_row is not None:
-                    op_sheet.cell(row=found_row, column=2).value = str(passcode)
-                else:
-                    insert_at = action_header_row if action_header_row and action_header_row > 2 else (op_sheet.max_row + 1)
-                    if action_header_row and action_header_row > 2:
-                        op_sheet.insert_rows(insert_at)
-                    op_sheet.cell(row=insert_at, column=1).value = "DMパスコード(不要時は空欄)"
-                    op_sheet.cell(row=insert_at, column=2).value = str(passcode)
-                    op_sheet.cell(row=insert_at, column=3).value = "暗号化DM・PIN自動入力用パスコード（数字4桁等・不要時は空欄）"
+
+            if target_sheets:
+                for op_sheet in target_sheets:
+                    found_row = None
+                    action_header_row = None
+                    for row_idx in range(1, op_sheet.max_row + 1):
+                        col0 = str(op_sheet.cell(row=row_idx, column=1).value or "").strip()
+                        col0_clean = col0.replace(" ", "").replace("　", "").replace("_", "").lower()
+                        if any(k in col0_clean for k in ["dmパスコード", "パスコード", "暗号化パスコード", "暗号化キー", "dmpin", "passcode"]):
+                            found_row = row_idx
+                            break
+                        if ("【アクション別" in col0 or "【実行後" in col0) and action_header_row is None:
+                            action_header_row = row_idx
+                    if found_row is not None:
+                        op_sheet.cell(row=found_row, column=2).value = str(passcode)
+                    else:
+                        insert_at = action_header_row if action_header_row and action_header_row > 2 else (op_sheet.max_row + 1)
+                        if action_header_row and action_header_row > 2:
+                            op_sheet.insert_rows(insert_at)
+                        op_sheet.cell(row=insert_at, column=1).value = "DMパスコード(不要時は空欄)"
+                        op_sheet.cell(row=insert_at, column=2).value = str(passcode)
+                        op_sheet.cell(row=insert_at, column=3).value = "暗号化DM・PIN自動入力用パスコード（数字4桁等・不要時は空欄）"
+                try:
+                    from config_manager import normalize_workbook_styles
+                    normalize_workbook_styles(wb, repair_buffer_rows=True)
+                except Exception:
+                    pass
                 wb.save(excel_path)
                 wb.close()
                 return True
@@ -345,11 +373,16 @@ class DatabaseManager:
                         account_id_used TEXT,
                         action_type TEXT NOT NULL,
                         status TEXT NOT NULL,
+                        source_type TEXT DEFAULT 'fixed',
                         snippet TEXT,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         UNIQUE(target_key)
                     )
                 """)
+                cursor.execute(f"PRAGMA table_info({table_name})")
+                existing_cols = {c[1] for c in cursor.fetchall()}
+                if "source_type" not in existing_cols:
+                    cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN source_type TEXT DEFAULT 'fixed'")
                 cursor.execute(f"""
                     CREATE INDEX IF NOT EXISTS idx_{table_name}_key
                     ON {table_name}(target_key)
@@ -473,6 +506,38 @@ class DatabaseManager:
                 ON recent_sent_texts(account_id, action_type, id DESC)
             """)
 
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS incoming_dm_replies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_key TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    partner_screen_name TEXT DEFAULT '',
+                    convo_url TEXT DEFAULT '',
+                    last_incoming_text TEXT DEFAULT '',
+                    reply_text TEXT DEFAULT '',
+                    source_type TEXT DEFAULT 'fixed',
+                    status TEXT NOT NULL DEFAULT 'SUCCESS',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS incoming_mention_replies (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    target_key TEXT NOT NULL COLLATE NOCASE UNIQUE,
+                    tweet_id TEXT DEFAULT '',
+                    target_screen_name TEXT DEFAULT '',
+                    target_url TEXT DEFAULT '',
+                    incoming_text TEXT DEFAULT '',
+                    reply_text TEXT DEFAULT '',
+                    source_type TEXT DEFAULT 'fixed',
+                    status TEXT NOT NULL DEFAULT 'SUCCESS',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_incoming_mention_tid
+                ON incoming_mention_replies(tweet_id)
+            """)
+
             conn.commit()
 
     def is_user_unavailable(self, target_screen_name: str) -> bool:
@@ -560,7 +625,7 @@ class DatabaseManager:
                 """, (tweet_id, norm_url.lower(), *self.SUCCESS_STATUSES))
                 return cursor.fetchone() is not None
 
-    def record_sent(self, target_screen_name: str, account_id: str, action_type: str, status: str, snippet: str = "", target_url: str = ""):
+    def record_sent(self, target_screen_name: str, account_id: str, action_type: str, status: str, snippet: str = "", target_url: str = "", source_type: str = ""):
         """送信・実行履歴をアクション別テーブルに登録（重複時は上書き更新）"""
         act = normalize_action_type(action_type)
         table_name = self.ACTION_TABLE_MAP.get(act)
@@ -589,22 +654,27 @@ class DatabaseManager:
                 stored_url = f"https://x.com/{clean_name}"
                 stored_tid = ""
 
+        src_val = str(source_type or "").strip().lower()
+        if src_val not in ("ai", "fixed"):
+            src_val = "fixed"
+
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(f"""
                 INSERT INTO {table_name}
-                (target_key, target_screen_name, target_url, tweet_id, account_id_used, action_type, status, snippet, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))
+                (target_key, target_screen_name, target_url, tweet_id, account_id_used, action_type, status, source_type, snippet, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))
                 ON CONFLICT(target_key)
                 DO UPDATE SET
                     target_screen_name = excluded.target_screen_name,
                     target_url = excluded.target_url,
                     tweet_id = excluded.tweet_id,
                     status = excluded.status,
+                    source_type = excluded.source_type,
                     account_id_used = excluded.account_id_used,
                     snippet = excluded.snippet,
                     created_at = datetime('now', 'localtime')
-            """, (target_key, clean_name, stored_url, stored_tid, account_id, act, status, snippet))
+            """, (target_key, clean_name, stored_url, stored_tid, account_id, act, status, src_val, snippet))
 
             st_upper = str(status or "").upper()
             snip_str = str(snippet or "")
@@ -661,6 +731,160 @@ class DatabaseManager:
                 LIMIT ?
             """, (acc_key, act, lim))
             return [str(row[0]).strip() for row in cursor.fetchall() if row and str(row[0] or "").strip()]
+
+    def get_today_sent_count(self, account_id: str, action_type: str, source_type: str = "") -> int:
+        """本日の成功送信数を取得（source_type='fixed'|'ai' 指定時は該当種別のみカウント）"""
+        act = normalize_action_type(action_type)
+        table_name = self.ACTION_TABLE_MAP.get(act)
+        if not table_name:
+            return 0
+        placeholders = ",".join("?" for _ in self.SUCCESS_STATUSES)
+        clean_acc = (normalize_screen_name(account_id) or str(account_id or "").strip().lstrip("@")).lower()
+        src = str(source_type or "").strip().lower()
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            sql = f"""
+                SELECT COUNT(*) FROM {table_name}
+                WHERE substr(COALESCE(created_at, ''), 1, 10) = date('now', 'localtime')
+                  AND status IN ({placeholders})
+            """
+            params = list(self.SUCCESS_STATUSES)
+            if clean_acc:
+                sql += " AND (COALESCE(account_id_used, '') = '' OR LTRIM(LOWER(account_id_used), '@') = ?)"
+                params.append(clean_acc)
+            if src in ("fixed", "ai"):
+                sql += " AND LOWER(COALESCE(source_type, 'fixed')) = ?"
+                params.append(src)
+            cursor.execute(sql, params)
+            row = cursor.fetchone()
+            return int(row[0] or 0) if row else 0
+
+    def has_replied_incoming_dm(self, convo_key: str) -> bool:
+        """受信DM自動返信で既に同じメッセージ/会話状態に返信済みか確認"""
+        key = str(convo_key or "").strip().lower()
+        if not key:
+            return False
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT 1 FROM incoming_dm_replies WHERE LOWER(conversation_key) = ? LIMIT 1",
+                (key,),
+            )
+            return cursor.fetchone() is not None
+
+    def record_incoming_dm_reply(
+        self,
+        convo_key: str,
+        partner_screen_name: str = "",
+        convo_url: str = "",
+        incoming_text: str = "",
+        reply_text: str = "",
+        source_type: str = "fixed",
+        status: str = "SUCCESS",
+    ):
+        """受信DMへの自動返信履歴を記録"""
+        key = str(convo_key or "").strip().lower()
+        if not key:
+            return
+        src = str(source_type or "fixed").strip().lower()
+        if src not in ("fixed", "ai"):
+            src = "fixed"
+        clean_partner = normalize_screen_name(partner_screen_name) or str(partner_screen_name or "").strip().lstrip("@")
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO incoming_dm_replies
+                (conversation_key, partner_screen_name, convo_url, last_incoming_text, reply_text, source_type, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))
+                ON CONFLICT(conversation_key)
+                DO UPDATE SET
+                    partner_screen_name = excluded.partner_screen_name,
+                    convo_url = excluded.convo_url,
+                    last_incoming_text = excluded.last_incoming_text,
+                    reply_text = excluded.reply_text,
+                    source_type = excluded.source_type,
+                    status = excluded.status,
+                    created_at = datetime('now', 'localtime')
+            """, (key, clean_partner, str(convo_url or "").strip(), str(incoming_text or "")[:500], str(reply_text or "")[:500], src, str(status or "SUCCESS")))
+            conn.commit()
+
+    def has_replied_incoming_mention(self, target_url: str = "", tweet_id: str = "") -> bool:
+        """受信リプ自動返信で既に該当メンションポストへ返信済みか確認"""
+        norm_url, tid = normalize_tweet_url_and_id(target_url)
+        eff_tid = str(tweet_id or tid or "").strip()
+        if not norm_url and not eff_tid:
+            return False
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            if eff_tid and norm_url:
+                cursor.execute(
+                    "SELECT 1 FROM incoming_mention_replies WHERE tweet_id = ? OR LOWER(target_key) = ? LIMIT 1",
+                    (eff_tid, norm_url.lower()),
+                )
+            elif eff_tid:
+                cursor.execute("SELECT 1 FROM incoming_mention_replies WHERE tweet_id = ? LIMIT 1", (eff_tid,))
+            else:
+                cursor.execute("SELECT 1 FROM incoming_mention_replies WHERE LOWER(target_key) = ? LIMIT 1", (norm_url.lower(),))
+            return cursor.fetchone() is not None
+
+    def record_incoming_mention_reply(
+        self,
+        target_url: str = "",
+        tweet_id: str = "",
+        target_screen_name: str = "",
+        incoming_text: str = "",
+        reply_text: str = "",
+        source_type: str = "fixed",
+        status: str = "SUCCESS",
+    ):
+        """受信リプ（メンション）への自動返信履歴を記録"""
+        norm_url, tid = normalize_tweet_url_and_id(target_url)
+        eff_tid = str(tweet_id or tid or "").strip()
+        t_key = (norm_url or f"mention:{eff_tid}").strip().lower()
+        if not t_key or t_key == "mention:":
+            return
+        src = str(source_type or "fixed").strip().lower()
+        if src not in ("fixed", "ai"):
+            src = "fixed"
+        clean_target = normalize_screen_name(target_screen_name) or str(target_screen_name or "").strip().lstrip("@")
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO incoming_mention_replies
+                (target_key, tweet_id, target_screen_name, target_url, incoming_text, reply_text, source_type, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))
+                ON CONFLICT(target_key)
+                DO UPDATE SET
+                    tweet_id = excluded.tweet_id,
+                    target_screen_name = excluded.target_screen_name,
+                    target_url = excluded.target_url,
+                    incoming_text = excluded.incoming_text,
+                    reply_text = excluded.reply_text,
+                    source_type = excluded.source_type,
+                    status = excluded.status,
+                    created_at = datetime('now', 'localtime')
+            """, (t_key, eff_tid, clean_target, norm_url or str(target_url or ""), str(incoming_text or "")[:500], str(reply_text or "")[:500], src, str(status or "SUCCESS")))
+            conn.commit()
+
+    def get_today_incoming_reply_count(self, kind: str, source_type: str = "") -> int:
+        """受信DM返信 / 受信リプ返信の本日の送信成功件数を取得"""
+        tbl = "incoming_dm_replies" if str(kind or "").strip().lower() == "dm" else "incoming_mention_replies"
+        placeholders = ",".join("?" for _ in self.SUCCESS_STATUSES)
+        src = str(source_type or "").strip().lower()
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            sql = f"""
+                SELECT COUNT(*) FROM {tbl}
+                WHERE substr(COALESCE(created_at, ''), 1, 10) = date('now', 'localtime')
+                  AND status IN ({placeholders})
+            """
+            params = list(self.SUCCESS_STATUSES)
+            if src in ("fixed", "ai"):
+                sql += " AND LOWER(COALESCE(source_type, 'fixed')) = ?"
+                params.append(src)
+            cursor.execute(sql, params)
+            row = cursor.fetchone()
+            return int(row[0] or 0) if row else 0
 
     def fetch_history(self, action_filter: str = "ALL", limit: int = 300) -> list[dict]:
         """GUI・管理用に履歴レコード一覧を取得（アクション絞込対応）"""
@@ -802,6 +1026,67 @@ class DatabaseManager:
                 return cnt
         except Exception:
             return 0
+
+    def clear_url_reply_hop_state(self) -> int:
+        """URLリスト(リプライ)の親ホップ/キュー状態キャッシュを削除して最新Excel基準で再探索させる"""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM db_meta WHERE key LIKE 'url_reply_hop_state_%'")
+                cnt = cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0
+                conn.commit()
+                return cnt
+        except Exception:
+            return 0
+
+    def prune_cursor_meta_against_excel(
+        self,
+        keywords_by_kind: dict = None,
+        reply_urls_by_kind: dict = None,
+        follow_urls_by_kind: dict = None,
+    ) -> int:
+        """
+        Excel側から削除・切り抜き・移動された検索キーワードやURLをDB履歴/直近使用記録から即時除去する。
+        最新のExcelに存在する候補のみを残す。
+        """
+        removed = 0
+
+        def _norm(val: str) -> str:
+            return str(val or "").strip().rstrip("/").lower()
+
+        def _prune_pair(kind: str, valid_raw: list[str], meta_prefix: str, hist_prefix: str):
+            nonlocal removed
+            valid_set = {_norm(v) for v in (valid_raw or []) if _norm(v)}
+            m_key = f"{meta_prefix}_{kind}"
+            h_key = f"{hist_prefix}_{kind}"
+
+            cur_last = self.get_meta(m_key, "")
+            if cur_last and _norm(cur_last) not in valid_set:
+                self.set_meta(m_key, "")
+                removed += 1
+
+            cur_hist = self.get_meta_history_list(h_key)
+            if cur_hist:
+                kept = [x for x in cur_hist if _norm(x) in valid_set]
+                if len(kept) != len(cur_hist):
+                    removed += (len(cur_hist) - len(kept))
+                    self.set_meta_json(h_key, kept)
+
+        try:
+            for k in ("dm", "reply", "quote", "default"):
+                if isinstance(keywords_by_kind, dict) and k in keywords_by_kind:
+                    kw_vals = [
+                        str(item.get("keyword") or "").strip() if isinstance(item, dict) else str(item or "").strip()
+                        for item in (keywords_by_kind.get(k) or [])
+                    ]
+                    _prune_pair(k, kw_vals, "last_used_search_keyword", "history_search_keyword")
+                if isinstance(reply_urls_by_kind, dict) and k in reply_urls_by_kind:
+                    _prune_pair(k, list(reply_urls_by_kind.get(k) or []), "last_used_reply_url", "history_reply_url")
+                if isinstance(follow_urls_by_kind, dict) and k in follow_urls_by_kind:
+                    _prune_pair(k, list(follow_urls_by_kind.get(k) or []), "last_used_follow_url", "history_follow_url")
+        except Exception:
+            pass
+        return removed
 
     @staticmethod
     def list_account_dbs(base_dir: str) -> list[str]:
@@ -1472,6 +1757,87 @@ class AccountHealthManager:
             if cleared > 0:
                 self._write_all_unlocked(data)
             return cleared
+
+    def get_shadowban_state(
+        self,
+        account_id: str,
+        cooldown_days_override: float = None,
+        now_ts: float = None,
+    ) -> tuple[bool, dict]:
+        """
+        指定アカウントが現在シャドウバン検知後の指定日数放置クールダウン中かを返す。
+        cooldown_days_override が指定された場合、検知日時 + 指定日数 で期限を動的に再計算する。
+        戻り値: (is_in_cooldown, info_dict)
+        """
+        key = self._normalize_key(account_id)
+        if not key:
+            return False, {}
+        now = time.time() if now_ts is None else float(now_ts)
+        with self._lock:
+            data = self._read_all_unlocked()
+            info = dict(data.get(key) or {})
+            if not info.get("shadowban_active"):
+                return False, info
+            det_ts = float(info.get("shadowban_detected_at") or 0.0)
+            if cooldown_days_override is not None and det_ts > 0.0:
+                days = max(0.0, float(cooldown_days_override))
+                eff_until = det_ts + days * 86400.0 if days > 0.0 else 0.0
+            else:
+                eff_until = float(info.get("shadowban_cooldown_until") or 0.0)
+            info["effective_until"] = eff_until
+            info["remaining_sec"] = max(0.0, eff_until - now)
+            return (eff_until > now), info
+
+    def set_shadowban_cooldown(
+        self,
+        account_id: str,
+        cooldown_days: float = 7.0,
+        detected_summary: str = "",
+        appeal_posted: bool = False,
+        deleted_count: int = 0,
+    ) -> dict:
+        """シャドウバン検知日時・指定放置日数・削除件数・復旧要請ポスト実施状況を永続保存"""
+        key = self._normalize_key(account_id)
+        if not key:
+            return {}
+        now = time.time()
+        days = max(0.0, float(cooldown_days))
+        until_ts = (now + days * 86400.0) if days > 0.0 else 0.0
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock:
+            data = self._read_all_unlocked()
+            info = dict(data.get(key) or {})
+            info["account_id"] = normalize_screen_name(account_id) or key
+            info["shadowban_active"] = True
+            info["shadowban_detected_at"] = now
+            info["shadowban_detected_at_str"] = now_str
+            info["shadowban_cooldown_days"] = days
+            info["shadowban_cooldown_until"] = until_ts
+            info["shadowban_details"] = str(detected_summary or "シャドウバン検知")[:300]
+            info["shadowban_deleted_count"] = int(deleted_count or 0)
+            if appeal_posted:
+                info["shadowban_appeal_posted_at"] = now_str
+            data[key] = info
+            self._write_all_unlocked(data)
+            return dict(info)
+
+    def clear_shadowban_state(self, account_id: str) -> bool:
+        """再チェックでシャドウバン解除が確認された場合にシャドウバン状態を解除"""
+        key = self._normalize_key(account_id)
+        if not key:
+            return False
+        with self._lock:
+            data = self._read_all_unlocked()
+            info = dict(data.get(key) or {})
+            if not info.get("shadowban_active") and not info.get("shadowban_cooldown_until"):
+                return False
+            info["shadowban_active"] = False
+            info["shadowban_detected_at"] = 0.0
+            info["shadowban_cooldown_until"] = 0.0
+            info["shadowban_details"] = ""
+            info["shadowban_cleared_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            data[key] = info
+            return self._write_all_unlocked(data)
 
 
 _RUNTIME_STATE_LOCK = threading.Lock()

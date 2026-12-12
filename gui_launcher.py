@@ -1577,7 +1577,7 @@ class AppLauncherGUI:
 
         ft_panel = tk.LabelFrame(
             frame_msg,
-            text=" 📌 AI出力後の固定文章挿入（ボタンで選択 → 即Excel保存） ",
+            text=" 📌 固定文章モード設定（AI生成ON時は末尾結合 / OFF時は固定文章シートから引用 → 即Excel保存） ",
             font=("Meiryo", 8, "bold"),
             padx=8,
             pady=6,
@@ -1767,6 +1767,11 @@ class AppLauncherGUI:
         if not openpyxl:
             self.log("⚠️ openpyxl がインストールされていません。「初回セットアップ実行」を行ってください。")
             return
+
+        try:
+            self.config_mgr.repair_all_excel_styles_if_needed()
+        except Exception:
+            pass
 
         acc_path = os.path.join(self.base_dir, "アカウント情報.xlsx")
         name_path = os.path.join(self.base_dir, "アカウント名.xlsx")
@@ -2009,96 +2014,137 @@ class AppLauncherGUI:
             try:
                 wb = openpyxl.load_workbook(name_path, data_only=True)
 
-                # 検索キーワード (命令別シート優先、無ければ旧共通シート)
-                has_split_kw = any(
-                    f"{prefix}{sfx}" in wb.sheetnames
-                    for prefix in ("検索_", "検索キーワード_")
-                    for sfx in ("DM", "リプライ", "リプ", "引用RT", "引用リツイート")
+                unified_groups = [
+                    ("DM", ["DM", "DM_リスト", "DMリスト"]),
+                    ("リプライ", ["リプライ", "リプ", "リプライ_リスト", "リプライリスト", "リプ_リスト", "リプリスト"]),
+                    ("引用RT", ["引用リツイート", "引用RT", "引用RT_リスト", "引用RTリスト", "引用リツイート_リスト", "引用リツイートリスト"]),
+                ]
+                has_plan2_lists = any(
+                    sn in wb.sheetnames and self.config_mgr._is_plan1_or_plan2_list_sheet(wb[sn])
+                    for _, cands in unified_groups
+                    for sn in cands
                 )
-                if has_split_kw:
-                    for cmd_lbl, sname_cands in [
-                        ("DM", ["検索_DM", "検索キーワード_DM"]),
-                        ("リプライ", ["検索_リプライ", "検索_リプ", "検索キーワード_リプライ"]),
-                        ("引用RT", ["検索_引用RT", "検索_引用リツイート", "検索キーワード_引用RT", "検索キーワード_引用リツイート"]),
-                    ]:
-                        for sname in sname_cands:
-                            if sname in wb.sheetnames:
-                                for r in wb[sname].iter_rows(min_row=2, values_only=True):
-                                    if r and r[0]:
-                                        self.keywords_data.append({"cmd": cmd_lbl, "keyword": str(r[0]), "type": str(r[1]) if len(r) > 1 and r[1] else "最新"})
-                                break
-                elif "検索キーワード" in wb.sheetnames:
-                    for r in wb["検索キーワード"].iter_rows(min_row=2, values_only=True):
-                        if r and r[0]:
-                            self.keywords_data.append({"cmd": "共通", "keyword": str(r[0]), "type": str(r[1]) if len(r) > 1 and r[1] else "最新"})
+                if has_plan2_lists:
+                    for cmd_lbl, p2_cands in unified_groups:
+                        hit_s = next(
+                            (
+                                wb[sn]
+                                for sn in p2_cands
+                                if sn in wb.sheetnames and self.config_mgr._is_plan1_or_plan2_list_sheet(wb[sn])
+                            ),
+                            None,
+                        )
+                        if hit_s is None:
+                            continue
+                        hdr_idx, cols, raw_rows = self.config_mgr._detect_plan2_list_sheet_columns(hit_s)
+                        start_i = (hdr_idx + 1) if hdr_idx >= 0 else 4
+                        kw_col = cols["kw"] if cols["kw"] is not None else 0
+                        kt_col = cols["kw_type"] if cols["kw_type"] is not None else 1
+                        rep_col = cols["reply_url"] if cols["reply_url"] is not None else 2
+                        fol_col = cols["follow_url"] if cols["follow_url"] is not None else 3
+                        note_col = cols["note"] if cols["note"] is not None else 6
+                        for row in raw_rows[start_i:]:
+                            if not row:
+                                continue
+                            note_s = str(row[note_col]).strip() if len(row) > note_col and row[note_col] else ""
+                            if len(row) > kw_col and row[kw_col]:
+                                kw_s = str(row[kw_col]).strip()
+                                if kw_s and not kw_s.startswith(("【", "※")) and kw_s not in ("検索キーワード", "キーワード"):
+                                    kt_s = str(row[kt_col]).strip() if len(row) > kt_col and row[kt_col] else "最新"
+                                    self.keywords_data.append({"cmd": cmd_lbl, "keyword": kw_s, "type": kt_s})
+                            if len(row) > rep_col and row[rep_col]:
+                                rurl_s = str(row[rep_col]).strip()
+                                if rurl_s and not rurl_s.startswith(("【", "※")) and rurl_s not in ("リプURL", "リプライURL"):
+                                    self.reply_urls_data.append({"cmd": cmd_lbl, "url": rurl_s, "note": note_s})
+                            if len(row) > fol_col and row[fol_col]:
+                                furl_s = str(row[fol_col]).strip()
+                                if furl_s and not furl_s.startswith(("【", "※")) and furl_s not in ("フォローURL",):
+                                    self.follow_urls_data.append({"cmd": cmd_lbl, "url": furl_s, "note": note_s})
+                else:
+                    # 検索キーワード (命令別シート優先、無ければ旧共通シート)
+                    has_split_kw = any(
+                        f"{prefix}{sfx}" in wb.sheetnames
+                        for prefix in ("検索_", "検索キーワード_")
+                        for sfx in ("DM", "リプライ", "リプ", "引用RT", "引用リツイート")
+                    )
+                    if has_split_kw:
+                        for cmd_lbl, sname_cands in [
+                            ("DM", ["検索_DM", "検索キーワード_DM"]),
+                            ("リプライ", ["検索_リプライ", "検索_リプ", "検索キーワード_リプライ"]),
+                            ("引用RT", ["検索_引用RT", "検索_引用リツイート", "検索キーワード_引用RT", "検索キーワード_引用リツイート"]),
+                        ]:
+                            for sname in sname_cands:
+                                if sname in wb.sheetnames:
+                                    for r in wb[sname].iter_rows(min_row=2, values_only=True):
+                                        if r and r[0]:
+                                            self.keywords_data.append({"cmd": cmd_lbl, "keyword": str(r[0]), "type": str(r[1]) if len(r) > 1 and r[1] else "最新"})
+                                    break
+                    elif "検索キーワード" in wb.sheetnames:
+                        for r in wb["検索キーワード"].iter_rows(min_row=2, values_only=True):
+                            if r and r[0]:
+                                self.keywords_data.append({"cmd": "共通", "keyword": str(r[0]), "type": str(r[1]) if len(r) > 1 and r[1] else "最新"})
 
-                # URLリスト_リプライ (命令別シート優先、無ければ旧共通シート)
-                has_split_rep = any(
-                    f"{prefix}{sfx}" in wb.sheetnames
-                    for prefix in ("リプURL_", "リプライURL_", "URLリスト_リプライ_")
-                    for sfx in ("DM", "リプライ", "リプ", "引用RT", "引用リツイート")
-                )
-                if has_split_rep:
-                    for cmd_lbl, sname_cands in [
-                        ("DM", ["リプURL_DM", "リプライURL_DM", "URLリスト_リプライ_DM"]),
-                        ("リプライ", ["リプURL_リプライ", "リプURL_リプ", "リプライURL_リプライ", "URLリスト_リプライ_リプライ"]),
-                        ("引用RT", ["リプURL_引用RT", "リプURL_引用リツイート", "リプライURL_引用RT", "URLリスト_リプライ_引用RT", "URLリスト_リプライ_引用リツイート"]),
-                    ]:
-                        for sname in sname_cands:
-                            if sname in wb.sheetnames:
-                                for r in wb[sname].iter_rows(min_row=2, values_only=True):
-                                    if r and r[0]:
-                                        self.reply_urls_data.append({"cmd": cmd_lbl, "url": str(r[0]), "note": str(r[1]) if len(r) > 1 and r[1] else ""})
-                                break
-                elif "URLリスト_リプライ" in wb.sheetnames:
-                    for r in wb["URLリスト_リプライ"].iter_rows(min_row=2, values_only=True):
-                        if r and r[0]:
-                            self.reply_urls_data.append({"cmd": "共通", "url": str(r[0]), "note": str(r[1]) if len(r) > 1 and r[1] else ""})
+                    # URLリスト_リプライ (命令別シート優先、無ければ旧共通シート)
+                    has_split_rep = any(
+                        f"{prefix}{sfx}" in wb.sheetnames
+                        for prefix in ("リプURL_", "リプライURL_", "URLリスト_リプライ_")
+                        for sfx in ("DM", "リプライ", "リプ", "引用RT", "引用リツイート")
+                    )
+                    if has_split_rep:
+                        for cmd_lbl, sname_cands in [
+                            ("DM", ["リプURL_DM", "リプライURL_DM", "URLリスト_リプライ_DM"]),
+                            ("リプライ", ["リプURL_リプライ", "リプURL_リプ", "リプライURL_リプライ", "URLリスト_リプライ_リプライ"]),
+                            ("引用RT", ["リプURL_引用RT", "リプURL_引用リツイート", "リプライURL_引用RT", "URLリスト_リプライ_引用RT", "URLリスト_リプライ_引用リツイート"]),
+                        ]:
+                            for sname in sname_cands:
+                                if sname in wb.sheetnames:
+                                    for r in wb[sname].iter_rows(min_row=2, values_only=True):
+                                        if r and r[0]:
+                                            self.reply_urls_data.append({"cmd": cmd_lbl, "url": str(r[0]), "note": str(r[1]) if len(r) > 1 and r[1] else ""})
+                                    break
+                    elif "URLリスト_リプライ" in wb.sheetnames:
+                        for r in wb["URLリスト_リプライ"].iter_rows(min_row=2, values_only=True):
+                            if r and r[0]:
+                                self.reply_urls_data.append({"cmd": "共通", "url": str(r[0]), "note": str(r[1]) if len(r) > 1 and r[1] else ""})
 
-                # URLリスト_フォロー (命令別シート優先、無ければ旧共通シート)
-                has_split_fol = any(
-                    f"{prefix}{sfx}" in wb.sheetnames
-                    for prefix in ("フォローURL_", "URLリスト_フォロー_")
-                    for sfx in ("DM", "リプライ", "リプ", "引用RT", "引用リツイート")
-                )
-                if has_split_fol:
-                    for cmd_lbl, sname_cands in [
-                        ("DM", ["フォローURL_DM", "URLリスト_フォロー_DM"]),
-                        ("リプライ", ["フォローURL_リプライ", "フォローURL_リプ", "URLリスト_フォロー_リプライ"]),
-                        ("引用RT", ["フォローURL_引用RT", "フォローURL_引用リツイート", "URLリスト_フォロー_引用RT", "URLリスト_フォロー_引用リツイート"]),
-                    ]:
-                        for sname in sname_cands:
-                            if sname in wb.sheetnames:
-                                for r in wb[sname].iter_rows(min_row=2, values_only=True):
-                                    if r and r[0]:
-                                        self.follow_urls_data.append({"cmd": cmd_lbl, "url": str(r[0]), "note": str(r[1]) if len(r) > 1 and r[1] else ""})
-                                break
-                elif "URLリスト_フォロー" in wb.sheetnames:
-                    for r in wb["URLリスト_フォロー"].iter_rows(min_row=2, values_only=True):
-                        if r and r[0]:
-                            self.follow_urls_data.append({"cmd": "共通", "url": str(r[0]), "note": str(r[1]) if len(r) > 1 and r[1] else ""})
-
-                # DM内容
-                if "DM内容" in wb.sheetnames:
-                    for r in wb["DM内容"].iter_rows(min_row=2, values_only=True):
-                        if r and r[0]:
-                            self.dm_templates.append(str(r[0]))
-
-                # リプライ内容
-                if "リプライ内容" in wb.sheetnames:
-                    for r in wb["リプライ内容"].iter_rows(min_row=2, values_only=True):
-                        if r and r[0]:
-                            self.reply_templates.append(str(r[0]))
-
-                # 引用リツイート内容
-                if "引用リツイート内容" in wb.sheetnames:
-                    for r in wb["引用リツイート内容"].iter_rows(min_row=2, values_only=True):
-                        if r and r[0]:
-                            self.quote_templates.append(str(r[0]))
+                    # URLリスト_フォロー (命令別シート優先、無ければ旧共通シート)
+                    has_split_fol = any(
+                        f"{prefix}{sfx}" in wb.sheetnames
+                        for prefix in ("フォローURL_", "URLリスト_フォロー_")
+                        for sfx in ("DM", "リプライ", "リプ", "引用RT", "引用リツイート")
+                    )
+                    if has_split_fol:
+                        for cmd_lbl, sname_cands in [
+                            ("DM", ["フォローURL_DM", "URLリスト_フォロー_DM"]),
+                            ("リプライ", ["フォローURL_リプライ", "フォローURL_リプ", "URLリスト_フォロー_リプライ"]),
+                            ("引用RT", ["フォローURL_引用RT", "フォローURL_引用リツイート", "URLリスト_フォロー_引用RT", "URLリスト_フォロー_引用リツイート"]),
+                        ]:
+                            for sname in sname_cands:
+                                if sname in wb.sheetnames:
+                                    for r in wb[sname].iter_rows(min_row=2, values_only=True):
+                                        if r and r[0]:
+                                            self.follow_urls_data.append({"cmd": cmd_lbl, "url": str(r[0]), "note": str(r[1]) if len(r) > 1 and r[1] else ""})
+                                    break
+                    elif "URLリスト_フォロー" in wb.sheetnames:
+                        for r in wb["URLリスト_フォロー"].iter_rows(min_row=2, values_only=True):
+                            if r and r[0]:
+                                self.follow_urls_data.append({"cmd": "共通", "url": str(r[0]), "note": str(r[1]) if len(r) > 1 and r[1] else ""})
 
                 wb.close()
             except Exception as e:
                 self.log(f"⚠️ アカウント名.xlsx 読込エラー: {e}")
+
+            try:
+                self.dm_fixed_text_config = self.config_mgr.load_fixed_text_settings(target_path_override=name_path, action_type="dm")
+                self.reply_fixed_text_config = self.config_mgr.load_fixed_text_settings(target_path_override=name_path, action_type="reply")
+                self.quote_fixed_text_config = self.config_mgr.load_fixed_text_settings(target_path_override=name_path, action_type="quote")
+                self.dm_templates = list(self.dm_fixed_text_config.get("fixed_texts") or []) or self.config_mgr.load_dm_templates(target_path_override=name_path)
+                self.reply_templates = list(self.reply_fixed_text_config.get("fixed_texts") or []) or self.config_mgr.load_reply_templates(target_path_override=name_path)
+                self.quote_templates = list(self.quote_fixed_text_config.get("fixed_texts") or []) or self.config_mgr.load_quote_templates(target_path_override=name_path)
+            except Exception:
+                self.dm_fixed_text_config = {"fixed_text_mode": "off", "fixed_texts": []}
+                self.reply_fixed_text_config = {"fixed_text_mode": "off", "fixed_texts": []}
+                self.quote_fixed_text_config = {"fixed_text_mode": "off", "fixed_texts": []}
 
             try:
                 self.dm_ai_prompt_config = self.config_mgr.load_ai_prompt_config(target_path_override=name_path, action_type="dm")
@@ -2183,26 +2229,29 @@ class AppLauncherGUI:
             else:
                 self.txt_messages.insert(tk.END, "(全項目 未設定 / OFF)\n\n")
 
-            ft_mode = str(cfg.get('fixed_text_mode', 'off') or 'off').strip().lower()
-            ft_mode_disp = 'ON（順番）' if ft_mode == 'sequential' else ('ON（ランダム）' if ft_mode == 'random' else 'OFF')
-            ft_items = [str(x).strip() for x in (cfg.get('fixed_texts') or []) if str(x or '').strip()]
-            self.txt_messages.insert(tk.END, f"【固定文章挿入】\n{ft_mode_disp} / 登録数: {len(ft_items)}件\n")
-            for f_idx, f_val in enumerate(ft_items, 1):
-                self.txt_messages.insert(tk.END, f"[固定文章{f_idx}]\n{f_val}\n")
-            self.txt_messages.insert(tk.END, "\n")
+            ft_map_by_kind = {
+                "dm": getattr(self, "dm_fixed_text_config", {}) or {},
+                "reply": getattr(self, "reply_fixed_text_config", {}) or {},
+                "quote": getattr(self, "quote_fixed_text_config", {}) or {},
+            }
+            ft_src = ft_map_by_kind.get(mode_kind, {}) or cfg
+            ft_mode = str(ft_src.get('fixed_text_mode') or cfg.get('fixed_text_mode', 'off') or 'off').strip().lower()
+            ft_mode_disp = '順番' if ft_mode == 'sequential' else ('ランダム' if ft_mode == 'random' else 'OFF')
+            ft_items = [str(x).strip() for x in (ft_src.get('fixed_texts') or cfg.get('fixed_texts') or []) if str(x or '').strip()]
+            self.txt_messages.insert(tk.END, f"【固定文章挿入 (リスト/固定文章シート設定)】\n{ft_mode_disp} / 登録数: {len(ft_items)}件\n\n")
 
-        _render_gui_prompt_block("✉️ DM用プロンプト (AIプロンプト_DM)", self.dm_ai_prompt_config, "dm")
-        _render_gui_prompt_block("💬 リプライ用プロンプト (AIプロンプト_リプライ)", self.ai_prompt_config, "reply")
-        _render_gui_prompt_block("🔁 引用リツイート用プロンプト (AIプロンプト_引用リツイート)", self.quote_ai_prompt_config, "quote")
+        _render_gui_prompt_block("✉️ DM用プロンプト (DM)", self.dm_ai_prompt_config, "dm")
+        _render_gui_prompt_block("💬 リプライ用プロンプト (リプライ)", self.ai_prompt_config, "reply")
+        _render_gui_prompt_block("🔁 引用リツイート用プロンプト (引用リツイート)", self.quote_ai_prompt_config, "quote")
         self._refresh_fixed_text_buttons()
         self._refresh_target_filter_controls()
-        self.txt_messages.insert(tk.END, "\n=== ✉️ DM内容テンプレート ===\n")
+        self.txt_messages.insert(tk.END, "\n=== ✉️ DM固定文章 (DM) ===\n")
         for i, dm in enumerate(self.dm_templates, 1):
             self.txt_messages.insert(tk.END, f"[{i}] {dm}\n")
-        self.txt_messages.insert(tk.END, "\n=== 💬 リプライ内容テンプレート ===\n")
+        self.txt_messages.insert(tk.END, "\n=== 💬 リプライ固定文章 (リプライ) ===\n")
         for i, rep in enumerate(self.reply_templates, 1):
             self.txt_messages.insert(tk.END, f"[{i}] {rep}\n")
-        self.txt_messages.insert(tk.END, "\n=== 🔁 引用リツイート内容テンプレート ===\n")
+        self.txt_messages.insert(tk.END, "\n=== 🔁 引用リツイート固定文章 (引用リツイート) ===\n")
         for i, q in enumerate(self.quote_templates, 1):
             self.txt_messages.insert(tk.END, f"[{i}] {q}\n")
 
@@ -2264,13 +2313,13 @@ class AppLauncherGUI:
     def _refresh_fixed_text_buttons(self):
         if hasattr(self, "_lbl_ft_target_file"):
             fname = getattr(self, "current_target_file_name", "アカウント名.xlsx")
-            self._lbl_ft_target_file.config(text=f"対象Excel: {fname} （固定文章モード: OFF / 順番 / ランダム）")
+            self._lbl_ft_target_file.config(text=f"対象Excel: {fname} （固定文章挿入: OFF / 順番 / ランダム）")
         if not hasattr(self, "_ft_mode_buttons"):
             return
         cfg_map = {
-            "dm": getattr(self, "dm_ai_prompt_config", {}) or {},
-            "reply": getattr(self, "ai_prompt_config", {}) or {},
-            "quote": getattr(self, "quote_ai_prompt_config", {}) or {},
+            "dm": getattr(self, "dm_fixed_text_config", None) or getattr(self, "dm_ai_prompt_config", {}) or {},
+            "reply": getattr(self, "reply_fixed_text_config", None) or getattr(self, "ai_prompt_config", {}) or {},
+            "quote": getattr(self, "quote_fixed_text_config", None) or getattr(self, "quote_ai_prompt_config", {}) or {},
         }
         for kind_key, btn_map in self._ft_mode_buttons.items():
             cur_mode = str(cfg_map.get(kind_key, {}).get("fixed_text_mode", "off") or "off").strip().lower()
@@ -2291,10 +2340,15 @@ class AppLauncherGUI:
         if not target_path or not os.path.exists(target_path):
             messagebox.showwarning("ファイル未検出", "対象の設定Excelファイルが見つかりませんでした。", parent=self.root)
             return
-        sheet_map = {
-            "dm": "AIプロンプト_DM",
-            "reply": "AIプロンプト_リプライ",
-            "quote": "AIプロンプト_引用リツイート",
+        fixed_sheet_map = {
+            "dm": ["DM", "DM_リスト", "DMリスト", "DM固定文章", "DM内容"],
+            "reply": ["リプライ", "リプ", "リプライ_リスト", "リプライリスト", "リプ_リスト", "リプライ固定文章", "リプライ内容"],
+            "quote": ["引用リツイート", "引用RT", "引用RT_リスト", "引用RTリスト", "引用リツイート_リスト", "引用リツイート固定文章", "引用RT固定文章", "引用リツイート内容", "引用RT内容"],
+        }
+        ai_sheet_map = {
+            "dm": ["DM", "AIプロンプト_DM", "DM_設定"],
+            "reply": ["リプライ", "AIプロンプト_リプライ", "リプライ_設定"],
+            "quote": ["引用リツイート", "引用RT", "AIプロンプト_引用リツイート", "引用RT_設定"],
         }
         kind_label_map = {
             "dm": "DM用",
@@ -2306,39 +2360,87 @@ class AppLauncherGUI:
             "sequential": "順番",
             "random": "ランダム",
         }
-        sheet_name = sheet_map.get(action_kind, "AIプロンプト_リプライ")
         excel_val = excel_val_map.get(mode_val, "OFF")
         try:
             wb = openpyxl.load_workbook(target_path)
-            if sheet_name not in wb.sheetnames:
+            target_ws = None
+            using_fixed_sheet = False
+            bare_p1 = {"DM", "リプライ", "リプ", "引用リツイート", "引用RT"}
+            for sname in fixed_sheet_map.get(action_kind, []):
+                if sname in wb.sheetnames:
+                    cand_ws = wb[sname]
+                    if sname in bare_p1 and self.config_mgr._is_combined_action_sheet(cand_ws):
+                        target_ws = cand_ws
+                        using_fixed_sheet = True
+                        break
+                    elif sname not in bare_p1:
+                        target_ws = cand_ws
+                        using_fixed_sheet = True
+                        break
+            if target_ws is None:
+                for ai_sname in ai_sheet_map.get(action_kind, ["リプライ", "AIプロンプト_リプライ", "リプライ_設定"]):
+                    if ai_sname in wb.sheetnames:
+                        cand_ws = wb[ai_sname]
+                        if ai_sname in bare_p1 and not self.config_mgr._is_combined_action_sheet(cand_ws):
+                            continue
+                        target_ws = cand_ws
+                        break
+            if target_ws is None:
+                for fallback_bare in fixed_sheet_map.get(action_kind, []):
+                    if fallback_bare in wb.sheetnames:
+                        target_ws = wb[fallback_bare]
+                        using_fixed_sheet = True
+                        break
+            if target_ws is None:
                 wb.close()
                 messagebox.showwarning(
                     "シート未検出",
-                    f"{os.path.basename(target_path)} に「{sheet_name}」シートが見つかりません。\nWeb画面から最新のExcelを出力してください。",
+                    f"{os.path.basename(target_path)} にリスト/固定文章シートまたは設定シートが見つかりません。\nWeb画面から最新のExcelを出力してください。",
                     parent=self.root,
                 )
                 return
-            ws = wb[sheet_name]
+
             target_row = None
+            target_key_col = 1
             output_rule_row = None
-            for r in range(1, ws.max_row + 1):
-                a_val = str(ws.cell(row=r, column=1).value or "").strip()
-                a_clean = a_val.replace(" ", "").replace("　", "")
-                if a_clean in ("固定文章挿入", "固定文章モード", "固定文挿入", "固定文モード", "固定文章の挿入"):
-                    target_row = r
+            scan_max_col = min(max(target_ws.max_column, 14), 20)
+            for r in range(1, target_ws.max_row + 1):
+                for c_chk in range(1, scan_max_col + 1):
+                    c_val = str(target_ws.cell(row=r, column=c_chk).value or "").strip()
+                    c_clean = c_val.replace(" ", "").replace("　", "")
+                    if c_clean in ("固定文章挿入", "固定文章モード", "固定文挿入", "固定文モード", "固定文章の挿入"):
+                        target_row = r
+                        target_key_col = c_chk
+                        break
+                    if c_chk == 1 and c_clean == "出力ルール":
+                        output_rule_row = r
+                if target_row is not None:
                     break
-                if a_clean == "出力ルール":
-                    output_rule_row = r
-            if target_row is None:
-                insert_r = (output_rule_row + 3) if output_rule_row else (ws.max_row + 3)
-                ws.cell(row=insert_r, column=1, value="固定文章挿入")
-                ws.cell(row=insert_r, column=2, value=excel_val)
-                ws.cell(row=insert_r, column=3, value="12: AIが出力した文章の末尾に「改行×2 + 固定文章」を挿入する設定（OFF / 順番 / ランダム）")
+            if target_row is not None:
+                target_ws.cell(row=target_row, column=target_key_col + 1, value=excel_val)
+            elif using_fixed_sheet:
+                if self.config_mgr._is_combined_action_sheet(target_ws):
+                    target_ws.cell(row=2, column=13, value="固定文章挿入")
+                    target_ws.cell(row=2, column=14, value=excel_val)
+                    target_ws.cell(row=2, column=15, value="AI生成ON時=「順番/ランダム」でAI出力末尾に改行×2＋Q列固定文章を追加（OFFならAI出力のみ） / AI生成OFF時=Q列の固定文章から取得")
+                else:
+                    target_ws.insert_rows(2)
+                    target_ws.cell(row=2, column=1, value="固定文章挿入")
+                    target_ws.cell(row=2, column=2, value=excel_val)
+                    target_ws.cell(row=2, column=3, value="AI生成ON時は出力末尾に「改行×2+固定文章」挿入 / AI生成OFF時はこのシートの文章をそのまま引用（OFF / 順番 / ランダム）")
             else:
-                ws.cell(row=target_row, column=2, value=excel_val)
+                insert_r = (output_rule_row + 3) if output_rule_row else (target_ws.max_row + 3)
+                target_ws.cell(row=insert_r, column=1, value="固定文章挿入")
+                target_ws.cell(row=insert_r, column=2, value=excel_val)
+                target_ws.cell(row=insert_r, column=3, value="AI生成ON時は出力末尾に「改行×2+固定文章」挿入 / OFF時は固定文章シートから引用（OFF / 順番 / ランダム）")
+            try:
+                from config_manager import normalize_workbook_styles
+                normalize_workbook_styles(wb, repair_buffer_rows=True)
+            except Exception:
+                pass
             wb.save(target_path)
             wb.close()
-            self.log(f"📌 【固定文章挿入 切替】 {os.path.basename(target_path)} [{kind_label_map.get(action_kind, action_kind)}] → 「{excel_val}」に保存しました。", tag="SUCCESS")
+            self.log(f"📌 【固定文章挿入 切替】 {os.path.basename(target_path)} [{kind_label_map.get(action_kind, action_kind)} / {target_ws.title}] → 「{excel_val}」に保存しました。", tag="SUCCESS")
             self.reload_all_configs()
         except PermissionError:
             messagebox.showerror(
@@ -2407,12 +2509,24 @@ class AppLauncherGUI:
         cfg = dict(getattr(self, "current_target_filter_cfg", None) or _default_target_filter_settings())
         dlg = tk.Toplevel(self.root)
         dlg.title(f"🎯 ターゲット自動選別・AIフィルタ編集 ({os.path.basename(target_path)})")
-        dlg.geometry("680x540")
+        dlg.geometry("680x590")
         dlg.transient(self.root)
         dlg.grab_set()
 
         frm = tk.Frame(dlg, padx=14, pady=12)
         frm.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(frm, text="反映先シート:", font=("Meiryo", 9, "bold")).pack(anchor="w")
+        scope_var = tk.StringVar(value="")
+        scope_row = tk.Frame(frm)
+        scope_row.pack(fill=tk.X, pady=(2, 8))
+        for sv, sl in [
+            ("", "全シート共通 (DM・リプライ・引用リツイート / 旧設定)"),
+            ("dm", "DMのみ"),
+            ("reply", "リプライのみ"),
+            ("quote", "引用リツイートのみ"),
+        ]:
+            ttk.Radiobutton(scope_row, text=sl, value=sv, variable=scope_var).pack(side=tk.LEFT, padx=(0, 8))
 
         tk.Label(frm, text="選別モード:", font=("Meiryo", 9, "bold")).pack(anchor="w")
         mode_var = tk.StringVar(value=normalize_target_filter_mode(cfg.get("mode", "off")))
@@ -2460,7 +2574,8 @@ class AppLauncherGUI:
                 "fetch_profile_and_posts": bool(var_prof.get()),
                 "strict_no_fallback": bool(var_strict.get()),
             }
-            ok = self.config_mgr.save_target_filter_settings(target_path, patch)
+            chosen_scope = scope_var.get()
+            ok = self.config_mgr.save_target_filter_settings(target_path, patch, action_type=chosen_scope)
             if not ok:
                 messagebox.showerror(
                     "保存エラー",
@@ -2469,7 +2584,8 @@ class AppLauncherGUI:
                 )
                 return
             dlg.destroy()
-            self.log(f"🎯 【ターゲット自動選別 条件更新】 {os.path.basename(target_path)} ({excel_mode}) を保存しました。", tag="SUCCESS")
+            scope_lbl = chosen_scope.upper() if chosen_scope else "全シート"
+            self.log(f"🎯 【ターゲット自動選別 条件更新】 {os.path.basename(target_path)} [{scope_lbl}] ({excel_mode}) を保存しました。", tag="SUCCESS")
             self.reload_all_configs()
 
         ttk.Button(btn_row, text="💾 Excelに保存", command=_on_save).pack(side=tk.RIGHT, padx=4)
@@ -2808,12 +2924,59 @@ class AppLauncherGUI:
                 state_track = {"last_log_ts": time.time()}
 
                 def _read_stdout():
+                    suppressing_epipe = False
+                    epipe_start_markers = (
+                        "node:events:",
+                        "Error: EPIPE: broken pipe",
+                        "Emitted 'error' event on Socket instance",
+                        "PipeTransport.send",
+                        "RouteDispatcher",
+                    )
+                    epipe_body_markers = (
+                        "throw er;",
+                        "at Socket._write",
+                        "at writeOrBuffer",
+                        "at _write",
+                        "at Writable.write",
+                        "at PipeTransport.",
+                        "at dispatcherConnection.",
+                        "at DispatcherConnection.",
+                        "at new Dispatcher",
+                        "at new RouteDispatcher",
+                        "at emitError",
+                        "at processTicksAndRejections",
+                        "at runNextTicks",
+                        "at process.processImmediate",
+                        "errno:",
+                        "syscall:",
+                        "code: 'EPIPE'",
+                    )
                     try:
                         if proc.stdout is not None:
                             for line in proc.stdout:
                                 with activity_lock:
                                     state_track["last_log_ts"] = time.time()
-                                self.log(line.rstrip())
+                                raw_s = line.rstrip()
+                                is_stopping = bool(getattr(self, "_manual_stop_requested", False) or os.path.exists(stop_file))
+                                if is_stopping:
+                                    stripped = raw_s.strip()
+                                    if any(m in raw_s for m in epipe_start_markers):
+                                        suppressing_epipe = True
+                                        continue
+                                    if suppressing_epipe:
+                                        if stripped.startswith("Node.js v"):
+                                            suppressing_epipe = False
+                                            continue
+                                        if (
+                                            not stripped
+                                            or stripped in ("^", "{", "}")
+                                            or any(m in raw_s for m in epipe_body_markers)
+                                            or raw_s.startswith("    at ")
+                                            or raw_s.startswith("  ")
+                                        ):
+                                            continue
+                                        suppressing_epipe = False
+                                self.log(raw_s)
                     except Exception:
                         pass
 
@@ -3071,8 +3234,8 @@ class AppLauncherGUI:
             else:
                 messagebox.showerror("エラー", "chrome_launcher が見つかりません。")
 
-    def _kill_process_tree(self, proc):
-        """プロセスおよびその配下の全子プロセス（Playwright / Chrome / Node等）を根こそぎ完全終了"""
+    def _kill_process_tree(self, proc, graceful_wait_sec: float = 2.0):
+        """停止フラグ通知後に一定時間グレースフル終了を待機し、残存子プロセス（Playwright / Chrome / Node等）を安全終了"""
         try:
             stop_file = os.path.join(self.base_dir, ".stop")
             with open(stop_file, "w", encoding="utf-8") as f:
@@ -3083,12 +3246,26 @@ class AppLauncherGUI:
         if not proc:
             return
         try:
+            wait_limit = max(0.0, float(graceful_wait_sec or 0.0))
+            if wait_limit > 0.0 and proc.poll() is None:
+                deadline = time.time() + wait_limit
+                while time.time() < deadline:
+                    if proc.poll() is not None:
+                        return
+                    time.sleep(0.1)
+
+            if proc.poll() is not None:
+                return
+
             pid = proc.pid
             if sys.platform == "win32":
                 subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
             else:
                 proc.terminate()
-                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    proc.kill()
         except Exception:
             try:
                 proc.kill()
@@ -3112,7 +3289,7 @@ class AppLauncherGUI:
             except Exception:
                 pass
             if self.running_process:
-                self._kill_process_tree(self.running_process)
+                self._kill_process_tree(self.running_process, graceful_wait_sec=1.2)
                 self.running_process = None
             pause_file = os.path.join(self.base_dir, ".pause")
             if os.path.exists(pause_file):
@@ -3150,9 +3327,9 @@ class AppLauncherGUI:
         except Exception:
             pass
         if self.running_process:
-            self._kill_process_tree(self.running_process)
+            self._kill_process_tree(self.running_process, graceful_wait_sec=2.0)
             self.running_process = None
-            self.log("\n🛑 プロセスおよびブラウザを完全に強制終了しました。", tag="WARN")
+            self.log("\n🛑 プロセスおよびブラウザを安全に停止しました。", tag="WARN")
             self._set_ui_running(False)
 
     def _set_ui_running(self, running: bool):
