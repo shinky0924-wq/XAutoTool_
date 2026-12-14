@@ -66,7 +66,7 @@ def get_base_dir() -> str:
     if env_dir and os.path.isdir(env_dir):
         return os.path.normpath(env_dir)
     d = os.path.dirname(os.path.abspath(__file__))
-    if os.path.basename(d) == "_app":
+    if os.path.basename(d) in ("_app", "python"):
         return os.path.dirname(d)
     return d
 

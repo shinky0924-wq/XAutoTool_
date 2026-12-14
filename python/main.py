@@ -84,14 +84,14 @@ def get_startup_warmup_mode() -> str:
     return "always"
 
 def get_base_dir() -> str:
-    """PyInstaller EXE化実行環境・_app/ 実行環境・通常Python実行環境でルートディレクトリを取得"""
+    """PyInstaller EXE化実行環境・python/ / _app/ 実行環境でルートディレクトリを取得"""
     if getattr(sys, 'frozen', False):
         return os.path.dirname(sys.executable)
     env_dir = os.environ.get("X_AUTO_DM_BASE_DIR", "").strip().strip('"')
     if env_dir and os.path.isdir(env_dir):
         return os.path.normpath(env_dir)
     d = os.path.dirname(os.path.abspath(__file__))
-    if os.path.basename(d) == "_app":
+    if os.path.basename(d) in ("_app", "python"):
         return os.path.dirname(d)
     return d
 

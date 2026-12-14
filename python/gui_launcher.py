@@ -28,7 +28,7 @@ def _resolve_base_dir() -> str:
     env_dir = os.environ.get("X_AUTO_DM_BASE_DIR", "").strip().strip('"')
     if env_dir and os.path.isdir(env_dir):
         return os.path.normpath(env_dir)
-    if os.path.basename(SCRIPT_DIR) == "_app":
+    if os.path.basename(SCRIPT_DIR) in ("_app", "python"):
         return os.path.dirname(SCRIPT_DIR)
     return SCRIPT_DIR
 
@@ -70,9 +70,22 @@ if sys.platform == "win32":
         pass
 
 
+def _early_log_dir(base_dir: str) -> str:
+    for folder_name in ("logフォルダ", "log", "logs"):
+        p = os.path.join(base_dir, folder_name)
+        if os.path.isdir(p):
+            return p
+    p = os.path.join(base_dir, "logフォルダ")
+    try:
+        os.makedirs(p, exist_ok=True)
+        return p
+    except Exception:
+        return base_dir
+
+
 def _report_startup_crash(title: str, err: Exception):
     err_trace = traceback.format_exc()
-    log_path = os.path.join(BASE_DIR, "launch_error.log")
+    log_path = os.path.join(_early_log_dir(BASE_DIR), "launch_error.log")
     try:
         with open(log_path, "w", encoding="utf-8") as f:
             f.write(err_trace)
@@ -81,7 +94,7 @@ def _report_startup_crash(title: str, err: Exception):
     msg = (
         f"アプリケーション起動中にエラーが発生しました:\n\n{err}\n\n"
         f"詳細ログ: {log_path}\n"
-        "※ 「【エラー確認用】コマンドプロンプトで起動.bat」でも確認できます。"
+        "※ tools フォルダ内の診断バッチでも原因を確認できます。"
     )
     shown = False
     try:
@@ -176,7 +189,74 @@ def ensure_gui_without_console(entry_script: str):
         pass
 
 
+def _ensure_prelaunch_env():
+    if getattr(sys, "frozen", False):
+        return
+    for folder_name in ("logフォルダ", "dbフォルダ", "スクショフォルダ", "browser_profiles"):
+        try:
+            os.makedirs(os.path.join(BASE_DIR, folder_name), exist_ok=True)
+        except Exception:
+            pass
+    acc_info = os.path.join(BASE_DIR, "アカウント情報.xlsx")
+    acc_name = os.path.join(BASE_DIR, "アカウント名.xlsx")
+    if not os.path.exists(acc_info) and not os.path.exists(acc_name):
+        msg = (
+            "【警告】ZIPファイルが「すべて展開（解凍）」されていません！\n\n"
+            "ダウンロードしたZIPファイルを右クリックし、\n"
+            "「すべて展開」をクリックして展開されたフォルダ内で実行してください。"
+        )
+        try:
+            import tkinter as _tk
+            from tkinter import messagebox as _mb
+            r = _tk.Tk()
+            r.withdraw()
+            _mb.showerror("ZIP未解凍エラー", msg)
+            r.destroy()
+        except Exception:
+            pass
+        sys.exit(1)
+    missing = []
+    for mod in ("openpyxl", "playwright"):
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(mod)
+    if missing:
+        try:
+            py_exe = sys.executable
+            if sys.platform == "win32" and py_exe.lower().endswith("pythonw.exe"):
+                cand = os.path.join(os.path.dirname(py_exe), "python.exe")
+                if os.path.isfile(cand):
+                    py_exe = cand
+            req_path = os.path.join(SCRIPT_DIR, "requirements.txt")
+            if not os.path.exists(req_path):
+                req_path = os.path.join(BASE_DIR, "requirements.txt")
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
+            if os.path.exists(req_path):
+                subprocess.run([py_exe, "-m", "pip", "install", "-r", req_path], check=True, creationflags=flags)
+            else:
+                subprocess.run([py_exe, "-m", "pip", "install", "openpyxl", "playwright"], check=True, creationflags=flags)
+            subprocess.run([py_exe, "-m", "playwright", "install", "--force", "chromium"], check=True, creationflags=flags)
+        except Exception as e:
+            try:
+                import tkinter as _tk
+                from tkinter import messagebox as _mb
+                r = _tk.Tk()
+                r.withdraw()
+                _mb.showerror(
+                    "ライブラリ自動セットアップ失敗",
+                    f"必須ライブラリ ({', '.join(missing)}) の自動セットアップに失敗しました:\n\n{e}\n\n"
+                    "インターネット接続を確認し、tools フォルダ内の「00_初回環境構築_必要な場合.bat」を実行してください。",
+                )
+                r.destroy()
+            except Exception:
+                pass
+            sys.exit(1)
+
+
 try:
+    if __name__ == "__main__":
+        _ensure_prelaunch_env()
     import tkinter as tk
     from tkinter import ttk, messagebox, scrolledtext, filedialog, simpledialog
     from config_manager import ConfigManager
@@ -3211,7 +3291,11 @@ class AppLauncherGUI:
             return
 
         script = os.path.join(self.script_dir, "chrome_launcher.py")
-        bat_script = os.path.join(self.base_dir, "chrome_launcher.bat")
+        bat_candidates = [
+            os.path.join(self.base_dir, "tools", "chrome_launcher.bat"),
+            os.path.join(self.base_dir, "chrome_launcher.bat"),
+        ]
+        bat_script = next((p for p in bat_candidates if os.path.exists(p)), "")
         py_console = sys.executable
         if sys.platform == "win32" and py_console.lower().endswith("pythonw.exe"):
             cand = os.path.join(os.path.dirname(py_console), "python.exe")

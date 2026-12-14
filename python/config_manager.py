@@ -1558,7 +1558,7 @@ class ConfigManager:
                 else:
                     env_dir = os.environ.get("X_AUTO_DM_BASE_DIR", "").strip().strip('"')
                     d = os.path.dirname(os.path.abspath(__file__))
-                    base_dir = os.path.normpath(env_dir) if (env_dir and os.path.isdir(env_dir)) else (os.path.dirname(d) if os.path.basename(d) == "_app" else d)
+                    base_dir = os.path.normpath(env_dir) if (env_dir and os.path.isdir(env_dir)) else (os.path.dirname(d) if os.path.basename(d) in ("_app", "python") else d)
 
         self.base_dir = base_dir
         self.account_config_path = account_config_path or os.path.join(self.base_dir, "アカウント情報.xlsx")

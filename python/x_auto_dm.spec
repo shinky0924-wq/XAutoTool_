@@ -4,6 +4,8 @@ import os
 
 block_cipher = None
 SPEC_DIR = SPECPATH if "SPECPATH" in globals() else os.path.abspath(".")
+if not os.path.isfile(os.path.join(SPEC_DIR, "gui_launcher.py")) and os.path.isfile(os.path.join(SPEC_DIR, "python", "gui_launcher.py")):
+    SPEC_DIR = os.path.join(SPEC_DIR, "python")
 
 
 def safe_collect_all(pkg_name):

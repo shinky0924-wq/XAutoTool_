@@ -35,7 +35,8 @@ if sys.platform == "win32":
 def _setup_bundled_browsers():
     if "PLAYWRIGHT_BROWSERS_PATH" in os.environ and os.path.exists(os.environ["PLAYWRIGHT_BROWSERS_PATH"]):
         return
-    base_dir = os.path.dirname(os.path.abspath(__file__))
+    d = os.path.dirname(os.path.abspath(__file__))
+    base_dir = os.path.dirname(d) if os.path.basename(d) in ("_app", "python") else d
     env_dir = os.environ.get("X_AUTO_DM_BASE_DIR", "").strip().strip('"')
     app_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else (os.path.normpath(env_dir) if (env_dir and os.path.isdir(env_dir)) else base_dir)
     candidates = [
@@ -927,7 +928,14 @@ class XBrowserController:
     ):
         self.headless = headless
         self.user_data_dir = user_data_dir
-        self.base_dir = base_dir or os.path.dirname(os.path.abspath(__file__))
+        if not base_dir:
+            if getattr(sys, 'frozen', False):
+                base_dir = os.path.dirname(sys.executable)
+            else:
+                env_dir = os.environ.get("X_AUTO_DM_BASE_DIR", "").strip().strip('"')
+                d = os.path.dirname(os.path.abspath(__file__))
+                base_dir = os.path.normpath(env_dir) if (env_dir and os.path.isdir(env_dir)) else (os.path.dirname(d) if os.path.basename(d) in ("_app", "python") else d)
+        self.base_dir = base_dir
         if low_spec_mode is None:
             low_spec_mode = os.environ.get("TOOL_LOW_SPEC_MODE", "").strip().lower() in ("1", "true", "yes", "on")
         self.low_spec_mode = bool(low_spec_mode)

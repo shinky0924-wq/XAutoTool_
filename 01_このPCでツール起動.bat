@@ -58,12 +58,19 @@ exit /b 1
 :LaunchGui
 if exist "%~dp0_internal\ms-playwright" set "PLAYWRIGHT_BROWSERS_PATH=%~dp0_internal\ms-playwright"
 set "X_AUTO_DM_BASE_DIR=%~dp0"
-if exist "%~dp0run_launcher.pyw" goto :LaunchPywFile
-start "" /D "%~dp0" "%PYW%" %PYW_ARG% "%~dp0gui_launcher.py"
+set "ENTRY_PY="
+if exist "%~dp0python\gui_launcher.py" set "ENTRY_PY=%~dp0python\gui_launcher.py"
+if not defined ENTRY_PY if exist "%~dp0_app\gui_launcher.py" set "ENTRY_PY=%~dp0_app\gui_launcher.py"
+if not defined ENTRY_PY if exist "%~dp0gui_launcher.py" set "ENTRY_PY=%~dp0gui_launcher.py"
+if not defined ENTRY_PY goto :MissingEntry
+start "" /D "%~dp0" "%PYW%" %PYW_ARG% "%ENTRY_PY%"
 goto :DoneOk
 
-:LaunchPywFile
-start "" /D "%~dp0" "%PYW%" %PYW_ARG% "%~dp0run_launcher.pyw"
+:MissingEntry
+echo [ERROR] python\gui_launcher.py was not found.
+popd >nul 2>&1
+pause
+exit /b 1
 
 :DoneOk
 popd >nul 2>&1

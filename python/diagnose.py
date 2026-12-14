@@ -7,7 +7,11 @@ import sys
 import os
 import traceback
 
-base_dir = os.path.dirname(os.path.abspath(__file__))
+script_dir = os.path.dirname(os.path.abspath(__file__))
+if script_dir and script_dir not in sys.path:
+    sys.path.insert(0, script_dir)
+env_dir = os.environ.get("X_AUTO_DM_BASE_DIR", "").strip().strip('"')
+base_dir = os.path.normpath(env_dir) if (env_dir and os.path.isdir(env_dir)) else (os.path.dirname(script_dir) if os.path.basename(script_dir) in ("_app", "python") else script_dir)
 os.chdir(base_dir)
 
 print("=" * 65)
@@ -17,8 +21,9 @@ print("=" * 65)
 
 # [診断 1] カレントディレクトリ & 解凍チェック
 print()
-print("[診断 1/5] 実行フォルダの確認:")
-print(f"   現在のパス: {base_dir}")
+print("[診断 1/6] 実行フォルダの確認:")
+print(f"   ルートフォルダ: {base_dir}")
+print(f"   Pythonフォルダ: {script_dir}")
 
 acc_info = os.path.join(base_dir, "アカウント情報.xlsx")
 acc_name = os.path.join(base_dir, "アカウント名.xlsx")
@@ -34,13 +39,13 @@ else:
 
 # [診断 2] Python バージョン
 print()
-print("[診断 2/5] Python環境の検出:")
+print("[診断 2/6] Python環境の検出:")
 print(f"   Pythonバージョン: {sys.version.split()[0]}")
 print(f"   実行パス: {sys.executable}")
 
 # [診断 3] 必須ライブラリ
 print()
-print("[診断 3/5] 必須ライブラリの読み込み確認:")
+print("[診断 3/6] 必須ライブラリの読み込み確認:")
 for mod in ["openpyxl", "playwright", "tkinter", "sqlite3"]:
     try:
         __import__(mod)
@@ -48,10 +53,10 @@ for mod in ["openpyxl", "playwright", "tkinter", "sqlite3"]:
     except Exception as e:
         print(f"   ❌ {mod}: インポート失敗 ({e})")
 
-# [診断 4] フォルダ構造
+# [診断 4] 専用フォルダ構造
 print()
-print("[診断 4/5] データベース・ログフォルダの確認:")
-for fdir in ["dbフォルダ", "logフォルダ"]:
+print("[診断 4/6] 専用フォルダの確認:")
+for fdir in ["dbフォルダ", "logフォルダ", "スクショフォルダ", "browser_profiles"]:
     p = os.path.join(base_dir, fdir)
     if os.path.exists(p):
         print(f"   ✅ {fdir}: 存在OK")
@@ -61,7 +66,7 @@ for fdir in ["dbフォルダ", "logフォルダ"]:
 
 # [診断 5] モジュール読み込みテスト
 print()
-print("[診断 5/5] アプリケーション本体モジュールのテスト:")
+print("[診断 5/6] アプリケーション本体モジュールのテスト:")
 try:
     import config_manager
     print("   ✅ config_manager: 正常")

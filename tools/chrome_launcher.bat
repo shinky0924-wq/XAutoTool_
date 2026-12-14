@@ -1,14 +1,15 @@
 @echo off
 setlocal
 title Chrome Custom Profile Launcher (chrome_launcher)
-set "BASE_DIR=%~dp0"
+for %%I in ("%~dp0..") do set "BASE_DIR=%%~fI\"
 pushd "%BASE_DIR%" >nul 2>&1 || cd /d "%BASE_DIR%"
 set "X_AUTO_DM_BASE_DIR=%BASE_DIR%"
 if exist "%BASE_DIR%_internal\ms-playwright" set "PLAYWRIGHT_BROWSERS_PATH=%BASE_DIR%_internal\ms-playwright"
 
 set "TARGET_PY="
-if exist "%BASE_DIR%chrome_launcher.py" set "TARGET_PY=%BASE_DIR%chrome_launcher.py"
+if exist "%BASE_DIR%python\chrome_launcher.py" set "TARGET_PY=%BASE_DIR%python\chrome_launcher.py"
 if not defined TARGET_PY if exist "%BASE_DIR%_app\chrome_launcher.py" set "TARGET_PY=%BASE_DIR%_app\chrome_launcher.py"
+if not defined TARGET_PY if exist "%BASE_DIR%chrome_launcher.py" set "TARGET_PY=%BASE_DIR%chrome_launcher.py"
 
 if not defined TARGET_PY goto :TryExeFallback
 

@@ -26,7 +26,8 @@ if sys.platform == "win32":
     except Exception:
         pass
 
-base_dir = os.path.dirname(os.path.abspath(__file__))
+script_dir = os.path.dirname(os.path.abspath(__file__))
+base_dir = os.path.dirname(script_dir) if os.path.basename(script_dir) in ("_app", "python") else script_dir
 
 
 def _on_rm_error(func, path, exc_info):
@@ -115,10 +116,11 @@ core_py_files = [
 ]
 print("\n[0/5] 最新ソースコードの確認・キャッシュクリア...")
 clear_pycache(base_dir)
+clear_pycache(script_dir)
 for py_name in core_py_files:
-    py_path = os.path.join(base_dir, py_name)
+    py_path = os.path.join(script_dir, py_name)
     if not os.path.isfile(py_path):
-        print(f"❌ 必須ソースファイルが見つかりません: {py_name}")
+        print(f"❌ 必須ソースファイルが見つかりません: {py_path}")
         sys.exit(1)
     try:
         py_compile.compile(py_path, doraise=True)
@@ -199,7 +201,9 @@ except RuntimeError as lock_err:
     print(f"❌ {lock_err}")
     sys.exit(1)
 
-spec_path = os.path.join(base_dir, "x_auto_dm.spec")
+spec_path = os.path.join(script_dir, "x_auto_dm.spec")
+if not os.path.isfile(spec_path):
+    spec_path = os.path.join(base_dir, "x_auto_dm.spec")
 if not os.path.isfile(spec_path):
     print(f"❌ x_auto_dm.spec が見つかりません: {spec_path}")
     sys.exit(1)
@@ -243,9 +247,11 @@ def try_sign_and_unblock(exe_path: str, dist_folder: str):
         return
     pfx_path = os.environ.get("SIGN_PFX_PATH", "").strip().strip('"')
     if not pfx_path:
-        cand_pfx = os.path.join(base_dir, "codesign.pfx")
-        if os.path.isfile(cand_pfx):
-            pfx_path = cand_pfx
+        for pfx_dir in (base_dir, script_dir):
+            cand_pfx = os.path.join(pfx_dir, "codesign.pfx")
+            if os.path.isfile(cand_pfx):
+                pfx_path = cand_pfx
+                break
     if pfx_path and os.path.isfile(pfx_path):
         signtool_cands = [shutil.which("signtool") or ""]
         pf86 = os.environ.get("ProgramFiles(x86)", "")
@@ -289,8 +295,10 @@ for item in os.listdir(dist_src):
 app_sub_dir = os.path.join(out_dir, "_app")
 os.makedirs(app_sub_dir, exist_ok=True)
 for py_name in core_py_files:
-    shutil.copy2(os.path.join(base_dir, py_name), os.path.join(app_sub_dir, py_name))
-req_src = os.path.join(base_dir, "requirements.txt")
+    shutil.copy2(os.path.join(script_dir, py_name), os.path.join(app_sub_dir, py_name))
+req_src = os.path.join(script_dir, "requirements.txt")
+if not os.path.isfile(req_src):
+    req_src = os.path.join(base_dir, "requirements.txt")
 if os.path.isfile(req_src):
     shutil.copy2(req_src, os.path.join(app_sub_dir, "requirements.txt"))
 else:
@@ -587,6 +595,7 @@ debug_bat_content = (
     "echo ========================================================\r\n"
     'echo Working Dir: "%BASE_DIR%"\r\n'
     'if exist "%BASE_DIR%launch_error.log" del /f /q "%BASE_DIR%launch_error.log" >nul 2>&1\r\n'
+    'for /d %%L in ("%BASE_DIR%log*") do if exist "%%~fL\\launch_error.log" del /f /q "%%~fL\\launch_error.log" >nul 2>&1\r\n'
     'reg query "HKLM\\SYSTEM\\CurrentControlSet\\Control\\CI\\Policy" /v VerifiedAndReputablePolicyState 2>nul | find "0x1" >nul\r\n'
     "if %errorlevel%==0 goto :DebugPython\r\n"
     'if not exist "%BASE_DIR%x_auto_dm_gui.exe" goto :DebugPython\r\n'
@@ -595,6 +604,7 @@ debug_bat_content = (
     "set EXIT_RC=%errorlevel%\r\n"
     "echo Process exited with code: %EXIT_RC%\r\n"
     "if not %EXIT_RC%==0 goto :DebugPython\r\n"
+    'for /d %%L in ("%BASE_DIR%log*") do if exist "%%~fL\\launch_error.log" goto :ShowErrLog\r\n'
     'if exist "%BASE_DIR%launch_error.log" goto :ShowErrLog\r\n'
     "goto :EndDebug\r\n"
     "\r\n"
@@ -607,6 +617,7 @@ debug_bat_content = (
     'if exist "%BASE_DIR%_internal\\ms-playwright" set "PLAYWRIGHT_BROWSERS_PATH=%BASE_DIR%_internal\\ms-playwright"\r\n'
     '"%PY%" %PY_ARG% "%BASE_DIR%_app\\gui_launcher.py" --keep-console\r\n'
     "echo Python mode exited with code: %errorlevel%\r\n"
+    'for /d %%L in ("%BASE_DIR%log*") do if exist "%%~fL\\launch_error.log" goto :ShowErrLog\r\n'
     'if exist "%BASE_DIR%launch_error.log" goto :ShowErrLog\r\n'
     "goto :EndDebug\r\n"
     "\r\n"
@@ -617,7 +628,8 @@ debug_bat_content = (
     ":ShowErrLog\r\n"
     "echo --------------------------------------------------------\r\n"
     "echo [launch_error.log]\r\n"
-    'type "%BASE_DIR%launch_error.log"\r\n'
+    'for /d %%L in ("%BASE_DIR%log*") do if exist "%%~fL\\launch_error.log" type "%%~fL\\launch_error.log"\r\n'
+    'if exist "%BASE_DIR%launch_error.log" type "%BASE_DIR%launch_error.log"\r\n'
     "echo --------------------------------------------------------\r\n"
     ":EndDebug\r\n"
     "popd >nul 2>&1\r\n"
@@ -914,7 +926,7 @@ with open(build_info_path, "w", encoding="utf-8") as f:
     f.write(f"bundled_browsers={','.join(bundled_browsers) if bundled_browsers else 'none'}\n")
     f.write("sources:\n")
     for py_name in core_py_files:
-        py_path = os.path.join(base_dir, py_name)
+        py_path = os.path.join(script_dir, py_name)
         mtime_str = datetime.datetime.fromtimestamp(os.path.getmtime(py_path)).strftime("%Y-%m-%d %H:%M:%S")
         f.write(f"  - {py_name}: {mtime_str} ({os.path.getsize(py_path)} bytes)\n")
 
