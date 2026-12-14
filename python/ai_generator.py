@@ -178,13 +178,13 @@ class AIGenerator:
             if norm.lower() in exact_skip_tokens:
                 return True, norm
             if len(norm) <= 90:
-                if re.match(r"^(?:【?\s*(?:SKIP|スキップ|対象外|該当なし|NG|返信しない|リプライしない|引用しない|DMしない|送信しない|投稿しない)\s*】?(?:[\s:：\-（(]|$))", norm, re.IGNORECASE):
+                if re.match(r"^(?:【?\s*(?:SKIP|スキップ|対象外|該当なし|NG|返信しない|リプライしない|引用しない|DMしない|送信しない|投稿しない|作成しない)\s*】?(?:[\s:：\-（(]|$))", norm, re.IGNORECASE):
                     return True, norm
                 if re.search(
-                    r"(?:(?:返信|リプライ|引用(?:リツイート|rt)?|dm|送信|投稿|ポスト|反応)(?:は|を|し)?(?:いた)?しません"
-                    r"|(?:返信|リプライ|引用(?:リツイート|rt)?|dm|送信|投稿|ポスト)しない(?:ことにします|判断|対象|方向)?"
+                    r"(?:(?:返信|リプライ|引用(?:リツイート|rt)?|dm|送信|投稿|ポスト|反応|作成|生成|用意|出力)(?:は|を|し)?(?:いた)?しません"
+                    r"|(?:返信|リプライ|引用(?:リツイート|rt)?|dm|送信|投稿|ポスト|作成|生成)しない(?:ことにします|判断|対象|方向)?"
                     r"|(?:スキップ|対象外|該当なし|見送り)(?:と?(?:いた)?します|です|と判定)"
-                    r"|のため(?:返信|リプライ|引用|dm|送信|投稿|スキップ)(?:いた)?(?:しません|しない|します))$",
+                    r"|のため(?:返信|リプライ|引用|dm|送信|投稿|作成|生成|スキップ)(?:いた)?(?:しません|しない|します))$",
                     norm,
                     re.IGNORECASE,
                 ):
@@ -364,6 +364,8 @@ class AIGenerator:
             "【口調・文体ルール】",
             "【対象の投稿情報】",
             "【対象の投稿情報（やり取り・返信への反応）】",
+            "【過去の投稿（",
+            "【対象者の直近ポスト（",
             "【元ポスト（会話の前提）】",
             "【対象者の返信内容】",
             "【指示】",
@@ -848,14 +850,15 @@ class AIGenerator:
         safe_my_acc: str,
         raw_recent_posts: str = "",
         safe_quoted: str = "",
+        append_fallback_when_unmatched: bool = True,
     ) -> str:
         raw_pattern = str(pattern or "").strip()
         had_tag = any(
             t in raw_pattern
             for t in (
-                "{投稿情報}", "{投稿者}", "{投稿者ID}", "{投稿URL}",
+                "{投稿情報}", "{Xアカウント名}", "{投稿者}", "{投稿者ID}", "{投稿URL}",
                 "{投稿本文}", "{元ポスト}", "{添付情報}", "{画像情報}",
-                "{プロフィール情報}", "{直近ポスト}", "{過去ポスト}", "{直近ツイート}",
+                "{プロフィール情報}", "{プロフィール文章}", "{直近ポスト}", "{過去ポスト}", "{過去の投稿}", "{直近ツイート}", "{過去ツイート}",
                 "{引用元ポスト}", "{引用ポスト}", "{自分のアカウント}"
             )
         )
@@ -863,7 +866,7 @@ class AIGenerator:
         filled_untagged = False
         has_body_data = ("{投稿情報}" in raw_pattern) or ("{投稿本文}" in raw_pattern)
         has_parent_data = ("{投稿情報}" in raw_pattern) or ("{元ポスト}" in raw_pattern)
-        has_recent_data = any(t in raw_pattern for t in ("{投稿情報}", "{直近ポスト}", "{過去ポスト}", "{直近ツイート}", "{過去ツイート}"))
+        has_recent_data = any(t in raw_pattern for t in ("{投稿情報}", "{直近ポスト}", "{過去ポスト}", "{過去の投稿}", "{直近ツイート}", "{過去ツイート}"))
         has_quoted_data = any(t in raw_pattern for t in ("{投稿情報}", "{引用元ポスト}", "{引用ポスト}", "{引用元}"))
 
         display_author = (
@@ -872,13 +875,109 @@ class AIGenerator:
             else f"{safe_name} (@{safe_author_id})"
         )
         eff_media_val = raw_media.strip() if raw_media and raw_media.strip() else "なし（または取得不可）"
-        eff_profile_val = raw_profile.strip() if raw_profile and raw_profile.strip() else "不明（取得不可）"
+        eff_profile_val = raw_profile.strip() if raw_profile and raw_profile.strip() else "なし（または取得不可）"
         eff_recent_val = raw_recent_posts.strip() if raw_recent_posts and raw_recent_posts.strip() else "なし（または取得不可）"
         eff_quoted_val = safe_quoted.strip() if safe_quoted and safe_quoted.strip() else "なし"
 
+        def _match_label_val(label_raw_str: str) -> tuple:
+            label_base = re.sub(
+                r'[（(][^）)]*(?:取得|任意|可能|場合|\d+件)[^）)]*[）)]\s*$',
+                '',
+                label_raw_str,
+            ).strip()
+            label_key = re.sub(r'[\s　_・/]+', '', label_base).lower()
+            label_key_nono = label_key.replace("の", "")
+            if label_key_nono in (
+                "xアカウント名", "xアカウント", "アカウント表示名", "表示名",
+                "投稿者", "投稿者名", "投稿者名前", "投稿アカウント", "アカウント名", "ユーザー名", "投稿主", "対象者", "対象アカウント", "返信者"
+            ):
+                return display_author, False, None
+            if label_key_nono in ("投稿者id", "ユーザーid", "アカウントid", "スクリーンネーム", "対象者id", "xアカウントid"):
+                return f"@{safe_author_id}", False, None
+            if label_key_nono in ("投稿url", "ツイートurl", "ポストurl", "対象url", "対象投稿url", "元ポストurl", "url"):
+                return safe_url, False, None
+            if label_key_nono in (
+                "投稿本文", "ツイート本文", "ポスト本文", "投稿内容", "ツイート内容", "ポスト内容", "本文",
+                "対象投稿本文", "対象ポスト本文", "対象ツイート本文", "対象投稿内容",
+                "対象者返信本文", "対象者返信内容", "対象者投稿本文", "対象者投稿内容",
+                "対象返信本文", "対象返信内容", "返信本文", "返信内容", "リプライ本文", "リプライ内容"
+            ):
+                return f'\n"""\n{safe_post_body}\n"""', True, "body"
+            if label_key_nono in (
+                "元ポスト", "元ツイート", "親ポスト", "親ツイート", "会話元ポスト", "会話元ツイート",
+                "元ポスト本文", "元ツイート本文", "元ポスト内容", "元ツイート内容",
+                "親ポスト本文", "親ツイート本文", "親ポスト内容", "親ツイート内容"
+            ):
+                if safe_parent:
+                    return f'\n"""\n{safe_parent}\n"""', True, "parent"
+                return "なし（通常の単独投稿／対象投稿が元ポスト）", False, "parent"
+            if label_key_nono in (
+                "投稿画像添付情報", "画像添付情報", "添付情報", "画像情報", "投稿画像", "添付",
+                "メディア情報", "投稿画像動画添付情報", "画像動画", "添付画像", "添付メディア"
+            ):
+                return eff_media_val, False, None
+            if label_key_nono in (
+                "プロフィール文章", "プロフ文章", "プロフ文", "プロフ",
+                "プロフィール情報", "プロフィール", "自己紹介", "プロフィール文", "プロフィール内容",
+                "対象者プロフィール", "対象者プロフィール情報", "投稿者プロフィール", "投稿者プロフィール情報",
+                "相手プロフィール", "アカウントプロフィール", "bio"
+            ):
+                return eff_profile_val, False, None
+            if label_key_nono in (
+                "過去投稿", "直近ポスト", "過去ポスト", "直近ツイート", "過去ツイート", "直近投稿",
+                "過去投稿10件", "過去ポスト10件", "直近ポスト10件", "直近投稿10件",
+                "相手直近ポスト", "対象者直近ポスト", "投稿者直近ポスト", "タイムライン"
+            ):
+                if raw_recent_posts.strip():
+                    return f'\n"""\n{eff_recent_val}\n"""', True, "recent"
+                return eff_recent_val, False, "recent"
+            if label_key_nono in ("引用元ポスト", "引用元ツイート", "引用ポスト", "引用ツイート", "引用元"):
+                if safe_quoted.strip():
+                    return f'\n"""\n{eff_quoted_val}\n"""', True, "quoted"
+                return eff_quoted_val, False, "quoted"
+            if label_key_nono in ("自分アカウント", "送信元アカウント", "使用アカウント", "自アカウント"):
+                return f"@{safe_my_acc}", False, None
+            return None, False, None
+
+        def _is_target_info_header(line_s: str) -> bool:
+            t = re.sub(r'^[\s・\-*＊■◆●▶▷▪▫]*(?:\d+\s*[\.．]\s*)?【?\s*', '', line_s).strip()
+            t = re.sub(r'\s*】?\s*$', '', t).strip()
+            return t in ("対象の投稿情報", "対象投稿情報")
+
+        raw_lines = rendered.splitlines()
         out_lines = []
-        for line in rendered.splitlines():
+        for idx_l, line in enumerate(raw_lines):
             s = line.strip()
+            if _is_target_info_header(s):
+                # 直後に箇条書き項目名（Xアカウント名・プロフィール文章等）が続いている場合はヘッダのみ残し、
+                # 単独行（「7. 対象の投稿情報」のみ）であれば一式を自動展開する
+                has_child_labels = False
+                for nxt_line in raw_lines[idx_l + 1: idx_l + 8]:
+                    ns = nxt_line.strip()
+                    if not ns:
+                        continue
+                    if re.match(r'^\d+\s*[\.．]\s*【', ns):
+                        break
+                    nm_pref = re.match(r'^(\s*[・\-*＊■◆●▶▷▪▫]\s*|\s*)', nxt_line)
+                    npref = nm_pref.group(1) if nm_pref else ""
+                    nbp = nxt_line[len(npref):].strip()
+                    nm_col = re.match(r'^(.*?)[:：]\s*(.*)$', nbp)
+                    nlbl = nm_col.group(1).strip() if nm_col else nbp
+                    mv_chk, _, _ = _match_label_val(nlbl)
+                    if mv_chk is not None:
+                        has_child_labels = True
+                        break
+                if has_child_labels:
+                    out_lines.append(line)
+                else:
+                    out_lines.append(default_context_block)
+                    filled_untagged = True
+                    has_body_data = True
+                    has_parent_data = True
+                    has_recent_data = True
+                    has_quoted_data = True
+                continue
+
             if (
                 not s
                 or len(s) > 45
@@ -899,64 +998,37 @@ class AIGenerator:
                 continue
 
             label_raw = m_colon.group(1).strip() if m_colon else body_part
-            label_base = re.sub(r'[（(][^）)]*(?:取得|任意|可能|場合)[^）)]*[）)]\s*$', '', label_raw).strip()
-            label_key = re.sub(r'[\s　_・/]+', '', label_base).lower()
-            label_key_nono = label_key.replace("の", "")
-
-            matched_val = None
-            is_block_val = False
-            if label_key_nono in ("投稿者", "投稿者名", "投稿者名前", "投稿アカウント", "アカウント名", "ユーザー名", "投稿主", "対象者", "対象アカウント", "返信者"):
-                matched_val = display_author
-            elif label_key_nono in ("投稿者id", "ユーザーid", "アカウントid", "スクリーンネーム", "対象者id"):
-                matched_val = f"@{safe_author_id}"
-            elif label_key_nono in ("投稿url", "ツイートurl", "ポストurl", "対象url", "対象投稿url", "元ポストurl", "url"):
-                matched_val = safe_url
-            elif label_key_nono in (
-                "投稿本文", "ツイート本文", "ポスト本文", "投稿内容", "ツイート内容", "ポスト内容", "本文",
-                "対象投稿本文", "対象ポスト本文", "対象ツイート本文", "対象投稿内容",
-                "対象者返信本文", "対象者返信内容", "対象者投稿本文", "対象者投稿内容",
-                "対象返信本文", "対象返信内容", "返信本文", "返信内容", "リプライ本文", "リプライ内容"
-            ):
-                matched_val = f'\n"""\n{safe_post_body}\n"""'
-                is_block_val = True
+            matched_val, is_block_val, flag_kind = _match_label_val(label_raw)
+            if flag_kind == "body":
                 has_body_data = True
-            elif label_key_nono in (
-                "元ポスト", "元ツイート", "親ポスト", "親ツイート", "会話元ポスト", "会話元ツイート",
-                "元ポスト本文", "元ツイート本文", "元ポスト内容", "元ツイート内容",
-                "親ポスト本文", "親ツイート本文", "親ポスト内容", "親ツイート内容"
-            ):
+            elif flag_kind == "parent":
                 has_parent_data = True
-                if safe_parent:
-                    matched_val = f'\n"""\n{safe_parent}\n"""'
-                    is_block_val = True
-                else:
-                    matched_val = "なし（通常の単独投稿／対象投稿が元ポスト）"
-            elif label_key_nono in (
-                "投稿画像添付情報", "画像添付情報", "添付情報", "画像情報", "投稿画像", "添付",
-                "メディア情報", "投稿画像動画添付情報", "画像動画", "添付画像", "添付メディア"
-            ):
-                matched_val = eff_media_val
-            elif label_key_nono in (
-                "プロフィール情報", "プロフィール", "自己紹介", "プロフィール文", "プロフィール内容",
-                "対象者プロフィール", "対象者プロフィール情報", "投稿者プロフィール", "投稿者プロフィール情報",
-                "相手プロフィール", "アカウントプロフィール", "bio"
-            ):
-                matched_val = eff_profile_val
-            elif label_key_nono in (
-                "直近ポスト", "過去ポスト", "直近ツイート", "過去ツイート", "直近投稿", "過去投稿",
-                "相手直近ポスト", "対象者直近ポスト", "投稿者直近ポスト", "タイムライン"
-            ):
+            elif flag_kind == "recent":
                 has_recent_data = True
-                matched_val = f'\n"""\n{eff_recent_val}\n"""' if raw_recent_posts.strip() else eff_recent_val
-                is_block_val = bool(raw_recent_posts.strip())
-            elif label_key_nono in ("引用元ポスト", "引用元ツイート", "引用ポスト", "引用ツイート", "引用元"):
+            elif flag_kind == "quoted":
                 has_quoted_data = True
-                matched_val = f'\n"""\n{eff_quoted_val}\n"""' if safe_quoted.strip() else eff_quoted_val
-                is_block_val = bool(safe_quoted.strip())
-            elif label_key_nono in ("自分アカウント", "送信元アカウント", "使用アカウント", "自アカウント"):
-                matched_val = f"@{safe_my_acc}"
 
-            if matched_val is not None:
+            # コロン付き見出し行（「・投稿本文:」「・過去の投稿:」等）の直後に
+            # タグ展開済みの複数行本文（""" や 1. ... 等）が既に続いている場合は二重出力しない
+            already_has_next_body = False
+            if matched_val is not None and m_colon:
+                for nxt_line in raw_lines[idx_l + 1:]:
+                    ns = nxt_line.strip()
+                    if not ns:
+                        continue
+                    if _is_target_info_header(ns) or ns.startswith("【") or re.match(r'^\d+\s*[\.．]\s*【', ns):
+                        break
+                    if re.match(r'^\s*[・\-*＊■◆●▶▷▪▫]', nxt_line):
+                        break
+                    nbp = nxt_line.strip()
+                    nm_col = re.match(r'^(.*?)[:：]\s*(.*)$', nbp)
+                    nlbl = nm_col.group(1).strip() if nm_col else nbp
+                    if _match_label_val(nlbl)[0] is not None:
+                        break
+                    already_has_next_body = True
+                    break
+
+            if matched_val is not None and not already_has_next_body:
                 filled_untagged = True
                 clean_lbl = label_raw.rstrip(":：").strip()
                 if is_block_val:
@@ -967,17 +1039,19 @@ class AIGenerator:
                 out_lines.append(line)
 
         result = "\n".join(out_lines)
-        if safe_parent and not has_parent_data:
-            result += f'\n\n【元ポスト（会話の前提）】\n"""\n{safe_parent}\n"""'
-        if safe_quoted and not has_quoted_data:
-            result += f'\n\n【引用元ポスト】\n"""\n{safe_quoted}\n"""'
-        if raw_recent_posts.strip() and not has_recent_data:
-            result += f'\n\n【対象者の直近ポスト（プロフィール閲覧取得）】\n"""\n{raw_recent_posts.strip()}\n"""'
+        if append_fallback_when_unmatched or had_tag or filled_untagged:
+            if safe_parent and not has_parent_data:
+                result += f'\n\n【元ポスト（会話の前提）】\n"""\n{safe_parent}\n"""'
+            if safe_quoted and not has_quoted_data:
+                result += f'\n\n【引用元ポスト】\n"""\n{safe_quoted}\n"""'
+            if raw_recent_posts.strip() and not has_recent_data:
+                result += f'\n\n【過去の投稿（直近最大10件）】\n"""\n{raw_recent_posts.strip()}\n"""'
 
         if not had_tag:
             if not filled_untagged:
-                result = f"{result}\n\n{default_context_block}".strip()
-            elif not has_body_data:
+                if append_fallback_when_unmatched:
+                    result = f"{result}\n\n{default_context_block}".strip()
+            elif not has_body_data and append_fallback_when_unmatched:
                 result = f'{result}\n\n【対象の投稿本文】\n"""\n{safe_post_body}\n"""'.strip()
 
         return result
@@ -1033,7 +1107,11 @@ class AIGenerator:
             seen_rs = set()
             for rs_item in (recent_sent_messages or []):
                 rs_s = re.sub(r"\s+", " ", str(rs_item or "")).strip()
-                if rs_s and rs_s not in seen_rs:
+                if not rs_s:
+                    continue
+                if AIGenerator.detect_skip_response(rs_s)[0] or AIGenerator.detect_ai_refusal_response(rs_s)[0]:
+                    continue
+                if rs_s not in seen_rs:
                     seen_rs.add(rs_s)
                     recent_sent_clean.append(rs_s[:200])
                 if len(recent_sent_clean) >= 12:
@@ -1058,21 +1136,29 @@ class AIGenerator:
         safe_recent = raw_recent_block if raw_recent_block else "なし"
         safe_author_id = (author_id or safe_name).lstrip("@").strip() or "ユーザー"
         safe_my_acc = my_account_id.lstrip("@").strip() or "未設定"
+        display_author = (
+            f"@{safe_author_id}"
+            if (not safe_name or safe_name.lstrip("@").lower() == safe_author_id.lower())
+            else f"{safe_name} (@{safe_author_id})"
+        )
 
         extra_ctx_lines = ""
         if raw_media_str:
             extra_ctx_lines += f"\n・投稿画像・添付情報: {raw_media_str}"
-        if raw_profile_str:
-            extra_ctx_lines += f"\n・プロフィール情報: {raw_profile_str}"
 
         quoted_ctx_block = f'\n\n【引用元ポスト】\n"""\n{raw_quoted_str}\n"""' if raw_quoted_str else ""
-        recent_ctx_block = f'\n\n【対象者の直近ポスト（プロフィール閲覧取得 {len(recent_posts_clean)}件）】\n"""\n{raw_recent_block}\n"""' if raw_recent_block else ""
+        recent_ctx_block = (
+            f'\n\n【過去の投稿（直近{len(recent_posts_clean)}件 / 最大10件）】\n"""\n{raw_recent_block}\n"""'
+            if raw_recent_block
+            else "\n\n・過去の投稿: なし（または取得不可）"
+        )
 
         if has_parent:
             safe_post_body = post_text.strip() if post_text and post_text.strip() else "（返信本文取得不可・元ポストや対象者に合わせて自然な共感メッセージを作成）"
             default_context_block = f"""【対象の投稿情報（やり取り・返信への反応）】
-・投稿者: @{safe_name}
-・投稿URL: {safe_url}{extra_ctx_lines}
+・Xアカウント名: {display_author}
+・投稿URL: {safe_url}
+・プロフィール文章: {safe_profile}{extra_ctx_lines}
 
 【元ポスト（会話の前提）】
 \"\"\"
@@ -1087,8 +1173,9 @@ class AIGenerator:
         else:
             safe_post_body = post_text.strip() if post_text and post_text.strip() else "（投稿本文取得不可・投稿者名や文脈に合わせて自然な応援/共感メッセージを作成）"
             default_context_block = f"""【対象の投稿情報】
-・投稿者: @{safe_name}
-・投稿URL: {safe_url}{extra_ctx_lines}
+・Xアカウント名: {display_author}
+・投稿URL: {safe_url}
+・プロフィール文章: {safe_profile}{extra_ctx_lines}
 ・投稿本文:
 \"\"\"
 {safe_post_body}
@@ -1098,13 +1185,16 @@ class AIGenerator:
         def _apply_tags(tmpl: str) -> str:
             out = (tmpl or "").replace("{アクション}", action_label)
             out = out.replace("{投稿情報}", default_context_block)
+            out = out.replace("{Xアカウント名}", display_author)
             out = out.replace("{投稿者ID}", safe_author_id)
             out = out.replace("{投稿者}", safe_name)
             out = out.replace("{投稿URL}", safe_url)
             out = out.replace("{投稿本文}", safe_post_body)
             out = out.replace("{添付情報}", safe_media)
             out = out.replace("{画像情報}", safe_media)
+            out = out.replace("{プロフィール文章}", safe_profile)
             out = out.replace("{プロフィール情報}", safe_profile)
+            out = out.replace("{過去の投稿}", safe_recent)
             out = out.replace("{直近ポスト}", safe_recent)
             out = out.replace("{過去ポスト}", safe_recent)
             out = out.replace("{直近ツイート}", safe_recent)
@@ -1217,6 +1307,40 @@ class AIGenerator:
                     fp_raw = str(prompt_config.get("free_prompt", "") or "").strip()
                     if fp_raw and not _is_off_val(fp_raw):
                         fp_txt = _apply_tags(fp_raw).strip()
+                        has_fp_target_trigger = (
+                            ("対象の投稿情報" in fp_raw)
+                            or ("対象投稿情報" in fp_raw)
+                            or any(
+                                lbl in fp_raw
+                                for lbl in (
+                                    "Xアカウント名", "プロフィール文章", "過去の投稿",
+                                    "過去投稿", "直近ポスト", "過去ポスト", "投稿本文",
+                                )
+                            )
+                        )
+                        if fp_txt and has_fp_target_trigger:
+                            # free_prompt内に「7. 対象の投稿情報」や「・Xアカウント名 / ・プロフィール文章 / ・投稿本文 / ・過去の投稿」が含まれる場合のみ自動差し込み
+                            # （普通の文章だけの場合は余計なブロックを末尾に足さないよう、ラベル一致行および単独「対象の投稿情報」行のみ展開）
+                            fp_expanded = AIGenerator._render_post_format_with_auto_fill(
+                                pattern=fp_raw,
+                                apply_tags_fn=_apply_tags,
+                                default_context_block=default_context_block,
+                                safe_name=safe_name,
+                                safe_author_id=safe_author_id,
+                                safe_url=safe_url,
+                                safe_post_body=safe_post_body,
+                                safe_parent=safe_parent,
+                                raw_media=raw_media_str,
+                                raw_profile=raw_profile_str,
+                                safe_my_acc=safe_my_acc,
+                                raw_recent_posts=raw_recent_block,
+                                safe_quoted=raw_quoted_str,
+                                append_fallback_when_unmatched=False,
+                            )
+                            # もし_render_post_format_with_auto_fillが末尾に自動でdefault_context_blockを足さずに、
+                            # かつfree_prompt内にサブ項目がない単独の箇条書き等のみだった場合だけガード
+                            if fp_expanded:
+                                fp_txt = fp_expanded
                         if fp_txt:
                             if numbered_idx == 0:
                                 output_parts.append(fp_txt)
@@ -3806,54 +3930,199 @@ class AIDedicatedWindowManager:
 
         normalized_prompt = cls._input_multiline_prompt(ai_page, input_el, prompt)
         prompt_ws = " ".join(normalized_prompt.split())
+        prompt_head_ws = prompt_ws[:min(20, len(prompt_ws))]
         time.sleep(0.5)
 
-        def _try_trigger_send(wait_btn_sec: float = 2.2) -> bool:
+        def _is_prompt_still_unsent() -> bool:
+            if cls._detect_streaming_active(ai_page, stop_selectors):
+                return False
+            cur_in = " ".join(cls._read_input_value(input_el).split())
+            if not cur_in:
+                return False
+            if prompt_head_ws:
+                return prompt_head_ws in cur_in
+            return len(cur_in) >= min(12, len(prompt_ws))
+
+        def _is_usable_send_btn(btn) -> bool:
+            try:
+                if not btn.is_visible() or not btn.is_enabled():
+                    return False
+                return bool(btn.evaluate("""(el) => {
+                    if (!el) return false;
+                    if (el.disabled) return false;
+                    const ad = (el.getAttribute('aria-disabled') || '').toLowerCase();
+                    if (ad === 'true') return false;
+                    const cs = window.getComputedStyle(el);
+                    if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none') return false;
+                    const al = ((el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '') + ' ' + (el.innerText || '')).toLowerCase();
+                    if (/stop|停止|中断|cancel|microphone|音声|マイク|attach|添付|upload|アップロード/.test(al) && !/send|submit|送信|送る/.test(al)) return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 4 && r.height > 4;
+                }"""))
+            except Exception:
+                return False
+
+        def _click_btn_with_mouse_fallback(btn, use_force: bool = False) -> bool:
+            try:
+                btn.scroll_into_view_if_needed(timeout=1500)
+            except Exception:
+                pass
+            clicked = False
+            try:
+                btn.click(timeout=2800, force=use_force)
+                clicked = True
+            except Exception:
+                clicked = False
+            if not clicked or use_force:
+                try:
+                    box = btn.bounding_box()
+                    if box and box.get("width", 0) > 2 and box.get("height", 0) > 2:
+                        ai_page.mouse.click(box["x"] + box["width"] / 2.0, box["y"] + box["height"] / 2.0)
+                        clicked = True
+                except Exception:
+                    pass
+            if not clicked:
+                try:
+                    btn.evaluate("(el) => { try { el.click(); } catch(e) {} }")
+                    clicked = True
+                except Exception:
+                    pass
+            return clicked
+
+        def _try_trigger_send(wait_btn_sec: float = 2.2, use_force: bool = False) -> bool:
             send_deadline = time.time() + wait_btn_sec
             while time.time() < send_deadline:
                 for ssel in send_selectors:
                     try:
                         sbtn = ai_page.locator(ssel)
-                        cnt = min(sbtn.count(), 4)
+                        cnt = min(sbtn.count(), 5)
                         for idx in range(cnt):
                             btn = sbtn.nth(idx)
-                            if btn.is_visible() and btn.is_enabled():
-                                btn.click(timeout=3000)
-                                return True
+                            if _is_usable_send_btn(btn):
+                                if _click_btn_with_mouse_fallback(btn, use_force=use_force):
+                                    return True
                     except Exception:
                         continue
                 time.sleep(0.25)
             return False
 
-        sent = _try_trigger_send(wait_btn_sec=2.2)
-        if not sent:
+        def _try_composer_geometry_send() -> bool:
+            """入力欄を内包するコンポーザー枠の右下にある送信ボタン(↑等)をDOM構造から特定してクリック"""
             try:
-                input_el.click(timeout=2000)
-            except Exception:
-                pass
-            try:
-                ai_page.keyboard.press("Enter")
-            except Exception:
-                pass
+                cand = input_el.evaluate("""(el) => {
+                    if (!el) return null;
+                    const inRect = el.getBoundingClientRect();
+                    let cur = el.parentElement;
+                    let bestContainer = null;
+                    for (let depth = 0; depth < 8 && cur; depth++) {
+                        const tag = (cur.tagName || '').toUpperCase();
+                        if (tag === 'BODY' || tag === 'HTML' || tag === 'MAIN') break;
+                        const r = cur.getBoundingClientRect();
+                        const btns = cur.querySelectorAll('button, [role="button"], input[type="submit"]');
+                        if (r.width >= 200 && r.height >= 40 && r.height <= Math.max(780, inRect.height + 240) && btns.length >= 1) {
+                            bestContainer = cur;
+                            if (btns.length >= 2) break;
+                        }
+                        cur = cur.parentElement;
+                    }
+                    if (!bestContainer) bestContainer = el.parentElement || document.body;
+                    const cRect = bestContainer.getBoundingClientRect();
+                    const allBtns = Array.from(bestContainer.querySelectorAll('button, [role="button"], input[type="submit"]'));
+                    let bestBtn = null;
+                    let bestScore = -1e9;
+                    for (const b of allBtns) {
+                        if (el.contains(b)) continue;
+                        if (b.disabled) continue;
+                        if ((b.getAttribute('aria-disabled') || '').toLowerCase() === 'true') continue;
+                        if (b.getAttribute('aria-haspopup')) continue;
+                        const cs = window.getComputedStyle(b);
+                        if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.pointerEvents === 'none' || parseFloat(cs.opacity || '1') <= 0.05) continue;
+                        const r = b.getBoundingClientRect();
+                        if (r.width < 12 || r.height < 12 || r.width > 180 || r.height > 90) continue;
+                        const txt = (b.innerText || b.textContent || '').trim();
+                        const al = ((b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '') + ' ' + (b.getAttribute('mattooltip') || '') + ' ' + (b.getAttribute('data-testid') || '') + ' ' + (typeof b.className === 'string' ? b.className : '')).toLowerCase();
+                        const iconTxt = Array.from(b.querySelectorAll('mat-icon, svg, span')).map(x => ((x.getAttribute('fonticon') || '') + ' ' + (x.getAttribute('data-mat-icon-name') || '') + ' ' + (x.textContent || ''))).join(' ').toLowerCase();
+                        const meta = (al + ' ' + iconTxt + ' ' + txt.toLowerCase());
+                        if (/mic|voice|audio|マイク|音声|attach|upload|add_circle|plus|追加|添付|画像|mode|自動モード|model|モデル|expand|fullscreen|拡大|close|閉じる|copy|コピー|stop|停止|cancel|中断/.test(meta) && !/send|submit|送信|送る/.test(meta)) continue;
+                        if (txt.length > 8 && !/送信|send|submit|run|生成|実行/i.test(txt)) continue;
 
-        # ラグのあるSPAでは送信直後にまだテキストが入力欄に残る場合があるため、未送信なら再送を実行
-        time.sleep(0.8)
-        prompt_head_ws = prompt_ws[:min(20, len(prompt_ws))]
-        cur_input_ws = " ".join(cls._read_input_value(input_el).split())
-        if prompt_head_ws and prompt_head_ws in cur_input_ws and not cls._detect_streaming_active(ai_page, stop_selectors):
-            if not _try_trigger_send(wait_btn_sec=1.6):
+                        let score = 0;
+                        // 右下にあるボタンほど送信ボタンの可能性が高い
+                        score += (r.right - cRect.left) * 0.5;
+                        score += (r.bottom >= inRect.top ? 120 : 0);
+                        if (!txt && (b.querySelector('svg, mat-icon') || b.type === 'submit')) score += 150;
+                        if (b.type === 'submit') score += 220;
+                        if (/send|submit|arrow_upward|north|送信|送る/.test(meta)) score += 400;
+                        const bg = (cs.backgroundColor || '').toLowerCase();
+                        if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') score += 160;
+                        if (score > bestScore) {
+                            bestScore = score;
+                            bestBtn = b;
+                        }
+                    }
+                    if (!bestBtn) return null;
+                    bestBtn.scrollIntoView({ block: 'center', inline: 'nearest' });
+                    const br = bestBtn.getBoundingClientRect();
+                    return { cx: br.left + br.width / 2.0, cy: br.top + br.height / 2.0 };
+                }""")
+                if cand and isinstance(cand, dict) and cand.get("cx") is not None:
+                    ai_page.mouse.click(float(cand["cx"]), float(cand["cy"]))
+                    return True
+            except Exception:
+                pass
+            return False
+
+        def _focus_end_and_press_keys():
+            try:
+                input_el.evaluate("""(el) => {
+                    try {
+                        el.focus();
+                        if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
+                            const n = (el.value || '').length;
+                            el.setSelectionRange(n, n);
+                        } else if (window.getSelection && document.createRange) {
+                            const range = document.createRange();
+                            range.selectNodeContents(el);
+                            range.collapse(false);
+                            const sel = window.getSelection();
+                            sel.removeAllRanges();
+                            sel.addRange(range);
+                        }
+                    } catch(e) {}
+                }""")
+            except Exception:
                 try:
-                    input_el.click(timeout=2000)
-                    ai_page.keyboard.press("Enter")
+                    input_el.click(timeout=1500)
                 except Exception:
                     pass
-                time.sleep(0.4)
-                cur_input_ws2 = " ".join(cls._read_input_value(input_el).split())
-                if prompt_head_ws in cur_input_ws2:
-                    try:
-                        ai_page.keyboard.press("Control+Enter")
-                    except Exception:
-                        pass
+            for key_combo in ("Enter", "Control+Enter"):
+                try:
+                    ai_page.keyboard.press(key_combo)
+                except Exception:
+                    pass
+                time.sleep(0.55)
+                if not _is_prompt_still_unsent():
+                    return True
+            return False
+
+        # 送信ステップ1: 明示的セレクタで送信クリック
+        _try_trigger_send(wait_btn_sec=2.0, use_force=False)
+        time.sleep(0.75)
+
+        # 送信ステップ2: 未送信ならコンポーザー右下の送信アイコン(↑等)を座標クリック
+        if _is_prompt_still_unsent():
+            _try_composer_geometry_send()
+            time.sleep(0.75)
+
+        # 送信ステップ3: まだ未送信なら強制クリック + 末尾フォーカス Enter / Control+Enter + 再座標クリック
+        if _is_prompt_still_unsent():
+            _try_trigger_send(wait_btn_sec=1.4, use_force=True)
+            time.sleep(0.6)
+        if _is_prompt_still_unsent():
+            _focus_end_and_press_keys()
+        if _is_prompt_still_unsent():
+            _try_composer_geometry_send()
+            time.sleep(0.5)
 
         def _is_loading_placeholder(val: str) -> bool:
             return AIGenerator.is_loading_placeholder(val)
@@ -4083,6 +4352,7 @@ class AIDedicatedWindowManager:
                 'div.ql-editor[contenteditable="true"]',
                 'rich-textarea div[contenteditable="true"]',
                 'div[role="textbox"][contenteditable="true"]',
+                'div[contenteditable="true"]',
                 'textarea[placeholder*="Gemini"]',
                 'textarea',
             ]
@@ -4132,19 +4402,49 @@ class AIDedicatedWindowManager:
                     'model-response .model-response-text',
                     'model-response',
                     'message-content',
+                    '[data-message-author-role="model"]',
+                    '[data-message-author-role="assistant"]',
                     '.response-content',
+                    '[class*="model-response"]',
+                    '[class*="assistant-message"]',
+                    '.markdown',
+                    '.prose',
+                    'main article',
                 ],
                 send_selectors=[
                     'button[aria-label*="プロンプトを送信"]',
+                    'button[aria-label*="メッセージを送信"]',
                     'button[aria-label*="送信"]',
-                    'button[aria-label*="Send"]',
+                    'button[aria-label*="Send" i]',
+                    'button[aria-label*="Submit" i]',
+                    'button[title*="送信"]',
+                    'button[title*="Send" i]',
+                    'button[mattooltip*="送信"]',
+                    'button[mattooltip*="Send" i]',
                     'button.send-button',
                     'button[data-testid="send-button"]',
+                    'button[data-testid*="send" i]',
+                    'button[type="submit"]',
+                    '.send-button-container button',
+                    'button:has(mat-icon[data-mat-icon-name="send"])',
+                    'button:has(mat-icon[fonticon="send"])',
+                    'button:has(mat-icon[data-mat-icon-name="arrow_upward"])',
+                    'button:has(mat-icon[fonticon="arrow_upward"])',
+                    'button:has(mat-icon[data-mat-icon-name="north"])',
+                    '[role="button"][aria-label*="送信"]',
+                    '[role="button"][aria-label*="Send" i]',
+                    '[role="button"][aria-label*="Submit" i]',
                 ],
                 stop_selectors=[
                     'button[aria-label*="回答を停止"]',
+                    'button[aria-label*="生成を停止"]',
                     'button[aria-label*="停止"]',
-                    'button[aria-label*="Stop"]',
+                    'button[aria-label*="中断"]',
+                    'button[aria-label*="Stop" i]',
+                    'button[aria-label*="Cancel" i]',
+                    'button:has(mat-icon[fonticon="stop"])',
+                    'button:has(mat-icon[data-mat-icon-name="stop"])',
+                    'button:has(mat-icon[fonticon="stop_circle"])',
                 ],
                 service_label="Gemini Web"
             )

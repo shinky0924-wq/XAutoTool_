@@ -5236,13 +5236,15 @@ class ConfigManager:
                     "・絵文字は必要な場合のみ0〜2個"
                 ),
                 "post_format": (
-                    "・投稿者: @{投稿者}\n"
+                    "・Xアカウント名: {Xアカウント名}\n"
                     "・投稿URL: {投稿URL}\n"
-                    "・プロフィール: {プロフィール情報}\n"
+                    "・プロフィール文章: {プロフィール文章}\n"
                     "・投稿本文:\n"
                     "\"\"\"\n"
                     "{投稿本文}\n"
-                    "\"\"\""
+                    "\"\"\"\n"
+                    "・過去の投稿:\n"
+                    "{過去の投稿}"
                 ),
                 "no_send_condition": (
                     "・明らかな同業他店舗のスカウト、斡旋業者、スパムBotと判断できる相手には送信しない\n"
@@ -5316,12 +5318,15 @@ class ConfigManager:
                     "・絵文字は必要な場合のみ0〜2個"
                 ),
                 "post_format": (
-                    "・投稿者: @{投稿者}\n"
+                    "・Xアカウント名: {Xアカウント名}\n"
                     "・投稿URL: {投稿URL}\n"
+                    "・プロフィール文章: {プロフィール文章}\n"
                     "・投稿本文:\n"
                     "\"\"\"\n"
                     "{投稿本文}\n"
-                    "\"\"\""
+                    "\"\"\"\n"
+                    "・過去の投稿:\n"
+                    "{過去の投稿}"
                 ),
                 "no_send_condition": (
                     "・攻撃的・炎上目的・政治/宗教論争・スパムBot投稿には引用投稿しない\n"
@@ -5396,12 +5401,15 @@ class ConfigManager:
                     "・絵文字は必要な場合のみ0〜2個"
                 ),
                 "post_format": (
-                    "・投稿者: @{投稿者}\n"
+                    "・Xアカウント名: {Xアカウント名}\n"
                     "・投稿URL: {投稿URL}\n"
+                    "・プロフィール文章: {プロフィール文章}\n"
                     "・投稿本文:\n"
                     "\"\"\"\n"
                     "{投稿本文}\n"
-                    "\"\"\""
+                    "\"\"\"\n"
+                    "・過去の投稿:\n"
+                    "{過去の投稿}"
                 ),
                 "no_send_condition": (
                     "・同業スカウト・斡旋業者・自動Bot・攻撃的な愚痴には返信しない\n"
@@ -6395,6 +6403,12 @@ class ConfigManager:
                     r_stat = str(r[idx_res] or "").strip().upper()
                     if r_stat and any(bad in r_stat for bad in ("FAILED", "ERROR", "SKIP", "REJECTED")):
                         continue
+                try:
+                    from ai_generator import AIGenerator
+                    if AIGenerator.detect_skip_response(body)[0] or AIGenerator.detect_ai_refusal_response(body)[0]:
+                        continue
+                except Exception:
+                    pass
                 if act_aliases and len(r) > idx_act:
                     row_act = str(r[idx_act] or "").strip().lower()
                     if row_act and row_act not in act_aliases:

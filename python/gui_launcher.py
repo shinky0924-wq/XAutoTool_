@@ -2271,7 +2271,7 @@ class AppLauncherGUI:
         self.txt_messages.insert(tk.END, f"AIエンジン: {p_eng} | 固定モデル: {p_mod or '(空欄: 既定自動)'} | 自動切替: {p_fb or '自動'}\n")
         self.txt_messages.insert(
             tk.END,
-            f"🎯 ターゲット自動選別: {tf_lbl_map.get(tf_m, tf_m)} | NGワード: {tf_ng_cnt}個 | プロフ+直近3件: {'ON' if self.current_target_filter_cfg.get('fetch_profile_and_posts', True) else 'OFF'} | 誤爆防止(テンプレ非送信): {'ON' if self.current_target_filter_cfg.get('strict_no_fallback', True) else 'OFF'}\n"
+            f"🎯 ターゲット自動選別: {tf_lbl_map.get(tf_m, tf_m)} | NGワード: {tf_ng_cnt}個 | プロフ+直近10件: {'ON' if self.current_target_filter_cfg.get('fetch_profile_and_posts', True) else 'OFF'} | 誤爆防止(テンプレ非送信): {'ON' if self.current_target_filter_cfg.get('strict_no_fallback', True) else 'OFF'}\n"
             f"   ・狙いたい条件: {self.current_target_filter_cfg.get('target_condition', '')}\n"
             f"   ・除外したい条件: {self.current_target_filter_cfg.get('exclude_condition', '')}\n\n"
         )
@@ -2552,7 +2552,7 @@ class AppLauncherGUI:
             if len(str(cfg.get("target_condition") or "")) > 36:
                 tgt_snip += "..."
             self._lbl_tf_summary.config(
-                text=f"狙い: 「{tgt_snip or '未設定'}」 | NGワード: {ng_cnt}個 | プロフ+直近3件: {prof_lbl} | 誤爆防止(テンプレ非送信): {strict_lbl}"
+                text=f"狙い: 「{tgt_snip or '未設定'}」 | NGワード: {ng_cnt}個 | プロフ+直近10件: {prof_lbl} | 誤爆防止(テンプレ非送信): {strict_lbl}"
             )
 
     def _set_target_filter_mode_from_gui(self, mode_val: str):

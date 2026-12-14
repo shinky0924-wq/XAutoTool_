@@ -3859,7 +3859,7 @@ class XBrowserController:
         except Exception:
             return ""
 
-    def _collect_visible_profile_tweets(self, page: Page, expected_screen_name: str = "", max_recent_posts: int = 4) -> dict:
+    def _collect_visible_profile_tweets(self, page: Page, expected_screen_name: str = "", max_recent_posts: int = 10) -> dict:
         """プロフィール画面上に現在描画されているポスト群を読み取る"""
         clean_target = normalize_screen_name(expected_screen_name)
         res_data = {
@@ -3871,7 +3871,7 @@ class XBrowserController:
         }
         try:
             raw = page.evaluate("""(args) => {
-                const maxPosts = Number(args.maxPosts || 4);
+                const maxPosts = Number(args.maxPosts || 10);
                 const expAuthor = String(args.expAuthor || '').toLowerCase();
                 const col = document.querySelector('div[data-testid="primaryColumn"]') || document;
                 const arts = Array.from(col.querySelectorAll('article[data-testid="tweet"]'));
@@ -3880,7 +3880,7 @@ class XBrowserController:
                 let firstOrigText = '';
                 let firstOrigMedia = '';
                 let firstOrigQuoted = '';
-                for (const art of arts.slice(0, 14)) {
+                for (const art of arts.slice(0, Math.max(24, maxPosts + 14))) {
                     try {
                         const fullTxt = (art.innerText || '');
                         const firstLines = fullTxt.split('\\n').slice(0, 3).join(' ');
@@ -3969,7 +3969,7 @@ class XBrowserController:
                             firstOrigMedia = mediaSummary;
                             firstOrigQuoted = quotedText;
                         }
-                        if (out.length >= maxPosts + 3 && firstOrigText) break;
+                        if (out.length >= maxPosts + 4 && firstOrigText) break;
                     } catch (e) {}
                 }
                 return { out, firstOrigUrl, firstOrigText, firstOrigMedia, firstOrigQuoted };
@@ -3984,8 +3984,8 @@ class XBrowserController:
             pass
         return res_data
 
-    def extract_profile_snapshot_from_current_page(self, expected_screen_name: str = "", max_recent_posts: int = 4, scroll_view: bool = False) -> dict:
-        """現在開いているプロフィール画面から自己紹介・表示名・直近ポスト（複数件・必要に応じ自然なスクロール閲覧付き）を一括抽出する"""
+    def extract_profile_snapshot_from_current_page(self, expected_screen_name: str = "", max_recent_posts: int = 10, scroll_view: bool = False) -> dict:
+        """現在開いているプロフィール画面から自己紹介・表示名・直近ポスト（最大10件・必要に応じ自然なスクロール閲覧付き）を一括抽出する"""
         clean_target = normalize_screen_name(expected_screen_name)
         key = clean_target.lower()
         snap = {
@@ -3997,6 +3997,7 @@ class XBrowserController:
             "latest_tweet_text": "",
             "latest_media_info": "",
             "latest_quoted_text": "",
+            "_max_attempted": int(max_recent_posts or 0),
         }
         try:
             page = self.ensure_page()
@@ -4013,7 +4014,8 @@ class XBrowserController:
                 merged_posts = []
                 seen_keys = set()
 
-                def _merge_pass(pass_data: dict):
+                def _merge_pass(pass_data: dict) -> int:
+                    added_cnt = 0
                     if not snap["latest_tweet_url"] and pass_data.get("first_orig_url"):
                         snap["latest_tweet_url"] = pass_data["first_orig_url"]
                     if not snap["latest_tweet_text"] and pass_data.get("first_orig_text"):
@@ -4029,25 +4031,35 @@ class XBrowserController:
                             continue
                         seen_keys.add(p_key)
                         merged_posts.append(p_line)
+                        added_cnt += 1
                         if len(merged_posts) >= max_recent_posts:
                             break
+                    return added_cnt
 
                 pass1 = self._collect_visible_profile_tweets(page, clean_target, max_recent_posts=max_recent_posts)
                 _merge_pass(pass1)
 
-                # プロフィールタイムラインを人間らしく少しスクロールして複数ツイートを読む
+                # プロフィールタイムラインを人間らしく少しスクロールして最大10件まで読む
                 if scroll_view and not self.detect_rate_limit_warning(page):
                     did_scroll = False
-                    for _scroll_try in range(2):
+                    empty_scrolls = 0
+                    max_scroll_tries = 5 if max_recent_posts > 4 else 2
+                    for _scroll_try in range(max_scroll_tries):
                         if len(merged_posts) >= max_recent_posts and snap["latest_tweet_text"]:
                             break
                         try:
-                            delta_y = random.randint(420, 680)
+                            delta_y = random.randint(520, 820)
                             page.mouse.wheel(0, delta_y)
                             did_scroll = True
                             time.sleep(random.uniform(0.75, 1.35))
                             pass_next = self._collect_visible_profile_tweets(page, clean_target, max_recent_posts=max_recent_posts)
-                            _merge_pass(pass_next)
+                            added_n = _merge_pass(pass_next)
+                            if added_n <= 0:
+                                empty_scrolls += 1
+                                if empty_scrolls >= 2:
+                                    break
+                            else:
+                                empty_scrolls = 0
                         except Exception:
                             break
                     if did_scroll:
@@ -4073,11 +4085,11 @@ class XBrowserController:
         self,
         target_screen_name: str = "",
         allow_navigate: bool = False,
-        max_recent_posts: int = 4,
+        max_recent_posts: int = 10,
         scroll_view: bool = True,
     ) -> dict:
         """
-        対象ユーザーのプロフィール情報＋直近ポスト（複数件・自然な閲覧スクロール付き）をキャッシュまたはプロフィール画面から取得する。
+        対象ユーザーのプロフィール情報＋直近ポスト（最大10件・自然な閲覧スクロール付き）をキャッシュまたはプロフィール画面から取得する。
         返り値: {"profile_info": str, "recent_posts": list[str], "display_name": str, "unavailable_reason": str, "latest_tweet_url": str, "latest_tweet_text": str, ...}
         """
         clean_target = normalize_screen_name(target_screen_name)
@@ -4098,7 +4110,11 @@ class XBrowserController:
         if cached and (
             cached.get("unavailable_reason")
             or (len(cached.get("recent_posts") or []) >= max(1, max_recent_posts))
-            or (cached.get("profile_info") and cached.get("recent_posts"))
+            or (
+                int(cached.get("_max_attempted") or 0) >= int(max_recent_posts or 0)
+                and (cached.get("profile_info") or cached.get("recent_posts"))
+            )
+            or (max_recent_posts <= 0 and cached.get("profile_info"))
         ):
             return dict(cached)
 
@@ -4107,7 +4123,10 @@ class XBrowserController:
             max_recent_posts=max_recent_posts,
             scroll_view=scroll_view,
         )
-        if cur_snap.get("profile_info") or cur_snap.get("recent_posts"):
+        if (
+            cur_snap.get("profile_info")
+            and (max_recent_posts <= 0 or len(cur_snap.get("recent_posts") or []) >= max(1, min(3, max_recent_posts)))
+        ) or len(cur_snap.get("recent_posts") or []) >= max(1, max_recent_posts):
             return cur_snap
 
         if not allow_navigate:
@@ -5360,7 +5379,7 @@ class XBrowserController:
         if not clean_target:
             return "", ""
         try:
-            snap = self.get_profile_snapshot(clean_target, allow_navigate=True, max_recent_posts=4, scroll_view=True)
+            snap = self.get_profile_snapshot(clean_target, allow_navigate=True, max_recent_posts=10, scroll_view=True)
             if isinstance(snap, dict):
                 if snap.get("unavailable_reason") or self.last_unavailable_reason:
                     return "", ""

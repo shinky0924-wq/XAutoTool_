@@ -1662,7 +1662,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         else:
             log("      ・自動削除・解除: すべてOFF")
         log(f"      ・DMパスコード: {'登録済み (暗号化DM自動認証有効)' if dm_passcode else '⚠️ 未登録'}")
-        log(f"      ・ターゲット自動選別: {tf_mode_label_map.get(tf_mode, tf_mode)}" + (f" (NGワード:{len(tf_ng_words)}個 / プロフ+直近3件:{'ON' if tf_fetch_profile else 'OFF'} / 誤爆防止:{'ON' if tf_strict_no_fallback else 'OFF'})" if tf_mode != "off" else ""))
+        log(f"      ・ターゲット自動選別: {tf_mode_label_map.get(tf_mode, tf_mode)}" + (f" (NGワード:{len(tf_ng_words)}個 / プロフ+直近10件:{'ON' if tf_fetch_profile else 'OFF'} / 誤爆防止:{'ON' if tf_strict_no_fallback else 'OFF'})" if tf_mode != "off" else ""))
         log(f"      ・アカウント次回周回待機: {account_min_sec:.0f}秒 〜 {account_max_sec:.0f}秒")
         log(f"      ・ターゲット間ランダム待機: {target_min_sec:.0f}秒 〜 {target_max_sec:.0f}秒")
         _eff_wu_lbl = {
@@ -2745,12 +2745,33 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         quoted_txt = (cached_quoted_text or "").strip()
 
                         eff_prompt_cfg = acc_dm_prompt_cfg if kind == "dm" else (acc_reply_prompt_cfg if kind == "reply" else acc_quote_prompt_cfg)
+                        fp_raw_cfg = str(eff_prompt_cfg.get("free_prompt", "") or "").strip()
                         pf_raw_cfg = str(eff_prompt_cfg.get("post_format", "__AUTO__") or "__AUTO__").strip()
-                        wants_media = ("{添付情報}" in pf_raw_cfg) or ("{画像情報}" in pf_raw_cfg) or ("添付" in pf_raw_cfg) or ("画像" in pf_raw_cfg)
-                        wants_profile = ("{プロフィール情報}" in pf_raw_cfg) or ("プロフィール" in pf_raw_cfg) or ("自己紹介" in pf_raw_cfg) or ("bio" in pf_raw_cfg.lower())
-                        wants_recent_posts = any(k in pf_raw_cfg for k in ("{直近ポスト}", "{過去ポスト}", "{直近ツイート}", "{過去ツイート}", "直近ポスト", "過去ポスト"))
-                        wants_parent = ("{元ポスト}" in pf_raw_cfg) or ("元ポスト" in pf_raw_cfg) or ("元ツイート" in pf_raw_cfg) or ("親ポスト" in pf_raw_cfg)
-                        wants_quoted = ("{引用元ポスト}" in pf_raw_cfg) or ("{引用ポスト}" in pf_raw_cfg) or ("引用元" in pf_raw_cfg)
+                        _off_tokens = {"off", "none", "false", "0", "なし", "無効", "不要", "使わない"}
+                        fp_active_txt = "" if fp_raw_cfg.lower() in _off_tokens else fp_raw_cfg
+                        pf_active_txt = "" if pf_raw_cfg.lower() in _off_tokens else pf_raw_cfg
+                        combined_prompt_cfg_txt = f"{fp_active_txt}\n{pf_active_txt}".strip()
+
+                        has_target_post_info_sec = (
+                            bool(pf_active_txt)
+                            or ("対象の投稿情報" in fp_active_txt)
+                            or ("対象投稿情報" in fp_active_txt)
+                            or ("{投稿情報}" in fp_active_txt)
+                        )
+                        wants_media = any(k in combined_prompt_cfg_txt for k in ("{添付情報}", "{画像情報}", "添付", "画像"))
+                        wants_profile = has_target_post_info_sec or any(
+                            k in combined_prompt_cfg_txt.lower()
+                            for k in ("{プロフィール情報}", "{プロフィール文章}", "プロフィール", "プロフ", "自己紹介", "bio")
+                        )
+                        wants_recent_posts = has_target_post_info_sec or any(
+                            k in combined_prompt_cfg_txt
+                            for k in (
+                                "{直近ポスト}", "{過去ポスト}", "{直近ツイート}", "{過去ツイート}", "{過去の投稿}",
+                                "直近ポスト", "過去ポスト", "過去の投稿", "過去投稿", "過去のポスト", "直近投稿", "過去ツイート", "直近ツイート",
+                            )
+                        )
+                        wants_parent = any(k in combined_prompt_cfg_txt for k in ("{元ポスト}", "元ポスト", "元ツイート", "親ポスト"))
+                        wants_quoted = any(k in combined_prompt_cfg_txt for k in ("{引用元ポスト}", "{引用ポスト}", "引用元"))
 
                         need_ctx_fetch = False
                         if tweet_url and "/status/" in tweet_url:
@@ -2782,19 +2803,20 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                     except Exception:
                                         post_txt = ""
 
-                        # プロフィール閲覧時は複数ツイートを見てからAIへ渡す (DMは必ずプロフ訪問 / 投稿未取得・明示指定時も訪問)
+                        # プロフィール閲覧時は表示名・プロフィール文章・過去の投稿(最大10件)を取得してからAIへ渡す
                         should_visit_profile = (
-                            (kind == "dm" and (not recent_posts_list or not profile_txt))
+                            has_target_post_info_sec
+                            or (kind == "dm" and (not recent_posts_list or not profile_txt))
                             or (not post_txt)
                             or wants_profile
                             or wants_recent_posts
                         )
-                        if target_screen_name and (should_visit_profile or not profile_txt or not recent_posts_list):
+                        if target_screen_name and (should_visit_profile or not profile_txt or len(recent_posts_list) < 10):
                             try:
                                 snap = browser_ctrl.get_profile_snapshot(
                                     target_screen_name,
                                     allow_navigate=bool(should_visit_profile),
-                                    max_recent_posts=4,
+                                    max_recent_posts=10,
                                     scroll_view=True,
                                 )
                                 if isinstance(snap, dict):
@@ -2803,10 +2825,13 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                         log(f"   🚫 [プロフ閲覧スキップ] @{target_screen_name} は {snap_unavail} のためブラックリスト登録してスキップ")
                                         db_mgr.record_sent(target_screen_name, account_id, db_act_kind, "SUSPENDED", snap_unavail, target_url=tweet_url)
                                         return f"__AI_UNAVAILABLE__:{snap_unavail}"
+                                    if (not target_display_name or target_display_name.lstrip("@").lower() == target_screen_name.lstrip("@").lower()) and snap.get("display_name"):
+                                        target_display_name = str(snap["display_name"]).strip()
                                     if not profile_txt and snap.get("profile_info"):
                                         profile_txt = str(snap["profile_info"]).strip()
-                                    if not recent_posts_list and snap.get("recent_posts"):
-                                        recent_posts_list = [str(x).strip() for x in (snap.get("recent_posts") or []) if str(x or "").strip()]
+                                    snap_recents = [str(x).strip() for x in (snap.get("recent_posts") or []) if str(x or "").strip()]
+                                    if len(snap_recents) > len(recent_posts_list):
+                                        recent_posts_list = snap_recents
                                     if not post_txt and snap.get("latest_tweet_text"):
                                         post_txt = str(snap["latest_tweet_text"]).strip()
                                     if not tweet_url and snap.get("latest_tweet_url"):
@@ -3186,10 +3211,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             session_filter_decisions[eff_scr_cache_key] = (False, f"NGワード:{hit_ng1}", False)
                             return False, "SKIPPED_NG_WORD"
 
-                        # 第2段階用情報収集: プロフィール自己紹介＋直近4件のポストを取得 (自然な閲覧スクロール付き)
+                        # 第2段階用情報収集: プロフィール自己紹介＋直近10件のポストを取得 (自然な閲覧スクロール付き)
                         if tf_fetch_profile:
                             try:
-                                snap = browser_ctrl.get_profile_snapshot(target_screen_name, allow_navigate=True, max_recent_posts=4, scroll_view=True)
+                                snap = browser_ctrl.get_profile_snapshot(target_screen_name, allow_navigate=True, max_recent_posts=10, scroll_view=True)
                                 if isinstance(snap, dict):
                                     snap_unavail = str(snap.get("unavailable_reason") or "").strip()
                                     if snap_unavail:
