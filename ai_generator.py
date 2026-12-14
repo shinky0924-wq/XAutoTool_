@@ -1147,14 +1147,21 @@ class AIGenerator:
 
         if isinstance(prompt_config, dict) and any(
             k in prompt_config
-            for k in ("intro", "role", "purpose", "target_criteria", "cta", "character", "knowledge_db", "tone_style", "post_format", "instruction", "examples", "selection_rule", "ng_rules", "output_rule")
+            for k in (
+                "free_prompt", "intro", "role", "purpose", "target_criteria", "cta",
+                "character", "knowledge_db", "tone_style", "post_format", "no_send_condition",
+                "instruction", "examples", "selection_rule", "ng_rules", "output_rule", "field_order"
+            )
         ):
-            raw_sections: list[tuple[str, str]] = []
+            output_parts: list[str] = []
+            numbered_idx = 0
 
             def _add_sec(title: str, body: str, aliases: tuple[str, ...]):
+                nonlocal numbered_idx
                 cleaned_body = _strip_heading_prefix(body, (title,) + aliases)
                 if cleaned_body:
-                    raw_sections.append((title, cleaned_body))
+                    numbered_idx += 1
+                    output_parts.append(f"{numbered_idx}.【{title}】\n{cleaned_body}")
 
             if is_dm_action:
                 action_intro = f"以下の対象者・投稿情報に対して、魅力的な{action_label}のメッセージを作成してください。"
@@ -1171,147 +1178,214 @@ class AIGenerator:
             if _is_off_val(char_raw):
                 char_raw = ""
 
-            # 1. 導入文
-            if intro_raw == "__AUTO__":
-                has_task_in_role = bool(role_raw and ("{アクション}" in role_raw or "作成してください" in role_raw or "リプライ" in role_raw or "引用" in role_raw or "dm" in role_raw.lower()))
-                has_task_in_char = bool(not role_raw and char_raw and ("{アクション}" in char_raw or "作成してください" in char_raw))
-                if not has_task_in_role and not has_task_in_char:
-                    _add_sec("導入文", action_intro, ("導入", "冒頭文", "基本依頼文"))
-            elif not _is_off_val(intro_raw):
-                _add_sec("導入文", _apply_tags(intro_raw), ("導入", "冒頭文", "基本依頼文"))
-
-            # 2. あなたの役割
-            if role_raw:
-                _add_sec("あなたの役割", _apply_tags(role_raw), ("役割",))
-
-            # 3. キャラ設定・発信スタンス
-            if char_raw:
-                _add_sec("キャラ設定・発信スタンス", _apply_tags(char_raw), ("キャラ設定", "キャラ", "役割"))
-
-            # 4. DMの目的 / リプライの目的 / 引用リツイートの目的
-            purpose_raw = str(prompt_config.get("purpose", "") or "").strip()
-            if not _is_off_val(purpose_raw):
-                purpose_heading = "DMの目的" if is_dm_action else ("引用リツイートの目的" if is_quote_action else "リプライの目的")
-                _add_sec(
-                    purpose_heading,
-                    _apply_tags(purpose_raw),
-                    ("DMの目的", "ダイレクトメッセージの目的", "引用リツイートの目的", "引用の目的", "リプライの目的", "目的"),
-                )
-
-            # 5. ターゲット・(送信/返信/引用)対象の選定基準
-            tc_raw = str(prompt_config.get("target_criteria", "") or "").strip()
-            if not _is_off_val(tc_raw):
-                tc_heading = (
-                    "ターゲット・送信対象の選定基準"
-                    if is_dm_action
-                    else ("ターゲット・引用対象の選定基準" if is_quote_action else "ターゲット・返信対象の選定基準")
-                )
-                _add_sec(
-                    tc_heading,
-                    _apply_tags(tc_raw),
-                    ("ターゲット・送信対象の選定基準", "ターゲット・返信対象の選定基準", "ターゲット・引用対象の選定基準", "ターゲット選定基準", "選定基準"),
-                )
-
-            # 6. アカウント知識DB・DB、情報の取り扱いルール
-            knowledge_raw = str(prompt_config.get("knowledge_db", "") or "").strip()
-            if not _is_off_val(knowledge_raw):
-                _add_sec(
-                    "アカウント知識DB・DB、情報の取り扱いルール",
-                    _apply_tags(knowledge_raw),
-                    ("アカウント知識DB", "アカウント知識", "知識DB", "知識", "店舗の前提知識", "参照情報", "前提知識", "背景知識", "店舗プロフィール"),
-                )
-
-            # 7. 口調・文体ルール
-            tone_raw = str(prompt_config.get("tone_style", "") or "").strip()
-            if not _is_off_val(tone_raw):
-                _add_sec("口調・文体ルール", _apply_tags(tone_raw), ("口調", "文体"))
-
-            # 8. 対象の投稿情報
             if "_resolved_post_format" in prompt_config:
                 chosen_post = str(prompt_config.get("_resolved_post_format") or "").strip()
             else:
                 post_raw = str(prompt_config.get("post_format", "__AUTO__") if "post_format" in prompt_config else "__AUTO__").strip()
                 chosen_post = AIGenerator._resolve_post_format_pattern(post_raw)
 
-            if chosen_post == "__AUTO__":
-                _add_sec("対象の投稿情報", default_context_block, ("対象の投稿情報", "投稿情報", "対象投稿", "取得情報", "相手の投稿"))
-            elif chosen_post and not _is_off_val(chosen_post):
-                rendered_post = AIGenerator._render_post_format_with_auto_fill(
-                    pattern=chosen_post,
-                    apply_tags_fn=_apply_tags,
-                    default_context_block=default_context_block,
-                    safe_name=safe_name,
-                    safe_author_id=safe_author_id,
-                    safe_url=safe_url,
-                    safe_post_body=safe_post_body,
-                    safe_parent=safe_parent,
-                    raw_media=raw_media_str,
-                    raw_profile=raw_profile_str,
-                    safe_my_acc=safe_my_acc,
-                    raw_recent_posts=raw_recent_block,
-                    safe_quoted=raw_quoted_str,
-                )
-                _add_sec("対象の投稿情報", rendered_post, ("対象の投稿情報", "投稿情報", "対象投稿", "取得情報", "相手の投稿"))
+            default_field_order = [
+                "free_prompt",
+                "intro",
+                "role",
+                "purpose",
+                "target_criteria",
+                "character",
+                "knowledge_db",
+                "post_format",
+                "no_send_condition",
+                "instruction",
+                "selection_rule",
+                "cta",
+                "tone_style",
+                "ng_rules",
+                "output_rule",
+            ]
+            raw_field_order = prompt_config.get("field_order")
+            order_list: list[str] = []
+            if isinstance(raw_field_order, (list, tuple)):
+                for fk in raw_field_order:
+                    fk_s = str(fk or "").strip()
+                    if fk_s in default_field_order and fk_s not in order_list:
+                        order_list.append(fk_s)
+            for fk_def in default_field_order:
+                if fk_def not in order_list:
+                    order_list.append(fk_def)
 
-            # 9. 対象者の状況・心理分析 / 対象者の投稿内容・意図の分析 / 引用元の分析・意図の把握
-            has_ai_sheet = bool(prompt_config.get("has_sheet"))
-            instr_raw = str(prompt_config.get("instruction", "") or "").strip()
-            if _is_off_val(instr_raw):
-                instr_raw = ""
-            if not has_ai_sheet and not instr_raw and custom_instruction:
-                instr_raw = str(custom_instruction).strip()
-            instr_heading = (
-                "対象者の状況・心理分析"
-                if is_dm_action
-                else ("引用元の分析・意図の把握" if is_quote_action else "対象者の投稿内容・意図の分析")
-            )
-            if instr_raw:
-                rendered_instr = _apply_tags(instr_raw) + context_note
-                _add_sec(
-                    instr_heading,
-                    rendered_instr,
-                    ("対象者の状況・心理分析", "対象者の投稿内容・意図の分析", "引用元の分析・意図の把握", "DM元の分析", "リプライ元の分析", "引用元の分析", "分析・文章作成指示", "指示", "プロンプト"),
-                )
-            elif context_note.strip() and bool(chosen_post):
-                _add_sec(instr_heading, context_note.strip(), (instr_heading,))
+            for field_key in order_list:
+                if field_key == "free_prompt":
+                    fp_raw = str(prompt_config.get("free_prompt", "") or "").strip()
+                    if fp_raw and not _is_off_val(fp_raw):
+                        fp_txt = _apply_tags(fp_raw).strip()
+                        if fp_txt:
+                            if numbered_idx == 0:
+                                output_parts.append(fp_txt)
+                            else:
+                                numbered_idx += 1
+                                fp_lines = fp_txt.splitlines()
+                                first_fp = fp_lines[0].strip()
+                                if first_fp.startswith("【"):
+                                    output_parts.append(f"{numbered_idx}.{fp_txt}")
+                                elif len(fp_lines) > 1:
+                                    rest_fp = "\n".join(fp_lines[1:]).rstrip()
+                                    output_parts.append(f"{numbered_idx}.【{first_fp}】\n{rest_fp}")
+                                else:
+                                    output_parts.append(f"{numbered_idx}.【{first_fp}】")
 
-            # (旧互換) お手本サンプルが設定されている場合のみ挿入
-            examples_raw = str(prompt_config.get("examples", "") or "").strip()
-            if not _is_off_val(examples_raw):
-                _add_sec("お手本サンプル（参考例）", _apply_tags(examples_raw), ("お手本", "サンプル", "参考例"))
+                elif field_key == "intro":
+                    if intro_raw == "__AUTO__":
+                        has_task_in_role = bool(role_raw and ("{アクション}" in role_raw or "作成してください" in role_raw or "リプライ" in role_raw or "引用" in role_raw or "dm" in role_raw.lower()))
+                        has_task_in_char = bool(not role_raw and char_raw and ("{アクション}" in char_raw or "作成してください" in char_raw))
+                        if not has_task_in_role and not has_task_in_char:
+                            _add_sec("導入文", action_intro, ("導入", "冒頭文", "基本依頼文"))
+                    elif not _is_off_val(intro_raw):
+                        _add_sec("導入文", _apply_tags(intro_raw), ("導入", "冒頭文", "基本依頼文"))
 
-            # 10. (DM/リプライ/引用リツイート)作成方針・自動選定
-            sel_raw = str(prompt_config.get("selection_rule", "__AUTO__") if "selection_rule" in prompt_config else "__AUTO__").strip()
-            if sel_raw == "__AUTO__":
-                _add_sec(selection_title, internal_selection_body, ("作成方針", "自動選定", "選定方針"))
-            elif not _is_off_val(sel_raw):
-                _add_sec(
-                    selection_title,
-                    _apply_tags(sel_raw),
-                    ("DM作成方針・自動選定", "リプライ作成方針・自動選定", "引用リツイート作成方針・自動選定", "作成方針", "自動選定", "選定方針"),
-                )
+                elif field_key == "role":
+                    if role_raw:
+                        _add_sec("あなたの役割", _apply_tags(role_raw), ("役割",))
 
-            # 11. CTA（行動喚起）
-            cta_raw = str(prompt_config.get("cta", "") or "").strip()
-            if not _is_off_val(cta_raw):
-                _add_sec("CTA（行動喚起）", _apply_tags(cta_raw), ("具体的なCTA（行動喚起）", "具体的なCTA", "CTA", "行動喚起"))
+                elif field_key == "purpose":
+                    purpose_raw = str(prompt_config.get("purpose", "") or "").strip()
+                    if not _is_off_val(purpose_raw):
+                        purpose_heading = "DMの目的" if is_dm_action else ("引用リツイートの目的" if is_quote_action else "リプライの目的")
+                        _add_sec(
+                            purpose_heading,
+                            _apply_tags(purpose_raw),
+                            ("DMの目的", "ダイレクトメッセージの目的", "引用リツイートの目的", "引用の目的", "リプライの目的", "目的"),
+                        )
 
-            # 12. NGルール・送信しない条件 / NGルール
-            ng_raw = str(prompt_config.get("ng_rules", "") or "").strip()
-            if not _is_off_val(ng_raw):
-                ng_heading = "NGルール・送信しない条件" if is_dm_action else "NGルール"
-                _add_sec(ng_heading, _apply_tags(ng_raw), ("NGルール・送信しない条件", "NGルール", "NG"))
+                elif field_key == "target_criteria":
+                    tc_raw = str(prompt_config.get("target_criteria", "") or "").strip()
+                    if not _is_off_val(tc_raw):
+                        tc_heading = (
+                            "ターゲット・送信対象の選定基準"
+                            if is_dm_action
+                            else ("ターゲット・引用対象の選定基準" if is_quote_action else "ターゲット・返信対象の選定基準")
+                        )
+                        _add_sec(
+                            tc_heading,
+                            _apply_tags(tc_raw),
+                            ("ターゲット・送信対象の選定基準", "ターゲット・返信対象の選定基準", "ターゲット・引用対象の選定基準", "ターゲット選定基準", "選定基準"),
+                        )
 
-            # 13. 出力ルール
-            rule_raw = str(prompt_config.get("output_rule", "") or "").strip()
-            if not _is_off_val(rule_raw):
-                _add_sec("出力ルール", _apply_tags(rule_raw), ("出力ルール", "出力"))
+                elif field_key == "character":
+                    if char_raw:
+                        _add_sec("キャラ設定・発信スタンス", _apply_tags(char_raw), ("キャラ設定", "キャラ", "役割"))
 
-            if raw_sections:
-                formatted_sections = [f"{sec_idx}.【{sec_title}】\n{sec_body}" for sec_idx, (sec_title, sec_body) in enumerate(raw_sections, start=1)]
+                elif field_key == "knowledge_db":
+                    knowledge_raw = str(prompt_config.get("knowledge_db", "") or "").strip()
+                    if not _is_off_val(knowledge_raw):
+                        _add_sec(
+                            "アカウント知識DB・情報の取り扱いルール",
+                            _apply_tags(knowledge_raw),
+                            (
+                                "アカウント知識DB・DB、情報の取り扱いルール",
+                                "アカウント知識DB・情報の取り扱いルール",
+                                "アカウント知識DB",
+                                "アカウント知識",
+                                "知識DB",
+                                "知識",
+                                "店舗の前提知識",
+                                "参照情報",
+                                "前提知識",
+                                "背景知識",
+                                "店舗プロフィール",
+                            ),
+                        )
+
+                elif field_key == "post_format":
+                    if chosen_post == "__AUTO__":
+                        _add_sec("対象の投稿情報", default_context_block, ("対象の投稿情報", "投稿情報", "対象投稿", "取得情報", "相手の投稿"))
+                    elif chosen_post and not _is_off_val(chosen_post):
+                        rendered_post = AIGenerator._render_post_format_with_auto_fill(
+                            pattern=chosen_post,
+                            apply_tags_fn=_apply_tags,
+                            default_context_block=default_context_block,
+                            safe_name=safe_name,
+                            safe_author_id=safe_author_id,
+                            safe_url=safe_url,
+                            safe_post_body=safe_post_body,
+                            safe_parent=safe_parent,
+                            raw_media=raw_media_str,
+                            raw_profile=raw_profile_str,
+                            safe_my_acc=safe_my_acc,
+                            raw_recent_posts=raw_recent_block,
+                            safe_quoted=raw_quoted_str,
+                        )
+                        _add_sec("対象の投稿情報", rendered_post, ("対象の投稿情報", "投稿情報", "対象投稿", "取得情報", "相手の投稿"))
+
+                elif field_key == "no_send_condition":
+                    nsc_raw = str(prompt_config.get("no_send_condition", "") or "").strip()
+                    if not _is_off_val(nsc_raw):
+                        _add_sec(
+                            "送信しない条件（送信判定）",
+                            _apply_tags(nsc_raw),
+                            ("送信しない条件（送信判定）", "送信しない条件", "送信判定", "見送り条件"),
+                        )
+
+                elif field_key == "instruction":
+                    has_ai_sheet = bool(prompt_config.get("has_sheet"))
+                    instr_raw = str(prompt_config.get("instruction", "") or "").strip()
+                    if _is_off_val(instr_raw):
+                        instr_raw = ""
+                    if not has_ai_sheet and not instr_raw and custom_instruction:
+                        instr_raw = str(custom_instruction).strip()
+                    instr_heading = (
+                        "対象者の状況・心理分析"
+                        if is_dm_action
+                        else ("引用元の分析・意図の把握" if is_quote_action else "対象者の投稿内容・意図の分析")
+                    )
+                    if instr_raw:
+                        rendered_instr = _apply_tags(instr_raw) + context_note
+                        _add_sec(
+                            instr_heading,
+                            rendered_instr,
+                            ("対象者の状況・心理分析", "対象者の投稿内容・意図の分析", "引用元の分析・意図の把握", "DM元の分析", "リプライ元の分析", "引用元の分析", "分析・文章作成指示", "指示", "プロンプト"),
+                        )
+                    elif context_note.strip() and bool(chosen_post):
+                        _add_sec(instr_heading, context_note.strip(), (instr_heading,))
+
+                    examples_raw = str(prompt_config.get("examples", "") or "").strip()
+                    if not _is_off_val(examples_raw):
+                        _add_sec("お手本サンプル（参考例）", _apply_tags(examples_raw), ("お手本", "サンプル", "参考例"))
+
+                elif field_key == "selection_rule":
+                    sel_raw = str(prompt_config.get("selection_rule", "__AUTO__") if "selection_rule" in prompt_config else "__AUTO__").strip()
+                    if sel_raw == "__AUTO__":
+                        _add_sec(selection_title, internal_selection_body, ("作成方針", "自動選定", "選定方針"))
+                    elif not _is_off_val(sel_raw):
+                        _add_sec(
+                            selection_title,
+                            _apply_tags(sel_raw),
+                            ("DM作成方針・自動選定", "リプライ作成方針・自動選定", "引用リツイート作成方針・自動選定", "作成方針", "自動選定", "選定方針"),
+                        )
+
+                elif field_key == "cta":
+                    cta_raw = str(prompt_config.get("cta", "") or "").strip()
+                    if not _is_off_val(cta_raw):
+                        _add_sec("CTA（行動喚起）", _apply_tags(cta_raw), ("具体的なCTA（行動喚起）", "具体的なCTA", "CTA", "行動喚起"))
+
+                elif field_key == "tone_style":
+                    tone_raw = str(prompt_config.get("tone_style", "") or "").strip()
+                    if not _is_off_val(tone_raw):
+                        _add_sec("口調・文体ルール", _apply_tags(tone_raw), ("口調", "文体"))
+
+                elif field_key == "ng_rules":
+                    ng_raw = str(prompt_config.get("ng_rules", "") or "").strip()
+                    if not _is_off_val(ng_raw):
+                        ng_heading = "NGルール" if ("no_send_condition" in prompt_config or not is_dm_action) else "NGルール・送信しない条件"
+                        _add_sec(ng_heading, _apply_tags(ng_raw), ("NGルール・送信しない条件", "NGルール", "NG"))
+
+                elif field_key == "output_rule":
+                    rule_raw = str(prompt_config.get("output_rule", "") or "").strip()
+                    if not _is_off_val(rule_raw):
+                        _add_sec("出力ルール", _apply_tags(rule_raw), ("出力ルール", "出力"))
+
+            if output_parts:
                 if sent_history_avoidance_block:
-                    formatted_sections.append(sent_history_avoidance_block)
-                return "\n\n\n\n".join(formatted_sections)
+                    output_parts.append(sent_history_avoidance_block)
+                return "\n\n\n\n".join(output_parts)
 
         has_custom = bool(custom_instruction and custom_instruction.strip())
         instruction = custom_instruction.strip() if has_custom else (

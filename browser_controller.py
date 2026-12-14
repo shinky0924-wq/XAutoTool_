@@ -5708,6 +5708,14 @@ class XBrowserController:
                 if like_btn.count() > 0:
                     target_btn = like_btn.first
                     try:
+                        tid_attr = str(target_btn.get_attribute("data-testid") or "").strip().lower()
+                        aria_attr = str(target_btn.get_attribute("aria-label") or "").strip().lower()
+                        if tid_attr == "unlike" or any(w in aria_attr for w in ("いいねを取り消す", "いいね済み", "liked", "unlike")):
+                            print("   ✨ 取得ツイートは既にいいね済みです（ボタン属性判定）。")
+                            return "ALREADY_LIKED", "取得ツイートは既にいいね済"
+                    except Exception:
+                        pass
+                    try:
                         target_btn.scroll_into_view_if_needed(timeout=3000)
                         time.sleep(0.3)
                     except Exception:
@@ -5816,13 +5824,19 @@ class XBrowserController:
             if unlike_btn.count() > 0:
                 continue
 
-            all_already_liked = False
-
             # いいねボタン探索
             like_btn = tweet.locator('button[data-testid="like"], div[data-testid="like"], button[aria-label*="いいね"], button[aria-label*="Like"]')
             if like_btn.count() > 0:
-                self.last_acted_tweet_url = self._extract_tweet_url_from_article(tweet) or ""
                 target_btn = like_btn.first
+                try:
+                    tid_attr = str(target_btn.get_attribute("data-testid") or "").strip().lower()
+                    aria_attr = str(target_btn.get_attribute("aria-label") or "").strip().lower()
+                    if tid_attr == "unlike" or any(w in aria_attr for w in ("いいねを取り消す", "いいね済み", "liked", "unlike")):
+                        continue
+                except Exception:
+                    pass
+                all_already_liked = False
+                self.last_acted_tweet_url = self._extract_tweet_url_from_article(tweet) or ""
                 try:
                     target_btn.scroll_into_view_if_needed(timeout=4000)
                     time.sleep(0.3)
@@ -5843,6 +5857,8 @@ class XBrowserController:
                 if rl_post2:
                     return "RATE_LIMITED", rl_post2
                 return "SUCCESS", "いいね完了"
+            else:
+                all_already_liked = False
 
         if not found_original:
             return "NO_POSTS", "通常ポストなし（リプライ・リポストのみ）"
@@ -5975,6 +5991,17 @@ class XBrowserController:
                 if page.locator(sel).count() > 0:
                     return "ALREADY_FOLLOWING", "既にフォロー中"
             return "FAILED", "フォローボタンなし"
+
+        # クリック直前の重複クリック防止チェック（既にフォロー中/リクエスト済の誤クリック・解除防止）
+        try:
+            f_tid = str(target_follow_btn.get_attribute("data-testid") or "").strip().lower()
+            f_aria = str(target_follow_btn.get_attribute("aria-label") or "").strip().lower()
+            f_txt = str(target_follow_btn.inner_text() or "").strip().lower()
+            combined_f = f"{f_aria} {f_txt}"
+            if f_tid.endswith("-unfollow") or any(w in combined_f for w in ("フォロー中", "following", "リクエスト送信済み", "フォロー許可待ち", "requested", "フォロー解除", "unfollow")):
+                return "ALREADY_FOLLOWING", "既にフォロー中"
+        except Exception:
+            pass
 
         try:
             target_follow_btn.scroll_into_view_if_needed(timeout=5000)

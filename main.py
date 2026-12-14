@@ -1420,8 +1420,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     parsed.append(("NEWS", f"ニュース ({part})"))
                 elif any(k in p_clean for k in ["トレンド", "trend"]):
                     parsed.append(("TRENDS", f"トレンド ({part})"))
-                elif p_clean in ["1", "1番", "①", "01"] or any(k in p_clean for k in ["検索", "キーワード", "search", "keyword", "クエリ", "最新"]):
+                elif "検索最新" in p_clean or (("検索" in p_clean or "キーワード" in p_clean) and any(k in p_clean for k in ["最新", "latest", "live"])):
                     parsed.append(("SEARCH_LATEST", f"検索最新 ({part})"))
+                elif p_clean in ["1", "1番", "①", "01"] or any(k in p_clean for k in ["検索", "キーワード", "search", "keyword", "クエリ"]):
+                    parsed.append(("SEARCH", f"検索 ({part})"))
                 elif "おすすめ" in p_clean:
                     parsed.append(("HOME_FOR_YOU", f"HOMEおすすめ ({part})"))
                 elif p_clean in ["2", "2番", "②", "02"]:
@@ -1433,9 +1435,9 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 elif p_clean in ["5", "5番", "⑤", "05"] or any(k in p_clean for k in ["相互フォロー", "相互", "mutual"]):
                     parsed.append(("MUTUAL", f"相互フォロー検索 ({part})"))
                 else:
-                    parsed.append(("SEARCH_LATEST", f"検索最新 ({part})"))
+                    parsed.append(("SEARCH", f"検索 ({part})"))
             if not parsed:
-                parsed = [("SEARCH_LATEST", "検索最新 (デフォルト)")]
+                parsed = [("SEARCH", "検索 (デフォルト)")]
             return parsed
 
         # 有効化されているアクションの実行間隔・連続件数から全体の基準値を算出
@@ -1582,7 +1584,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
         for act_key in ["dm", "reply", "reply_ai", "quote", "quote_ai", "follow", "like"]:
             a_cfg = actions_cfg.get(act_key, {})
             if a_cfg.get("enabled"):
-                act_mode_str = a_cfg.get("mode") or target_mode or "検索最新"
+                act_mode_str = a_cfg.get("mode") or target_mode or "検索"
                 act_title = action_label_map.get(act_key, act_key.upper())
                 active_action_jobs.append((act_key, act_title, a_cfg))
                 ai_flag_lbl = 'ON' if (a_cfg.get('ai_gen') or act_key.endswith('_ai')) else 'OFF'
@@ -1603,7 +1605,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     "合格者抽出 (送信なし)",
                     {
                         "enabled": True,
-                        "mode": ext_b["target_mode"] or "検索最新",
+                        "mode": ext_b["target_mode"] or "検索",
                         "min_interval": 300.0,
                         "max_interval": 900.0,
                         "min_batch": extract_goal,
@@ -2026,6 +2028,18 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         db_mgr.mark_auto_delete_result(task["id"], d_st, error_msg=d_det, retry_delay_sec=180.0)
                         if d_st in ("DELETED", "ALREADY_REMOVED"):
                             db_mgr.mark_history_auto_deleted(db_act, task["target_key"], tag=hist_tag)
+                            if db_act in ("REPLY", "QUOTE"):
+                                try:
+                                    config_mgr.update_sent_log_deleted_at(
+                                        target_path_override=acc_target_path,
+                                        action_type=db_act,
+                                        target_id=t_name,
+                                        target_url=t_url,
+                                        own_post_url=own_u,
+                                    )
+                                    _sync_acc_excel_fingerprint()
+                                except Exception:
+                                    pass
                             handled += 1
                             target_desc = own_u or t_url or f"@{t_name}"
                             log(f"   ✅ [自動{del_lbl} {d_st}] {target_desc} ({d_det}) [重複防止DBは維持]")
@@ -2110,6 +2124,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
             session_filter_decisions = {}
             session_skipped_targets = set()
             extracted_session_keys = set()
+            session_liked_urls = set()
+            session_followed_users = set()
 
             def append_collected_items(found_items, source_label: str, dest_list: list):
                 for item in found_items:
@@ -2268,7 +2284,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         log(f"   ⏭️ [{mode_lbl}] 履歴を引き継ぎ、未巡回・古い{item_type_lbl}を優先（直近使用「{last_used_lbl}」は末尾へ配置）")
                     return ordered
 
-                if m_type in ["SEARCH_LATEST", "SEARCH_TOP"]:
+                if m_type in ["SEARCH", "SEARCH_LATEST", "SEARCH_TOP"]:
                     stype_override = "話題" if m_type == "SEARCH_TOP" else "最新"
                     if cmd_search_keywords:
                         kw_candidates = list(cmd_search_keywords)
@@ -2300,7 +2316,12 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 db_mgr.set_meta(kw_meta_key, kw_str)
                                 db_mgr.record_meta_history_item(kw_hist_key, kw_str, max_len=100)
                             before_kw_cnt = len(collected)
-                            stype = "話題" if m_type == "SEARCH_TOP" else kw_item.get("search_type", stype_override)
+                            if m_type == "SEARCH_TOP":
+                                stype = "話題"
+                            elif m_type == "SEARCH_LATEST":
+                                stype = "最新"
+                            else:
+                                stype = str(kw_item.get("search_type") or stype_override).strip() or stype_override
                             found = browser_ctrl.collect_targets_from_search(kw, search_type=stype, scroll_limit=scroll_limit, max_targets=rem, should_skip_fn=should_skip_target, pre_filter_fn=ng_pre_filter_arg)
                             append_collected_items(found, f"{m_label}:{kw}", collected)
                             if len(collected) > before_kw_cnt and kw:
@@ -2886,7 +2907,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 return "SKIP", f"{AIGenerator.SKIP_SIGNAL_PREFIX}{ref_rsn}", "拒否応答"
                             if eff_ai_output_ng_words and AIGenerator.detect_ai_output_ng_word(cand, ng_words=eff_ai_output_ng_words)[0]:
                                 _, hit_ng_out = AIGenerator.detect_ai_output_ng_word(cand, ng_words=eff_ai_output_ng_words)
-                                log(f"   ⏭️ [AI出力NG語句スキップ] AI出力にExcel「共通設定・NG語句」登録ワード「{hit_ng_out}」が含まれていたため、送信せず安全スキップします")
+                                log(f"   ⏭️ [AI出力NG語句スキップ] AI出力にExcel「NG語句」登録ワード「{hit_ng_out}」が含まれていたため、送信せず安全スキップします")
                                 return "SKIP", f"{AIGenerator.SKIP_SIGNAL_PREFIX}AI出力NG語句「{hit_ng_out}」検知", "NG語句"
                             if AIGenerator.is_prompt_echo(cand, ""):
                                 if tf_mode != "off" and tf_strict_no_fallback:
@@ -3074,6 +3095,14 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     log(f"   ⏩ [{db_action_type}] @{target_screen_name} は本セッション内でスキップ済みのため0秒で除外します")
                     return False, "ALREADY_REGISTERED"
 
+                if db_action_type == "FOLLOW" and target_screen_name.lower() in session_followed_users:
+                    log(f"   ⏩ [{db_action_type}] @{target_screen_name} は本セッション内でフォロー済みのためスキップ")
+                    return False, "ALREADY_REGISTERED"
+
+                if db_action_type == "LIKE" and target_tweet_url and (normalize_tweet_url(target_tweet_url) or target_tweet_url).lower() in session_liked_urls:
+                    log(f"   ⏩ [{db_action_type}] 取得ポスト ({target_tweet_url}) は本セッション内でいいね済みのためスキップ")
+                    return False, "ALREADY_REGISTERED"
+
                 if is_url_scoped_action:
                     if target_tweet_url and "/status/" in target_tweet_url:
                         if db_mgr.is_registered_in_db(target_screen_name, action_type=db_action_type, target_url=target_tweet_url):
@@ -3113,6 +3142,9 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             fetched_media = str(getattr(browser_ctrl, "last_fetched_media_info", "") or "").strip()
                             if fetched_media and not target_item.get("添付情報"):
                                 target_item["添付情報"] = fetched_media
+                            if db_action_type == "LIKE" and target_tweet_url.lower() in session_liked_urls:
+                                log(f"   ⏩ [{db_action_type}] @{target_screen_name} の最新ポスト ({target_tweet_url}) は本セッション内でいいね済みのためスキップ")
+                                return False, "ALREADY_REGISTERED"
                             if db_mgr.is_registered_in_db(target_screen_name, action_type=db_action_type, target_url=target_tweet_url):
                                 log(f"   ⏩ [{db_action_type}] @{target_screen_name} の最新ポスト ({target_tweet_url}) はDB登録済みのためスキップ")
                                 return False, "ALREADY_REGISTERED"
@@ -3305,7 +3337,11 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                         like_url = normalize_tweet_url(f_like_u) or f_like_u
                                 except Exception:
                                     pass
-                            if like_url and "/status/" in like_url and db_mgr.is_already_sent(target_screen_name, action_type="LIKE", target_url=like_url):
+                            like_url_key = (normalize_tweet_url(like_url) or like_url or "").strip().lower()
+                            if like_url_key and like_url_key in session_liked_urls:
+                                log(f"   ⏩ [連動いいね] 対象ポスト ({like_url}) は本セッション内でいいね済みのためスキップ")
+                            elif like_url and "/status/" in like_url and db_mgr.is_already_sent(target_screen_name, action_type="LIKE", target_url=like_url):
+                                session_liked_urls.add(like_url_key)
                                 log(f"   ⏩ [連動いいね] 対象ポスト ({like_url}) は過去にいいね済みのためスキップ")
                             else:
                                 check_pause_state(f"連動いいね @{target_screen_name} 実行前")
@@ -3313,6 +3349,9 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 l_st, l_det = browser_ctrl.like_recent_post(target_screen_name, tweet_url=like_url)
                                 log(f"   ❤️ [連動いいね結果] {l_st} ({l_det})")
                                 eff_like_url = normalize_tweet_url(getattr(browser_ctrl, "last_acted_tweet_url", "") or like_url) or like_url
+                                eff_like_key = (eff_like_url or "").strip().lower()
+                                if l_st in ("SUCCESS", "ALREADY_LIKED") and eff_like_key:
+                                    session_liked_urls.add(eff_like_key)
                                 db_mgr.record_sent(target_screen_name, account_id, "LIKE", l_st, l_det, target_url=eff_like_url)
                                 if l_st == "SUCCESS":
                                     enqueue_delete_if_applicable("LIKE", target_screen_name, target_url=eff_like_url)
@@ -3323,13 +3362,19 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             log(f"   ⚠️ [連動いいね通知] @{target_screen_name} のいいね実行中にエラー: {l_err}")
                     if do_follow and not db_mgr.is_user_unavailable(target_screen_name):
                         try:
-                            if db_mgr.is_already_sent(target_screen_name, action_type="FOLLOW"):
+                            f_user_key = target_screen_name.lower()
+                            if f_user_key in session_followed_users:
+                                log(f"   ⏩ [連動フォロー] @{target_screen_name} は本セッション内でフォロー済みのためスキップ")
+                            elif db_mgr.is_already_sent(target_screen_name, action_type="FOLLOW"):
+                                session_followed_users.add(f_user_key)
                                 log(f"   ⏩ [連動フォロー] @{target_screen_name} は過去にフォロー済みのためスキップ")
                             else:
                                 check_pause_state(f"連動フォロー @{target_screen_name} 実行前")
                                 browser_ctrl.activate_window(force=True)
                                 f_st, f_det = browser_ctrl.follow_user(target_screen_name)
                                 log(f"   👤 [連動フォロー結果] {f_st} ({f_det})")
+                                if f_st in ("SUCCESS", "ALREADY_FOLLOWING"):
+                                    session_followed_users.add(f_user_key)
                                 db_mgr.record_sent(target_screen_name, account_id, "FOLLOW", f_st, f_det)
                                 if f_st == "SUCCESS":
                                     enqueue_delete_if_applicable("FOLLOW", target_screen_name)
@@ -3345,6 +3390,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         st, det = browser_ctrl.follow_user(target_screen_name)
                         log(f"   👤 [フォロー結果] {st} ({det})")
                         get_target_name()
+                        if st in ("SUCCESS", "ALREADY_FOLLOWING"):
+                            session_followed_users.add(target_screen_name.lower())
                         db_mgr.record_sent(target_screen_name, account_id, "FOLLOW", st, det, target_url=target_tweet_url)
                         if st == "SUCCESS":
                             enqueue_delete_if_applicable("FOLLOW", target_screen_name, target_url=target_tweet_url)
@@ -3364,6 +3411,8 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                         log(f"   ❤️ [いいね結果] {st} ({det})")
                         get_target_name()
                         eff_like_url = normalize_tweet_url(getattr(browser_ctrl, "last_acted_tweet_url", "") or target_tweet_url) or target_tweet_url
+                        if st in ("SUCCESS", "ALREADY_LIKED") and eff_like_url:
+                            session_liked_urls.add(eff_like_url.lower())
                         db_mgr.record_sent(target_screen_name, account_id, "LIKE", st, det, target_url=eff_like_url)
                         if st == "SUCCESS":
                             enqueue_delete_if_applicable("LIKE", target_screen_name, target_url=eff_like_url)
@@ -3418,6 +3467,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 db_mgr.record_sent_message_text(clean_account_id, "REPLY", sent_resolved)
                             except Exception:
                                 pass
+                            enqueue_delete_if_applicable("REPLY", target_screen_name, target_url=eff_rep_url, own_post_url=own_rep_url, snippet=preview_log[:120])
                             try:
                                 config_mgr.append_sent_log(
                                     target_path_override=acc_target_path,
@@ -3429,10 +3479,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                     ai_label=gen_meta.get("ai_label", ""),
                                     result="SUCCESS",
                                     memo=cur_action_memo,
+                                    scheduled_delete_at="",
                                 )
                             except Exception:
                                 pass
-                            enqueue_delete_if_applicable("REPLY", target_screen_name, target_url=eff_rep_url, own_post_url=own_rep_url, snippet=preview_log[:120])
                         status_label = "リプライ完了" if st == "SUCCESS" else f"リプライ:{st}"
                         config_mgr.update_target_status(target_screen_name, status_label, target_path_override=acc_target_path)
                         trigger_rate_limit_abort_if_needed(st, det, "REPLY")
@@ -3571,6 +3621,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 db_mgr.record_sent_message_text(clean_account_id, "QUOTE", sent_resolved)
                             except Exception:
                                 pass
+                            enqueue_delete_if_applicable("QUOTE", target_screen_name, target_url=eff_quote_url, own_post_url=own_quote_url, snippet=preview_log[:120])
                             try:
                                 config_mgr.append_sent_log(
                                     target_path_override=acc_target_path,
@@ -3582,10 +3633,10 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                     ai_label=gen_meta.get("ai_label", ""),
                                     result="SUCCESS",
                                     memo=cur_action_memo,
+                                    scheduled_delete_at="",
                                 )
                             except Exception:
                                 pass
-                            enqueue_delete_if_applicable("QUOTE", target_screen_name, target_url=eff_quote_url, own_post_url=own_quote_url, snippet=preview_log[:120])
                         status_label = "引用RT完了" if st == "SUCCESS" else f"引用RT:{st}"
                         config_mgr.update_target_status(target_screen_name, status_label, target_path_override=acc_target_path)
                         trigger_rate_limit_abort_if_needed(st, det, "QUOTE")
@@ -3958,7 +4009,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     log(f"🛑 [{act_title}] {cap_reason}")
                     continue
 
-                act_modes = parse_mode_list(a_cfg.get("mode") or target_mode or "検索最新")
+                act_modes = parse_mode_list(a_cfg.get("mode") or target_mode or "検索")
                 act_min_int = float(a_cfg.get("min_interval", 300.0))
                 act_max_int = float(a_cfg.get("max_interval", 900.0))
                 if act_min_int > act_max_int:
@@ -4177,7 +4228,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                 configured_mode_types = {
                     mt
                     for (_, _, acfg) in active_action_jobs
-                    for (mt, _) in parse_mode_list(acfg.get("mode") or target_mode or "検索最新")
+                    for (mt, _) in parse_mode_list(acfg.get("mode") or target_mode or "検索")
                 }
                 any_tf_active = any(
                     _resolve_domain_bundle(_action_domain_for_key(ak))["tf_mode"] != "off"
@@ -4202,7 +4253,7 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                     ]
                     if target_read_limit > 0:
                         existing_targets = existing_targets[:target_read_limit]
-                    allow_mutual_rescue = bool(configured_mode_types & {"SEARCH_LATEST", "SEARCH_TOP", "LIST", "MUTUAL"})
+                    allow_mutual_rescue = bool(configured_mode_types & {"SEARCH", "SEARCH_LATEST", "SEARCH_TOP", "LIST", "MUTUAL"})
                     if not existing_targets and allow_mutual_rescue:
                         log("💡 【新規アカウント救済モード】標準キーワード「相互フォロー (最新)」からDB未登録のアクティブユーザーを探索します...")
                         auto_found = browser_ctrl.collect_targets_from_search("相互フォロー", search_type="最新", scroll_limit=scroll_limit, max_targets=target_read_limit, should_skip_fn=fb_skip_fn)
@@ -4564,9 +4615,20 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                             pass
                         if inc_do_like:
                             try:
-                                if not db_mgr.is_already_sent(t_user, action_type="LIKE", target_url=t_url):
+                                t_url_key = (normalize_tweet_url(t_url) or t_url or "").strip().lower()
+                                if t_url_key in session_liked_urls:
+                                    log(f"   ⏩ [受信リプ連動いいね] 対象ポスト ({t_url}) は本セッション内でいいね済みのためスキップ")
+                                elif db_mgr.is_already_sent(t_user, action_type="LIKE", target_url=t_url):
+                                    if t_url_key:
+                                        session_liked_urls.add(t_url_key)
+                                    log(f"   ⏩ [受信リプ連動いいね] 対象ポスト ({t_url}) は過去にいいね済みのためスキップ")
+                                else:
                                     l_st, l_det = browser_ctrl.like_recent_post(t_user, tweet_url=t_url)
+                                    if l_st in ("SUCCESS", "ALREADY_LIKED") and t_url_key:
+                                        session_liked_urls.add(t_url_key)
                                     db_mgr.record_sent(t_user, account_id, "LIKE", l_st, l_det, target_url=t_url)
+                                    if l_st == "SUCCESS":
+                                        enqueue_delete_if_applicable("LIKE", t_user, target_url=t_url)
                                     trigger_rate_limit_abort_if_needed(l_st, l_det, "受信リプ連動いいね")
                             except RateLimitCooldownAbort:
                                 raise
@@ -4574,9 +4636,19 @@ def run_single_cycle(config_mgr, global_db_mgr, base_dir, cycle_count: int = 1, 
                                 pass
                         if inc_do_follow:
                             try:
-                                if not db_mgr.is_already_sent(t_user, action_type="FOLLOW"):
+                                inc_u_key = t_user.lower()
+                                if inc_u_key in session_followed_users:
+                                    log(f"   ⏩ [受信リプ連動フォロー] @{t_user} は本セッション内でフォロー済みのためスキップ")
+                                elif db_mgr.is_already_sent(t_user, action_type="FOLLOW"):
+                                    session_followed_users.add(inc_u_key)
+                                    log(f"   ⏩ [受信リプ連動フォロー] @{t_user} は過去にフォロー済みのためスキップ")
+                                else:
                                     f_st, f_det = browser_ctrl.follow_user(t_user)
+                                    if f_st in ("SUCCESS", "ALREADY_FOLLOWING"):
+                                        session_followed_users.add(inc_u_key)
                                     db_mgr.record_sent(t_user, account_id, "FOLLOW", f_st, f_det)
+                                    if f_st == "SUCCESS":
+                                        enqueue_delete_if_applicable("FOLLOW", t_user)
                                     trigger_rate_limit_abort_if_needed(f_st, f_det, "受信リプ連動フォロー")
                             except RateLimitCooldownAbort:
                                 raise
